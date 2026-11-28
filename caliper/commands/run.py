@@ -332,7 +332,7 @@ def _stop(exc: Exception) -> NoReturn:
 
     A lapsed login in an interactive terminal is first offered its login
     command, and the same command line reruns once that succeeds. A CI job or
-    an agent gets the command in the error, with nothing waiting for input.
+    a coding agent gets only the error: the command, or how to sign in.
     """
     code = render(exc)
     login = exc.cause if isinstance(exc, RunAborted) else exc
@@ -365,7 +365,7 @@ def _logged_in(command: list[str]) -> bool:
     return returncode == 0
 
 
-_AGENT_ENV_VARS = (
+_CODING_AGENT_MARKERS = (
     "ANTIGRAVITY_AGENT",
     "CLAUDECODE",
     "CODEX_CI",
@@ -379,7 +379,7 @@ def _interactive() -> bool:
     # tell them from a human; each marks its children with one of these vars.
     if (
         "CI" in os.environ
-        or any(var in os.environ for var in _AGENT_ENV_VARS)
+        or any(var in os.environ for var in _CODING_AGENT_MARKERS)
         or not (sys.stdin.isatty() and sys.stdout.isatty())
     ):
         return False

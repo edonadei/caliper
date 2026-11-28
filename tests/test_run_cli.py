@@ -916,7 +916,7 @@ def _human_terminal(monkeypatch, terminal_group: int = 4242) -> None:
     # A terminal on both ends, outside CI and any coding agent.
     import caliper.commands.run as run_module
 
-    for var in ("CI", *run_module._AGENT_ENV_VARS):
+    for var in ("CI", *run_module._CODING_AGENT_MARKERS):
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setattr("sys.stdin", _Tty())
     monkeypatch.setattr("sys.stdout", _Tty())
