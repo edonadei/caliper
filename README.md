@@ -19,6 +19,7 @@ After the next model update? When another skill competes for the same prompt?
   <a href="https://skills.sh/edonadei/caliper"><img src="https://skills.sh/b/edonadei/caliper" alt="Skills"></a>
   <img src="https://img.shields.io/badge/license-MIT-blue" alt="License: MIT">
   <img src="https://img.shields.io/badge/agents-Claude%20Code%20·%20Codex%20·%20Pi%20·%20Hermes%20·%20Antigravity%20·%20OpenCode-black" alt="Agents: Claude Code, Codex, Pi, Hermes, Antigravity, OpenCode">
+  <a href="https://github.com/hesreallyhim/awesome-claude-code"><img src="https://awesome.re/mentioned-badge.svg" alt="Mentioned in Awesome Claude Code"></a>
 </p>
 
 <p align="center">
