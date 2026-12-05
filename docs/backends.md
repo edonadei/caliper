@@ -397,7 +397,9 @@ error, never a silent no-op.
   `url` plus a static `http_headers` map. Codex infers its single
   streamable-HTTP transport from `url`, so `http` and `sse` collapse onto it.
 - **`hermes`** translates the block into its native `mcp_servers` config inside
-  the isolated `HERMES_HOME`.
+  the isolated `HERMES_HOME`. Hermes names MCP tools `mcp__<server>__<tool>` and
+  routes deferred tools through `tool_call`, which Caliper unwraps into direct
+  tool calls in the transcript.
 - **`antigravity`** writes the block as `mcpServers` in the attempt's
   `~/.gemini/config/mcp_config.json`: stdio as `command`/`args`/`env`, remote
   as `url` plus `headers`. agy speaks only Streamable HTTP to a remote, so
@@ -410,7 +412,7 @@ error, never a silent no-op.
   command and its args, with `environment`, and remote as a `remote` server
   with `url` and a static `headers` map. opencode names an MCP tool
   `<server>_<tool>`, which Caliper records as `mcp__<server>__<tool>`, the
-  name `claude-code` and `codex` use.
+  name `claude-code`, `codex` and `hermes` use.
 - On all four, `${VAR}` values are resolved at the harness boundary. Your personal
   servers from the real config are kept alongside the declared set by default
   ([loaded](#loading-your-user-customizations)); an isolated run replaces them,

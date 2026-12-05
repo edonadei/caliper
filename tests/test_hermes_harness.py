@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import sys
+from datetime import datetime, timezone
 
 import pytest
 import yaml
@@ -16,6 +17,16 @@ from caliper.harness.base import (
     ProcessResult,
 )
 from caliper.harness.hermes import HERMES_CONFIG, HermesHarness
+from caliper.schema.results import (
+    AggregateScore,
+    AttemptRecord,
+    McpUsage,
+    Outcome,
+    RunMeta,
+    RunResults,
+    TaskResult,
+    TranscriptTurn,
+)
 from caliper.schema.spec import McpServer
 from caliper.skills import resolve_skills
 
@@ -810,3 +821,405 @@ def test_hermes_credit_failure_raises_configuration_error(
         )
     # Credits are bought, not logged into.
     assert type(exc.value) is HarnessConfigurationError
+
+
+def _run_hermes_export(monkeypatch, tmp_path, export: dict, *, mcp_servers=None):
+    monkeypatch.setattr(
+        "caliper.harness.mcp.preflight_stdio_servers", lambda *a, **kw: None
+    )
+    home = _fake_home(tmp_path)
+    iso = tmp_path / "iso"
+    iso.mkdir(exist_ok=True)
+
+    def fake_run(cmd, **kwargs):
+        if cmd[1:] == ["--version"]:
+            return _version(cmd)
+        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(export), stderr="")
+
+    _install(monkeypatch, home, fake_run)
+    return HermesHarness().run(
+        run_context(
+            prompt="Call echo",
+            model=None,
+            timeout=30,
+            isolated_home=str(iso),
+            mcp_servers=mcp_servers,
+        )
+    )
+
+
+def _mcp_usage_for_hermes(transcript, servers: list[str]) -> list[McpUsage]:
+    turns = [
+        TranscriptTurn(
+            role=t.role,
+            content=t.content,
+            tool_name=t.tool_name,
+            tool_input=t.tool_input,
+            tool_output=t.tool_output,
+        )
+        for t in transcript
+    ]
+    task = TaskResult(
+        task_id="task-001",
+        task_name="echo",
+        attempts=[
+            AttemptRecord(
+                attempt=1,
+                output="caliper",
+                duration_seconds=1.0,
+                outcome=Outcome.PASS,
+                transcript=turns,
+            )
+        ],
+    )
+    results = RunResults(
+        run=RunMeta(
+            spec="mcp-smoke",
+            timestamp=datetime.now(timezone.utc),
+            k=1,
+            backend="hermes",
+            mcp_servers=servers,
+        ),
+        task_results=[task],
+        aggregate=AggregateScore.from_task_results([task], k=1),
+    )
+    return McpUsage.from_run_results(results)
+
+
+def test_hermes_unwraps_deferred_tool_call_and_attributes_mcp_usage(
+    monkeypatch, tmp_path
+) -> None:
+    export = {
+        "source": "oneshot",
+        "model": "gpt-6-luna",
+        "messages": [
+            {"role": "user", "content": "Call secret_word."},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "call_desc",
+                        "type": "function",
+                        "function": {
+                            "name": "tool_describe",
+                            "arguments": '{"names": ["mcp__echo__secret_word"]}',
+                        },
+                    }
+                ],
+            },
+            {
+                "role": "tool",
+                "tool_name": "tool_describe",
+                "tool_call_id": "call_desc",
+                "content": '{"tools": {"mcp__echo__secret_word": {}}}',
+            },
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "call_mcp",
+                        "type": "function",
+                        "function": {
+                            "name": "tool_call",
+                            "arguments": json.dumps(
+                                {
+                                    "calls": [
+                                        {
+                                            "name": "mcp__echo__secret_word",
+                                            "arguments": {},
+                                        }
+                                    ]
+                                }
+                            ),
+                        },
+                    }
+                ],
+            },
+            {
+                "role": "tool",
+                "tool_name": "mcp__echo__secret_word",
+                "tool_call_id": "call_mcp",
+                "content": '{"result": "caliper"}',
+            },
+            {"role": "assistant", "content": "caliper"},
+        ],
+    }
+
+    result = _run_hermes_export(
+        monkeypatch,
+        tmp_path,
+        export,
+        mcp_servers={"echo": McpServer(command="python3")},
+    )
+
+    tool_uses = [t for t in result.transcript if t.role == "tool_use"]
+    assert [(t.tool_name, t.tool_input) for t in tool_uses] == [
+        ("tool_describe", {"names": ["mcp__echo__secret_word"]}),
+        ("mcp__echo__secret_word", {}),
+    ]
+    assert tool_uses[1].content == "[tool: mcp__echo__secret_word]"
+    assert _mcp_usage_for_hermes(result.transcript, ["echo"]) == [
+        McpUsage(server="echo", declared=True, used=1, observed=1, calls=1)
+    ]
+
+
+def test_hermes_unwraps_multi_entry_tool_call_with_dict_and_json_string_args(
+    monkeypatch, tmp_path
+) -> None:
+    export = {
+        "messages": [
+            {"role": "user", "content": "Run two tools."},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "function": {
+                            "name": "tool_call",
+                            "arguments": json.dumps(
+                                {
+                                    "calls": [
+                                        {
+                                            "name": "mcp__echo__first",
+                                            "arguments": {"x": 1},
+                                        },
+                                        {
+                                            "name": "mcp__echo__second",
+                                            "arguments": '{"y": 2}',
+                                        },
+                                        {
+                                            "name": "mcp__echo__third",
+                                        },
+                                    ]
+                                }
+                            ),
+                        }
+                    }
+                ],
+            },
+            {"role": "assistant", "content": "done"},
+        ]
+    }
+
+    result = _run_hermes_export(monkeypatch, tmp_path, export)
+
+    tool_uses = [t for t in result.transcript if t.role == "tool_use"]
+    assert [(t.tool_name, t.tool_input) for t in tool_uses] == [
+        ("mcp__echo__first", {"x": 1}),
+        ("mcp__echo__second", {"y": 2}),
+        ("mcp__echo__third", None),
+    ]
+    assert _mcp_usage_for_hermes(result.transcript, ["echo"]) == [
+        McpUsage(server="echo", declared=True, used=1, observed=1, calls=3)
+    ]
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"name": "mcp__echo__secret_word", "arguments": '{"k": "v"}'},
+        {
+            "calls": json.dumps(
+                [{"name": "mcp__echo__secret_word", "arguments": {"k": "v"}}]
+            )
+        },
+        {"calls": {"name": "mcp__echo__secret_word", "arguments": {"k": "v"}}},
+    ],
+)
+def test_hermes_unwraps_alternate_tool_call_envelopes(
+    monkeypatch, tmp_path, payload
+) -> None:
+    export = {
+        "messages": [
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "function": {
+                            "name": "tool_call",
+                            "arguments": json.dumps(payload),
+                        }
+                    }
+                ],
+            }
+        ]
+    }
+
+    result = _run_hermes_export(monkeypatch, tmp_path, export)
+
+    tool_uses = [t for t in result.transcript if t.role == "tool_use"]
+    assert [(t.tool_name, t.tool_input) for t in tool_uses] == [
+        ("mcp__echo__secret_word", {"k": "v"})
+    ]
+
+
+def test_hermes_attributes_direct_mcp_tool_call(monkeypatch, tmp_path) -> None:
+    export = {
+        "messages": [
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "function": {
+                            "name": "mcp__echo__secret_word",
+                            "arguments": "{}",
+                        }
+                    }
+                ],
+            },
+            {
+                "role": "tool",
+                "tool_name": "mcp__echo__secret_word",
+                "content": '{"result": "caliper"}',
+            },
+            {"role": "assistant", "content": "caliper"},
+        ]
+    }
+
+    result = _run_hermes_export(monkeypatch, tmp_path, export)
+
+    tool_uses = [t for t in result.transcript if t.role == "tool_use"]
+    assert [(t.tool_name, t.tool_input) for t in tool_uses] == [
+        ("mcp__echo__secret_word", {})
+    ]
+    assert _mcp_usage_for_hermes(result.transcript, ["echo"]) == [
+        McpUsage(server="echo", declared=True, used=1, observed=1, calls=1)
+    ]
+
+
+def test_hermes_normalizes_hyphenated_mcp_server_names(monkeypatch, tmp_path) -> None:
+    export = {
+        "messages": [
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "function": {
+                            "name": "tool_call",
+                            "arguments": json.dumps(
+                                {
+                                    "calls": [
+                                        {
+                                            "name": "mcp__my_echo__secret_word",
+                                            "arguments": {},
+                                        }
+                                    ]
+                                }
+                            ),
+                        }
+                    }
+                ],
+            },
+            {
+                "role": "tool",
+                "tool_name": "mcp__my_echo__secret_word",
+                "content": '{"result": "caliper"}',
+            },
+        ]
+    }
+
+    result = _run_hermes_export(
+        monkeypatch,
+        tmp_path / "hyphen",
+        export,
+        mcp_servers={"my-echo": McpServer(command="python3")},
+    )
+    assert [(t.role, t.tool_name) for t in result.transcript] == [
+        ("tool_use", "mcp__my-echo__secret_word"),
+        ("tool_result", "mcp__my-echo__secret_word"),
+    ]
+    assert _mcp_usage_for_hermes(result.transcript, ["my-echo"]) == [
+        McpUsage(server="my-echo", declared=True, used=1, observed=1, calls=1)
+    ]
+
+    # When both `my-echo` and `my_echo` are configured, the exact match wins.
+    both = _run_hermes_export(
+        monkeypatch,
+        tmp_path / "both",
+        export,
+        mcp_servers={
+            "my-echo": McpServer(command="python3"),
+            "my_echo": McpServer(command="python3"),
+        },
+    )
+    assert [(t.role, t.tool_name) for t in both.transcript] == [
+        ("tool_use", "mcp__my_echo__secret_word"),
+        ("tool_result", "mcp__my_echo__secret_word"),
+    ]
+
+
+def test_hermes_unwraps_deferred_non_mcp_tool_for_activation(
+    monkeypatch, tmp_path
+) -> None:
+    export = {
+        "messages": [
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "function": {
+                            "name": "tool_call",
+                            "arguments": json.dumps(
+                                {
+                                    "calls": [
+                                        {
+                                            "name": "skill_view",
+                                            "arguments": {"name": "my-skill"},
+                                        }
+                                    ]
+                                }
+                            ),
+                        }
+                    }
+                ],
+            }
+        ]
+    }
+
+    result = _run_hermes_export(monkeypatch, tmp_path, export)
+    detector = ActivationDetector(["my-skill"], HermesHarness.activation_tool_names)
+    assert detector.detect(result.transcript) == ["my-skill"]
+
+
+@pytest.mark.parametrize(
+    "raw_arguments",
+    [
+        None,
+        "",
+        "not json",
+        "{}",
+        json.dumps({"calls": []}),
+        json.dumps({"calls": "not-json"}),
+        json.dumps({"calls": 42}),
+        json.dumps({"calls": [123]}),
+        json.dumps({"calls": [{"arguments": {}}]}),
+        json.dumps({"calls": [{"name": "   "}]}),
+        json.dumps({"calls": [{"name": "mcp__echo__ok"}, {"name": ""}]}),
+    ],
+)
+def test_hermes_keeps_malformed_tool_call_as_tool_call(
+    monkeypatch, tmp_path, raw_arguments
+) -> None:
+    export = {
+        "messages": [
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"function": {"name": "tool_call", "arguments": raw_arguments}}
+                ],
+            }
+        ]
+    }
+
+    result = _run_hermes_export(monkeypatch, tmp_path, export)
+
+    tool_uses = [t for t in result.transcript if t.role == "tool_use"]
+    assert len(tool_uses) == 1
+    assert tool_uses[0].tool_name == "tool_call"

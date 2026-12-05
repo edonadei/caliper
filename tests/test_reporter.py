@@ -689,7 +689,7 @@ def _mcp_calls(results):
 
 def test_a_hermes_tool_result_is_not_counted_as_a_second_call() -> None:
     results = _mcp_run(
-        [("tool_use", "mcp_mail_read"), ("tool_result", "mcp_mail_read")],
+        [("tool_use", "mcp__mail__read"), ("tool_result", "mcp__mail__read")],
         ["mail"],
         backend="hermes",
     )
@@ -698,9 +698,20 @@ def test_a_hermes_tool_result_is_not_counted_as_a_second_call() -> None:
 
 def test_a_hermes_call_is_credited_to_the_longest_matching_server() -> None:
     results = _mcp_run(
+        [("tool_use", "mcp__mail__archive__read")],
+        ["mail", "mail__archive"],
+        backend="hermes",
+    )
+    stats = _mcp_calls(results)
+    assert stats["mail__archive"] == (1, 1, 1)
+    assert stats["mail"] == (0, 1, 0)
+
+
+def test_an_antigravity_call_is_credited_to_the_longest_matching_server() -> None:
+    results = _mcp_run(
         [("tool_use", "mcp_mail_archive_read")],
         ["mail", "mail_archive"],
-        backend="hermes",
+        backend="antigravity",
     )
     stats = _mcp_calls(results)
     assert stats["mail_archive"] == (1, 1, 1)
@@ -745,9 +756,16 @@ def test_a_server_name_containing_the_separator_is_matched_whole() -> None:
 
 
 def test_a_hermes_server_with_a_leading_underscore_is_counted() -> None:
-    # `mcp__mail_read` is hermes' single-underscore form for server `_mail`;
+    results = _mcp_run([("tool_use", "mcp___mail__read")], ["_mail"], backend="hermes")
+    assert _mcp_calls(results)["_mail"] == (1, 1, 1)
+
+
+def test_an_antigravity_server_with_a_leading_underscore_is_counted() -> None:
+    # `mcp__mail_read` is antigravity's single-underscore form for server `_mail`;
     # the backend, not the name, says which form it is.
-    results = _mcp_run([("tool_use", "mcp__mail_read")], ["_mail"], backend="hermes")
+    results = _mcp_run(
+        [("tool_use", "mcp__mail_read")], ["_mail"], backend="antigravity"
+    )
     assert _mcp_calls(results)["_mail"] == (1, 1, 1)
 
 
