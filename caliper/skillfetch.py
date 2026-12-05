@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import os
 import re
 import shutil
@@ -94,9 +93,12 @@ class SkillFetcher:
     def _resolve(self, src: GitSkillSource, label: str, repo_dir: Path):
         ref, key = src.ref, src.ref or "HEAD"
         oid = ref if ref and re.fullmatch(r"[0-9a-f]{7,40}", ref) else None
-        memo_path, memo = repo_dir / "refs.json", {}
-        with suppress(OSError, ValueError):
-            memo = json.loads(memo_path.read_text("utf-8"))
+        memo_path, memo = repo_dir / "refs.txt", {}
+        with suppress(OSError, UnicodeDecodeError):
+            for line in memo_path.read_text(encoding="utf-8").splitlines():
+                ref_k, _, sha_v = line.partition("\t")
+                if ref_k and sha_v:
+                    memo[ref_k] = sha_v
         cached = memo.get(key)
         remembered = cached if cached and _is_checkout(repo_dir / cached) else None
         prefix: str | None = None
@@ -127,7 +129,8 @@ class SkillFetcher:
         memo[key] = sha
         with suppress(OSError):
             memo_path.parent.mkdir(parents=True, exist_ok=True)
-            memo_path.write_text(json.dumps(memo), "utf-8")
+            lines = "".join(f"{k}\t{v}\n" for k, v in sorted(memo.items()))
+            memo_path.write_text(lines, encoding="utf-8")
         return sha, False
 
     @contextmanager
@@ -144,11 +147,18 @@ class SkillFetcher:
 
     def _expand(self, src: GitSkillSource, label: str) -> str:
         hint = "full 40-character commit"
-        probe = ("-c", "protocol.version=2", "ls-remote", "origin", "refs/caliper/none")
         with self._scratch_repo(self.root, ".expand-", src.repo, bare=True) as tmp:
             trace = tmp / "trace.pkt"
-            self._git(*probe, cwd=tmp, env={"GIT_TRACE_PACKET": str(trace)})
-            pkt = trace.read_text(errors="replace") if trace.is_file() else ""
+            env = {
+                "GIT_TRACE_PACKET": str(trace),
+                "GIT_CONFIG_COUNT": "1",
+                "GIT_CONFIG_KEY_0": "protocol.version",
+                "GIT_CONFIG_VALUE_0": "2",
+            }
+            self._git("ls-remote", "origin", "refs/caliper/none", cwd=tmp, env=env)
+            pkt = ""
+            with suppress(OSError):
+                pkt = trace.read_text(encoding="utf-8", errors="replace")
             if not re.search(r"< fetch=[^\n]*\bfilter\b", pkt):
                 msg = f"{label}: does not support partial fetches ({hint})"
                 raise SkillFetchError(msg)

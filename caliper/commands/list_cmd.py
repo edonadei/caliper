@@ -6,7 +6,7 @@ from rich import box
 from rich.table import Column, Table
 
 from caliper.commands.diagnosis import BadInput, console, fail, fail_on
-from caliper.commands.report import FormatOpt, OutputFormat
+from caliper.commands.report import OutputFormat
 from caliper.reporter import RULE_GLYPH, UNUSABLE_GLYPH
 from caliper.runstore import RunStore, UnreadableRun, UnusableResultsRoot
 from caliper.schema.results import RunResults
@@ -47,7 +47,12 @@ def _print_table(
 
 def list_cmd_fn(
     spec: str | None = typer.Argument(None, help="Spec name to list runs for"),
-    fmt: FormatOpt = OutputFormat.TABLE,
+    fmt: OutputFormat = typer.Option(
+        OutputFormat.TABLE,
+        "--format",
+        "-f",
+        help="Output format: table or json (json needs a spec)",
+    ),
 ) -> None:
     # Discovered results root shared by all commands (docs/adr/0022).
     store = RunStore.discover()

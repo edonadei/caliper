@@ -38,14 +38,35 @@ def run_cmd(
     k: int = typer.Option(3, "--k", help="Attempts per task"),
     workers: int = typer.Option(4, "--workers", help="Parallel attempts across tasks"),
     timeout: int = typer.Option(120, "--timeout", help="Seconds per attempt"),
-    fail_fast_unusable: int = typer.Option(0, "--fail-fast", min=0, help="Fail-fast"),
-    ablate: list[str] | None = typer.Option(None, "--ablate", help="Omit skill/mcp"),
+    fail_fast_unusable: int = typer.Option(
+        0,
+        "--fail-fast",
+        min=0,
+        help="Stop a task after N consecutive infra_error/timeout attempts (0 disables; retries don't count)",
+    ),
+    ablate: list[str] | None = typer.Option(
+        None,
+        "--ablate",
+        help="Omit a declared skill or mcp: server (repeatable; qualify with skill:/mcp:)",
+    ),
     output: Path | None = typer.Option(None, "--output", help="Save JSON to path"),
     verbose: bool = typer.Option(False, "--verbose", "-v", help="Show reasoning"),
-    model: str | None = typer.Option(None, "--model", "-m", help="Skill backend/model"),
-    judge_model: str | None = typer.Option(None, "--judge-model", help="Judge model"),
+    model: str | None = typer.Option(
+        None,
+        "--model",
+        "-m",
+        help="Override skill <backend>:<model> (e.g. codex:gpt-5-codex or claude-sonnet-4-6)",
+    ),
+    judge_model: str | None = typer.Option(
+        None,
+        "--judge-model",
+        help="Judge <backend>:<model> (default: --model backend on its CLI default)",
+    ),
     user_customizations: bool | None = typer.Option(
-        None, _USER_CUST_FLAG, show_default=False, help="Load user customizations"
+        None,
+        _USER_CUST_FLAG,
+        show_default=False,
+        help="Load user skills/plugins/rules/settings/connectors alongside spec (omitted: spec's user_customizations, else on; --no-user-customizations isolates)",
     ),
 ) -> None:
     t_err = f"--timeout must be at least 1 second, got {timeout}: every attempt would time out before the agent started."
@@ -74,7 +95,7 @@ def run_cmd(
             src = s if choice.source == "flag" else "user_customizations: true (spec)"
             h = "\n[dim]  --no-user-customizations runs it isolated.[/dim]"
             hint = h if user_customizations is None else ""
-            msg = f"[yellow]⚠ {src}:[/yellow] attempts get {what}. The score depends on this setup, and attempts can act on those accounts without asking.{hint}"
+            msg = f"[yellow]{reporter.WARN_GLYPH} {src}:[/yellow] attempts get {what}. The score depends on this setup, and attempts can act on those accounts without asking.{hint}"
         diag.console.print(msg)
     progress, task_ids = make_progress([t.name for t in spec.tasks], k)
     names = {t.id: t.name for t in spec.tasks}
@@ -105,7 +126,7 @@ def run_cmd(
 
     def handle_sigint(_sig: int, _frame: object) -> None:
         signal.signal(signal.SIGINT, prev_sig)
-        msg = "\n[yellow]⊘ Stopping.[/yellow] Killing the attempts in flight and saving what already ran.\n[dim]  Ctrl-C again to quit without saving.[/dim]"
+        msg = f"\n[yellow]{reporter.UNUSABLE_GLYPH} Stopping.[/yellow] Killing the attempts in flight and saving what already ran.\n[dim]  Ctrl-C again to quit without saving.[/dim]"
         progress.console.print(msg)
         cancel.request()
 
@@ -200,14 +221,14 @@ def _save_and_report(res: schema.RunResults, out: Path | None, verbose: bool) ->
     except (OSError, UnusableResultsRoot) as exc:
         not_saved, pfx = exc, f"caliper-{res.run.spec}-"
         with tempfile.NamedTemporaryFile(
-            "w", prefix=pfx, suffix=".json", delete=False
+            "w", encoding="utf-8", prefix=pfx, suffix=".json", delete=False
         ) as f:
             f.write(payload)
             saved_path = Path(f.name)
     if out:
         try:
             out.parent.mkdir(parents=True, exist_ok=True)
-            out.write_text(payload)
+            out.write_text(payload, encoding="utf-8")
         except OSError as exc:
             err = f"[yellow]Could not write --output {out}: {exc}[/yellow]"
             diag.console.print(err)

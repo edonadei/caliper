@@ -134,7 +134,10 @@ class ChatGPTAccount:
 
         claims = self._identity(tokens.get("id_token"), cid, nonce)
         sub, email, iss = claims["sub"], claims.get("email"), claims["iss"]
-        _require(saved.get("subject") in (None, sub), "Run `caliper logout chatgpt`.")
+        _require(
+            saved.get("subject") in (None, sub),
+            "Different ChatGPT account; run `caliper logout chatgpt` first.",
+        )
         scope = tokens.get("scope", "").split()
         _require(PLAN_SCOPE in scope, "Plan usage not allowed; re-login to allow.")
         base = {"client_id": cid, "issuer": iss, "subject": sub, "email": email}
@@ -217,7 +220,11 @@ class ChatGPTAccount:
             ep = disc.get("revocation_endpoint") if status == 200 else None
             cid, tok = rec["client_id"], rec["refresh_token"]
             form = {"token": tok, "token_type_hint": "refresh_token", "client_id": cid}
-            revoked = isinstance(ep, str) and _http_json(ep, form, retry=True)[0] == 200
+            revoked = (
+                isinstance(ep, str)
+                and ep.startswith(("http://", "https://"))
+                and _http_json(ep, form, retry=True)[0] == 200
+            )
             self.path.unlink()
         return revoked
 
@@ -237,16 +244,16 @@ def _lapsed(reason: str) -> hb.LoginRequired:
 
 
 def _http_json(url: str, form: dict[str, str] | None = None, retry: bool = False):
-    req = request.Request(url, parse.urlencode(form).encode() if form else None)
+    data = parse.urlencode(form).encode() if form else None
     for delay in (1, 3, 0) if retry else (0,):
         status: int | None = None
         raw, body = b"", {}
         try:
-            with request.urlopen(req, timeout=30) as reply:
+            with request.urlopen(request.Request(url, data), timeout=30) as reply:
                 status, raw = reply.status, reply.read()
         except error.HTTPError as exc:
             status, raw = exc.code, exc.read()
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             body = {"error": str(exc)}
         body = hb.json_dict(raw.decode(errors="replace")) or body
         if (status is not None and status < 500 and status != 429) or not delay:

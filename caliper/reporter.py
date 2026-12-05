@@ -1,5 +1,6 @@
 """Terminal rendering for `caliper run`, `caliper report` and `caliper compare` (docs/adr/0014)."""
 
+from collections import Counter
 from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
 from typing import TypeVar
@@ -144,18 +145,22 @@ def _relative(
     return _txt(f"{sign}{abs(delta / before) * 100:.0f}%", style)
 
 
-def _eng(r: _EngSrc, judge: bool = False, src: bool = True) -> Text:
+def _eng(source: _EngSrc, judge: bool = False, show_source: bool = True) -> Text:
     """`backend · model · effort`, tagging settings-sourced effort (docs/adr/0045)."""
-    es: str | None = None
-    if isinstance(r, tuple):
-        b, m, e = r
+    effort_source: str | None = None
+    if isinstance(source, tuple):
+        backend, model, effort = source
     elif judge:
-        b, m, e = r.judge_backend, r.judge_model or "default model", r.judge_effort
+        backend = source.judge_backend
+        model = source.judge_model or "default model"
+        effort = source.judge_effort
     else:
-        b, m, e, es = r.backend, r.model, r.effort, r.effort_source if src else None
-    parts = [b or "?"] + ([m or "default model"] if m or e else [])
-    if e:
-        parts.append(f"{e} (your settings)" if es == "config" else e)
+        backend, model, effort = source.backend, source.model, source.effort
+        effort_source = source.effort_source if show_source else None
+    parts = [backend or "?"] + ([model or "default model"] if model or effort else [])
+    if effort:
+        label = f"{effort} (your settings)" if effort_source == "config" else effort
+        parts.append(label)
     return _txt(f" {_SEP} ".join(parts), "cyan")
 
 
@@ -166,22 +171,30 @@ def _join_text(parts: Sequence[Text], sep: str = ", ", empty: str = "") -> Text:
     return Text.assemble(parts[0], *(x for p in parts[1:] for x in ((sep, st), p)))
 
 
-def _marks(src: Sequence[Outcome | None] | schema.TaskResult, k: int) -> Text:
-    if isinstance(src, schema.TaskResult):
-        m, err = _ACT_OUTCOME, Outcome.INFRA_ERROR
-        src = [
-            m[a.activation_passed] if a.outcome.is_activation_usable else err
-            for a in src.attempts
+def _marks(source: Sequence[Outcome | None] | schema.TaskResult, k: int) -> Text:
+    if isinstance(source, schema.TaskResult):
+        source = [
+            _ACT_OUTCOME[att.activation_passed]
+            if att.outcome.is_activation_usable
+            else Outcome.INFRA_ERROR
+            for att in source.attempts
         ]
-    padded = [_OUTCOME_MARK.get(o, (_CROSS, "bold red")) for o in src]
+    padded = [_OUTCOME_MARK.get(out, (_CROSS, "bold red")) for out in source]
     padded += [(_PENDING, "dim")] * max(0, k - len(padded))
     if k <= _STRIP_MAX:
-        cells = [_txt(g, "dim green" if g == _CHECK else s) for g, s in padded]
+        cells = [
+            _txt(glyph, "dim green" if glyph == _CHECK else style)
+            for glyph, style in padded
+        ]
         return _join_text(cells, " ")
-    c = {g: sum(1 for x, _ in padded if x == g) for g, _ in padded}
-    s = dict(padded)
+    counts, styles = Counter(glyph for glyph, _ in padded), dict(padded)
     order = (_CHECK, _CROSS, _WARN, _UNUSABLE, _RULE, _PENDING)
-    return _join_text([_txt(f"{g}{c[g]}", s[g]) for g in order if g in c], " ")
+    tallies = [
+        _txt(f"{glyph}{counts[glyph]}", styles[glyph])
+        for glyph in order
+        if glyph in counts
+    ]
+    return _join_text(tallies, " ")
 
 
 def _rate_cell(score: float | None, ev: _Cell = "", style: str | None = "") -> Text:
@@ -297,8 +310,9 @@ def update_progress(
     if (tid := task_ids.get(task_name)) is None:
         return
     if by_attempt is not None:
-        items: Sequence[Outcome | None] = [by_attempt.get(n) for n in range(1, k + 1)]
-        done = len(by_attempt)
+        placed = dict(by_attempt)
+        items: Sequence[Outcome | None] = [placed.get(n) for n in range(1, k + 1)]
+        done = len(placed)
     else:
         items = list(counts.outcomes) if counts is not None else []
         done = len(items)
@@ -596,7 +610,7 @@ def print_comparison(comp: schema.RunComparison, verbose: bool = False) -> None:
         if delta is None or abs(delta) < 1e-9:
             return ("bold red" if reg else neutral), _txt(_RULE)
         worse = delta < 0 if reg is None else reg
-        st = "bold red" if reg or delta < 0 else "bold green" if delta > 0 else neutral
+        st = "bold red" if worse else "bold green" if delta > 0 else neutral
         return st, _txt(_fmt_score(delta, "+"), "red" if worse else "green")
 
     env_st = "bold cyan" if labelled else "yellow"
@@ -633,7 +647,7 @@ def print_comparison(comp: schema.RunComparison, verbose: bool = False) -> None:
         return t.append("  interrupted", "yellow") if m.interrupted else t
 
     add("run", run_id(a), run_id(b))
-    diff_eng = _eng(a, src=False).plain != _eng(b, src=False).plain
+    diff_eng = _eng(a, show_source=False).plain != _eng(b, show_source=False).plain
     env("engine", _eng(a), _eng(b), diff_eng, "bold cyan")
     cli("cli", a.cli_version, b.cli_version)
     if a.judge_backend or b.judge_backend:

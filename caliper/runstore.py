@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import suppress
+from dataclasses import dataclass
 from pathlib import Path
 
 from caliper.schema.results import RunResults
@@ -21,11 +22,17 @@ class UnreadableRun(Exception):
 class UnusableResultsRoot(Exception): ...
 
 
+@dataclass(frozen=True)
 class RunStore:
-    def __init__(self, root: Path = Path()) -> None:
-        self.root = root
-        self.caliper_dir = root / CALIPER_DIR
-        self.results_dir = self.caliper_dir / RESULTS_DIR
+    root: Path = Path()
+
+    @property
+    def caliper_dir(self) -> Path:
+        return self.root / CALIPER_DIR
+
+    @property
+    def results_dir(self) -> Path:
+        return self.caliper_dir / RESULTS_DIR
 
     @classmethod
     def discover(cls, start: Path | None = None) -> RunStore:
@@ -64,7 +71,7 @@ class RunStore:
         stamp, n = results.run.timestamp.strftime("%Y-%m-%dT%H-%M-%SZ"), 1
         while True:
             out_file = out_dir / f"{stamp}{'' if n == 1 else f'-{n}'}.json"
-            with suppress(FileExistsError), out_file.open("x") as fh:
+            with suppress(FileExistsError), out_file.open("x", encoding="utf-8") as fh:
                 fh.write(payload)
                 return out_file
             n += 1
@@ -72,11 +79,12 @@ class RunStore:
     @staticmethod
     def load(path: Path) -> RunResults:
         try:
-            return RunResults.model_validate_json(path.read_text())
+            return RunResults.model_validate_json(path.read_text(encoding="utf-8"))
         except Exception as exc:
             raise UnreadableRun(path, exc) from exc
 
-    def spec_ref(self, ref: str) -> str:
+    @staticmethod
+    def spec_ref(ref: str) -> str:
         return spec_name(Path(ref)) if ref.endswith(".eval.yaml") else ref
 
     def resolve(self, spec_or_file: str, run: str | None = None) -> Path | None:

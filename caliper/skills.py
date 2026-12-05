@@ -131,7 +131,7 @@ def validate_activates(tasks, refs: list[SkillRef], *, closed: bool = True) -> N
     for task in tasks if closed else ():
         if unknown := [n for n in (task.activates or []) if n not in declared]:
             listed = ", ".join(sorted(declared)) or "(none)"
-            msg = f"Task '{task.name}': {unknown} not declared ({listed})."
+            msg = f"Task '{task.name}': {', '.join(unknown)} not declared ({listed})."
             raise SkillResolutionError(msg)
 
 

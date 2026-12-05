@@ -14,7 +14,10 @@ class OutputFormat(str, Enum):
     JSON = "json"
 
 
-FormatOpt = Annotated[OutputFormat, typer.Option("--format", "-f", help="table/json")]
+FormatOpt = Annotated[
+    OutputFormat,
+    typer.Option("--format", "-f", help="Output format: table or json"),
+]
 
 
 def resolve_run(

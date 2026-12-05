@@ -662,11 +662,13 @@ class RunComparison(BaseModel):
 
     @property
     def comparable(self) -> list[TaskComparison]:
-        return [tc for tc in self.matched if tc.delta is not None]
+        return [tc for tc in self.matched if None not in (tc.a_score, tc.b_score)]
 
     @property
     def activation_comparable(self) -> list[TaskComparison]:
-        return [tc for tc in self.matched if tc.activation_delta is not None]
+        return [
+            tc for tc in self.matched if None not in (tc.a_activation, tc.b_activation)
+        ]
 
     def _avg(self, items: list[TaskComparison], attr: str) -> float | None:
         vals: list[float] = [getattr(tc, attr) for tc in items]
@@ -727,8 +729,11 @@ class RunComparison(BaseModel):
 
     @_computed
     def unmeasured(self) -> list[str]:
-        missing = [tc for tc in self.matched if not tc.probe and tc.delta is None]
-        return [tc.task_name for tc in missing]
+        return [
+            tc.task_name
+            for tc in self.matched
+            if not tc.probe and None in (tc.a_score, tc.b_score)
+        ]
 
     @_computed
     def token_delta(self) -> int:

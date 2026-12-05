@@ -8,7 +8,12 @@ from caliper.commands import compare, list_cmd, login, report, run, telemetry, v
 from caliper.commands.diagnosis import ExitCode
 from caliper.telemetry import TelemetryCommand
 
-_USAGE_ERROR: Any = typer.BadParameter.__base__
+# Whichever click typer raises from: its own vendored copy from 0.26, else click.
+_USAGE_ERROR = next(
+    c
+    for c in typer.BadParameter.__mro__
+    if issubclass(c, Exception) and c.__name__ == "UsageError"
+)
 
 
 class _CaliperGroup(TyperGroup):
@@ -19,7 +24,8 @@ class _CaliperGroup(TyperGroup):
             return fn(*args)
         except _USAGE_ERROR as err:
             if type(err).__name__ != "NoArgsIsHelpError":
-                err.exit_code = ExitCode.BAD_INPUT
+                usage: Any = err  # click types exit_code as a class constant
+                usage.exit_code = ExitCode.BAD_INPUT
             raise
 
     def parse_args(self, ctx: Any, args: list[str]) -> list[str]:
