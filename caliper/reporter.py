@@ -121,6 +121,12 @@ def _fmt_duration(seconds: float) -> str:
     return f"{t // 60}m {t % 60}s" if t < 3600 else f"{t // 3600}h {(t % 3600) // 60}m"
 
 
+def _fmt_tool_duration(seconds: float) -> str:
+    if seconds < 0.1:
+        return f"{seconds:.2f}s"
+    return f"{seconds:.1f}s" if seconds < 60 else _fmt_duration(seconds)
+
+
 def _fmt_score(score: float | None, sign: str = "") -> str:
     if score is None:
         return _RULE
@@ -463,6 +469,7 @@ def print_results(results: schema.RunResults, verbose: bool = False) -> None:
     mcp_rows = schema.McpUsage.from_run_results(results)
     if any(r.observed for r in mcp_rows) or run.ablated_servers:
         _heading("MCP servers", "tool calls, from transcripts")
+        show_time = any(r.tool_seconds is not None for r in mcp_rows)
         m_body: list[_Row] = []
         for r in mcp_rows:
             st = "" if r.used else "dim"
@@ -471,11 +478,44 @@ def print_results(results: schema.RunResults, verbose: bool = False) -> None:
                 name.append("  user", "yellow")
             rate = r.used / r.observed if r.observed else None
             called = _rate_cell(rate, f"{r.used}/{r.observed} attempts", st)
-            m_body.append((name, called, _txt(str(r.calls), "" if r.calls else "dim")))
-        m_body.extend(
-            (_txt(n, "dim strike"), rm_lbl, Text()) for n in run.ablated_servers
-        )
-        _table(("Server", "called in", _col("calls", True)), m_body)
+            row: list[_Cell] = [
+                name,
+                called,
+                _txt(str(r.calls), "" if r.calls else "dim"),
+            ]
+            if show_time:
+                dur = (
+                    _txt(_fmt_tool_duration(r.tool_seconds), "")
+                    if r.tool_seconds is not None
+                    else _txt(_RULE)
+                )
+                row.append(dur)
+            m_body.append(row)
+        for n in run.ablated_servers:
+            ab_row: list[_Cell] = [_txt(n, "dim strike"), rm_lbl, Text()]
+            if show_time:
+                ab_row.append(Text())
+            m_body.append(ab_row)
+        m_cols: list[Column | str] = ["Server", "called in", _col("calls", True)]
+        if show_time:
+            m_cols.append(_col("time", True))
+        _table(m_cols, m_body)
+
+    if verbose and (tool_rows := schema.ToolUsage.from_run_results(results)):
+        _heading("Tools", f"per-call sums, from transcripts {_SEP} slowest first")
+        t_cols = ("Tool", _col("calls", True), _col("total", True), _col("avg", True))
+        t_rows: list[_Row] = [
+            (
+                Text(r.tool),
+                Text(str(r.calls)),
+                Text(_fmt_tool_duration(r.total_seconds)),
+                _txt(_fmt_tool_duration(r.avg_seconds))
+                if r.avg_seconds is not None
+                else _txt(_RULE),
+            )
+            for r in tool_rows
+        ]
+        _table(t_cols, t_rows)
 
     notes: list[_Note] = []
     add_n = notes.append
@@ -513,6 +553,13 @@ def print_results(results: schema.RunResults, verbose: bool = False) -> None:
     if usage.tokens_reported:
         body = f"{_fmt_tokens(usage.prompt_tokens)} in / {_fmt_tokens(usage.output_tokens)} out"
         add_n((2, _SEP, "tokens", body, ""))
+    if usage.tool_timed_attempts:
+        parts = [_fmt_duration(usage.tool_seconds)]
+        if (tool_per := usage.tool_per_attempt) is not None:
+            parts.append(f"{tool_per:.1f}s per attempt")
+        if (share := usage.tool_share) is not None:
+            parts.append(f"{round(share * 100)}% of wall")
+        add_n((2, _SEP, "tool time", f" {_SEP} ".join(parts), "part of wall"))
     if (per := usage.judge_per_attempt) is not None:
         dur = _fmt_duration(usage.judge_seconds)
         detail = f"{dur} {_SEP} {per:.1f}s per graded attempt"
@@ -551,6 +598,8 @@ def _task_panel(task: schema.TaskResult, k: int, verbose: bool, ablated: bool) -
             key = _ACT_OUTCOME[att.activation_passed]
         glyph, style = _OUTCOME_MARK.get(key, (_CROSS, "bold red"))
         meta = _txt(f"{att.duration_seconds:.1f}s")
+        if att.tool_seconds is not None:
+            meta.append(f" ({att.tool_seconds:.1f}s tools)", "dim")
         if att.usage is not None and att.usage.total_tokens:
             meta.append(f" {_SEP} {_fmt_tokens(att.usage.total_tokens)} tokens", "dim")
         if not (att.outcome.is_usable or att.outcome == Outcome.NOT_CHECKED):
@@ -730,18 +779,25 @@ def print_comparison(comp: schema.RunComparison, verbose: bool = False) -> None:
         footer = [(_txt("Success", "bold"), na, na, msg)]
     ua, ub = comp.a_usage, comp.b_usage
 
-    def cpair(u: schema.UsageTotals, tok: bool) -> Text:
-        v = u.total_tokens if tok else u.wall_seconds
-        e = u.tokens_per_attempt if tok else u.wall_per_attempt
-        t = Text((_fmt_tokens(v) if tok else _fmt_duration(v)).rjust(_RATE_W))
-        et = None if e is None else (_fmt_tokens(e) if tok else f"{e:.1f}s")
+    def cpair(total: float, each: float | None, tok: bool = False) -> Text:
+        t = Text((_fmt_tokens(total) if tok else _fmt_duration(total)).rjust(_RATE_W))
+        et = None if each is None else (_fmt_tokens(each) if tok else f"{each:.1f}s")
         return t if et is None else t.append(f"  {et} each", "dim")
 
     if ua.tokens_reported and ub.tokens_reported:
         rel = _relative(ua.total_tokens, ub.total_tokens, _fmt_tokens)
-        footer.append((_txt("Tokens", "bold"), cpair(ua, True), cpair(ub, True), rel))
+        ta = cpair(ua.total_tokens, ua.tokens_per_attempt, True)
+        tb = cpair(ub.total_tokens, ub.tokens_per_attempt, True)
+        footer.append((_txt("Tokens", "bold"), ta, tb, rel))
     rel = _relative(ua.wall_seconds, ub.wall_seconds, _fmt_duration)
-    footer.append((_txt("Wall", "bold"), cpair(ua, False), cpair(ub, False), rel))
+    ta = cpair(ua.wall_seconds, ua.wall_per_attempt)
+    tb = cpair(ub.wall_seconds, ub.wall_per_attempt)
+    footer.append((_txt("Wall", "bold"), ta, tb, rel))
+    if ua.tool_timed_attempts and ub.tool_timed_attempts:
+        rel = _relative(ua.tool_seconds, ub.tool_seconds, _fmt_duration)
+        ta = cpair(ua.tool_seconds, ua.tool_per_attempt)
+        tb = cpair(ub.tool_seconds, ub.tool_per_attempt)
+        footer.append((_txt("Tools", "bold"), ta, tb, rel))
     _table(cols, rows, footer)
 
     if verbose:
