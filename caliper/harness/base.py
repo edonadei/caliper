@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import os
 import re
+import selectors
 import shlex
 import shutil
 import subprocess
@@ -59,6 +61,7 @@ class ConversationTurn:
     tool_name: str | None = None
     tool_input: dict | None = None
     tool_output: str | None = None
+    duration_seconds: float | None = None
 
 
 @dataclass
@@ -80,6 +83,7 @@ class AttemptResult:
     user_skill_names: list[str] = field(default_factory=list)
     user_skill_paths: dict[str, str] = field(default_factory=dict)
     builtin_skill_names: list[str] | None = None
+    tool_seconds: float | None = None
 
 
 @dataclass
@@ -117,6 +121,8 @@ class ProcessResult:
     returncode: int
     timed_out: bool
     cancelled: bool = False  # docs/adr/0018
+    stdout_lines: list[tuple[float, str]] | None = None
+    end_monotonic: float | None = None
 
 
 @dataclass
@@ -130,6 +136,7 @@ class AgentReport:
     exposed_skills: list[str] | None = None
     read_usage: Callable[[], TokenUsage | None] | None = None
     read_mcp_servers: Callable[[], Iterable[str] | None] | None = None
+    read_tool_seconds: Callable[[], float | None] | None = None
 
     def say(self, text: str, *, final: bool = True) -> None:
         self.transcript.append(ConversationTurn("assistant", text))
@@ -142,12 +149,22 @@ class AgentReport:
         args: object = None,
         out: object = _UNSET,
         text: str = "",
-    ) -> None:
+        *,
+        duration_seconds: float | None = None,
+    ) -> ConversationTurn:
         inp = args if isinstance(args, dict) else None
         msg = text or f"[tool: {name}]"
-        self.transcript.append(ConversationTurn("tool_use", msg, name, inp))
+        turn = ConversationTurn(
+            "tool_use",
+            msg,
+            name,
+            inp,
+            duration_seconds=valid_seconds(duration_seconds),
+        )
+        self.transcript.append(turn)
         if out is not _UNSET:
             self.tool_result(out)
+        return turn
 
     def tool_result(self, output: object, tool_name: str | None = None) -> None:
         out = output if isinstance(output, str) else ""
@@ -165,6 +182,16 @@ class AgentReport:
     def mcp_servers(self) -> Iterable[str] | None:
         with contextlib.suppress(Exception):
             return self.read_mcp_servers() if self.read_mcp_servers else None
+        return None
+
+    @property
+    def tool_seconds(self) -> float | None:
+        with contextlib.suppress(Exception):
+            return (
+                valid_seconds(self.read_tool_seconds())
+                if self.read_tool_seconds
+                else None
+            )
         return None
 
     @property
@@ -217,8 +244,48 @@ def write_private(path: Path, text: str) -> None:
         raise
 
 
+def valid_seconds(val: object) -> float | None:
+    if (
+        isinstance(val, (int, float))
+        and not isinstance(val, bool)
+        and math.isfinite(val)
+        and val >= 0
+    ):
+        return 0.0 if val == 0 else float(val)
+    return None
+
+
+def merge_intervals(intervals: Iterable[tuple[float, float]]) -> float:
+    spans = sorted(
+        (float(lo), float(hi))
+        for lo, hi in intervals
+        if math.isfinite(lo) and math.isfinite(hi) and hi > lo
+    )
+    if not spans:
+        return 0.0
+    total = 0.0
+    cur_lo, cur_hi = spans[0]
+    for lo, hi in spans[1:]:
+        if lo <= cur_hi:
+            cur_hi = max(cur_hi, hi)
+        else:
+            total += cur_hi - cur_lo
+            cur_lo, cur_hi = lo, hi
+    return total + (cur_hi - cur_lo)
+
+
 def stream_events(stdout: str) -> Iterator[dict]:
     return (ev for line in stdout.splitlines() if (ev := json_dict(line)) is not None)
+
+
+def timed_stream_events(proc: ProcessResult) -> Iterator[tuple[float | None, dict]]:
+    if proc.stdout_lines is not None:
+        for ts, line in proc.stdout_lines:
+            if (ev := json_dict(line)) is not None:
+                yield ts, ev
+        return
+    for ev in stream_events(proc.stdout):
+        yield None, ev
 
 
 def qualified_model(provider: object, model: object) -> str | None:
@@ -288,37 +355,36 @@ def _run_probe(cmd: list[str], *, timeout: int, env: _Env | None = None):
     return None
 
 
-def _communicate(proc: subprocess.Popen, deadline: float) -> ProcessResult:
-    """Wait with timeout/cancel; chunk-read pipes on Windows for CancelSynchronousIo."""
-    win = os.name == "nt" and isinstance(proc, _REAL_POPEN)
-    stopped, bufs = threading.Event(), (bytearray(), bytearray())
-    readers: list[tuple[threading.Thread, IO[str]]] = []
+def _push_lines(
+    chunk: bytes,
+    pending: bytearray,
+    lines: list[tuple[float, str]],
+    now: float,
+) -> None:
+    pending.extend(chunk)
+    if b"\n" not in chunk:
+        return
+    parts = bytes(pending).split(b"\n")
+    pending[:] = parts.pop()
+    for raw in parts:
+        lines.append((now, raw.decode("utf-8", "replace").rstrip("\r")))
 
-    def drain(fd: int, out: bytearray) -> None:
-        with contextlib.suppress(OSError):
-            while not stopped.is_set() and (chunk := os.read(fd, 8192)):
-                out.extend(chunk)
 
+def _flush_lines(
+    pending: bytearray, lines: list[tuple[float, str]], now: float
+) -> None:
+    if pending:
+        lines.append((now, pending.decode("utf-8", "replace").rstrip("\r")))
+        pending.clear()
+
+
+def _communicate_fake(proc: subprocess.Popen, deadline: float) -> ProcessResult:
     def step(secs: float) -> tuple[bool, _IoBuf, _IoBuf]:
-        if not win:
-            try:
-                return True, *proc.communicate(timeout=secs)
-            except subprocess.TimeoutExpired as exc:
-                return False, exc.stdout, exc.stderr
-        until = time.monotonic() + secs
-        with contextlib.suppress(subprocess.TimeoutExpired):
-            proc.wait(timeout=max(0.0, until - time.monotonic()))
-            for t, _ in readers:
-                t.join(timeout=max(0.0, until - time.monotonic()))
-            return not any(t.is_alive() for t, _ in readers), *bufs
-        return False, *bufs
+        try:
+            return True, *proc.communicate(timeout=secs)
+        except subprocess.TimeoutExpired as exc:
+            return False, exc.stdout, exc.stderr
 
-    pairs = zip((proc.stdout, proc.stderr), bufs, strict=True) if win else ()
-    for s, buf in pairs:
-        if s is not None:
-            t = threading.Thread(target=drain, args=(s.fileno(), buf), daemon=True)
-            t.start()
-            readers.append((t, s))
     while True:
         done, out, err = step(max(0.001, min(0.1, deadline - time.monotonic())))
         if done:
@@ -330,6 +396,168 @@ def _communicate(proc: subprocess.Popen, deadline: float) -> ProcessResult:
         cancel.kill(proc)
         drained, dout, derr = step(_DRAIN_TIMEOUT)
         if not drained:
+            for pipe in (getattr(proc, "stdout", None), getattr(proc, "stderr", None)):
+                if pipe:
+                    pipe.close()
+        if interrupted:
+            return ProcessResult("", "interrupted", -9, False, cancelled=True)
+        return ProcessResult(_norm(out, dout), _norm(err, derr), 124, True)
+
+
+def _communicate_posix(proc: subprocess.Popen, deadline: float) -> ProcessResult:
+    out_buf, err_buf, pending = bytearray(), bytearray(), bytearray()
+    timed_lines: list[tuple[float, str]] = []
+    sel = selectors.DefaultSelector()
+
+    def unregister(fd: int, is_stdout: bool) -> None:
+        with contextlib.suppress(KeyError, ValueError):
+            sel.unregister(fd)
+        if is_stdout:
+            _flush_lines(pending, timed_lines, time.monotonic())
+
+    def drain_ready(timeout: float) -> bool:
+        events = sel.select(timeout=timeout)
+        if not events:
+            return False
+        for key, _ in events:
+            is_stdout = bool(key.data)
+            try:
+                chunk = os.read(key.fd, 65536)
+            except BlockingIOError:
+                continue
+            except OSError:
+                unregister(key.fd, is_stdout)
+                continue
+            if not chunk:
+                unregister(key.fd, is_stdout)
+                continue
+            if is_stdout:
+                now = time.monotonic()
+                out_buf.extend(chunk)
+                _push_lines(chunk, pending, timed_lines, now)
+            else:
+                err_buf.extend(chunk)
+        return True
+
+    def step(secs: float) -> bool:
+        until = time.monotonic() + secs
+        while sel.get_map():
+            rem = until - time.monotonic()
+            if rem <= 0 or not drain_ready(rem):
+                return False
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=max(0.0, until - time.monotonic()))
+            return True
+        return False
+
+    try:
+        for is_stdout, stream in ((True, proc.stdout), (False, proc.stderr)):
+            if stream is not None:
+                fd = stream.fileno()
+                os.set_blocking(fd, False)
+                sel.register(fd, selectors.EVENT_READ, is_stdout)
+        while True:
+            if step(max(0.001, min(0.1, deadline - time.monotonic()))):
+                end = time.monotonic()
+                _flush_lines(pending, timed_lines, end)
+                killed = cancel.was_killed(proc)
+                return ProcessResult(
+                    _norm(out_buf),
+                    _norm(err_buf),
+                    proc.returncode,
+                    False,
+                    killed,
+                    timed_lines,
+                    end,
+                )
+            interrupted = cancel.requested()
+            if not interrupted and time.monotonic() < deadline:
+                continue
+            cancel.kill(proc)
+            drained = step(_DRAIN_TIMEOUT)
+            if not drained:
+                for key in list(sel.get_map().values()):
+                    with contextlib.suppress(KeyError, ValueError):
+                        sel.unregister(key.fd)
+                for pipe in (proc.stdout, proc.stderr):
+                    if pipe is not None:
+                        pipe.close()
+            end = time.monotonic()
+            _flush_lines(pending, timed_lines, end)
+            if interrupted:
+                return ProcessResult(
+                    "", "interrupted", -9, False, cancelled=True, end_monotonic=end
+                )
+            return ProcessResult(
+                _norm(out_buf),
+                _norm(err_buf),
+                124,
+                True,
+                stdout_lines=timed_lines,
+                end_monotonic=end,
+            )
+    finally:
+        sel.close()
+
+
+def _communicate_windows(proc: subprocess.Popen, deadline: float) -> ProcessResult:
+    stopped, lock = threading.Event(), threading.Lock()
+    out_buf, err_buf, pending = bytearray(), bytearray(), bytearray()
+    timed_lines: list[tuple[float, str]] = []
+    readers: list[tuple[threading.Thread, IO[str]]] = []
+
+    def drain(fd: int, buf: bytearray, *, is_stdout: bool) -> None:
+        with contextlib.suppress(OSError):
+            while not stopped.is_set() and (chunk := os.read(fd, 8192)):
+                now = time.monotonic()
+                with lock:
+                    buf.extend(chunk)
+                    if is_stdout:
+                        _push_lines(chunk, pending, timed_lines, now)
+        if is_stdout:
+            now = time.monotonic()
+            with lock:
+                _flush_lines(pending, timed_lines, now)
+
+    def step(secs: float) -> bool:
+        until = time.monotonic() + secs
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=max(0.0, until - time.monotonic()))
+            for t, _ in readers:
+                t.join(timeout=max(0.0, until - time.monotonic()))
+            return not any(t.is_alive() for t, _ in readers)
+        return False
+
+    def snapshot() -> tuple[str, str, list[tuple[float, str]], float]:
+        end = time.monotonic()
+        with lock:
+            _flush_lines(pending, timed_lines, end)
+            return _norm(out_buf), _norm(err_buf), list(timed_lines), end
+
+    for is_stdout, stream, buf in (
+        (True, proc.stdout, out_buf),
+        (False, proc.stderr, err_buf),
+    ):
+        if stream is not None:
+            t = threading.Thread(
+                target=drain,
+                args=(stream.fileno(), buf),
+                kwargs={"is_stdout": is_stdout},
+                daemon=True,
+            )
+            t.start()
+            readers.append((t, stream))
+    while True:
+        if step(max(0.001, min(0.1, deadline - time.monotonic()))):
+            out, err, lines, end = snapshot()
+            killed = cancel.was_killed(proc)
+            return ProcessResult(out, err, proc.returncode, False, killed, lines, end)
+        interrupted = cancel.requested()
+        if not interrupted and time.monotonic() < deadline:
+            continue
+        cancel.kill(proc)
+        drained = step(_DRAIN_TIMEOUT)
+        if not drained:
             stopped.set()
             for t, s in readers:
                 if t.is_alive():
@@ -337,12 +565,21 @@ def _communicate(proc: subprocess.Popen, deadline: float) -> ProcessResult:
                 s.close()
             for t, _ in readers:
                 t.join(timeout=1)
-            for pipe in () if win else (proc.stdout, proc.stderr):
-                if pipe:
-                    pipe.close()
+        out, err, lines, end = snapshot()
         if interrupted:
-            return ProcessResult("", "interrupted", -9, False, cancelled=True)
-        return ProcessResult(_norm(out, dout), _norm(err, derr), 124, True)
+            return ProcessResult(
+                "", "interrupted", -9, False, cancelled=True, end_monotonic=end
+            )
+        return ProcessResult(out, err, 124, True, stdout_lines=lines, end_monotonic=end)
+
+
+def _communicate(proc: subprocess.Popen, deadline: float) -> ProcessResult:
+    """Wait with timeout/cancel, recording live stdout line timestamps."""
+    if not isinstance(proc, _REAL_POPEN):
+        return _communicate_fake(proc, deadline)
+    if os.name == "nt":
+        return _communicate_windows(proc, deadline)
+    return _communicate_posix(proc, deadline)
 
 
 class HarnessBackend(ABC):
@@ -493,6 +730,7 @@ class CliHarness(HarnessBackend):
                 user_skill_paths=staged.plugin_skill_paths,
                 user_skill_names=staged.user_skill_names(report),
                 builtin_skill_names=staged.builtin(report),
+                tool_seconds=report.tool_seconds,
             )
 
     def run_prompt(
