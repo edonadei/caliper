@@ -107,10 +107,10 @@ def test_a_server_without_underscores_round_trips_on_every_backend(
 
 
 def test_a_single_separator_reads_an_underscored_tool_as_the_longer_server() -> None:
-    # The known limit of hermes' and antigravity's `mcp_<server>_<tool>`: a call
+    # The known limit of antigravity's `mcp_<server>_<tool>`: a call
     # to `archive_read` on `mail` is spelled exactly like `read` on
     # `mail_archive`, and the longer declared server wins (docs/adr/0043).
-    for backend in ("hermes", "antigravity"):
+    for backend in ("antigravity",):
         name = mcp_tool_name(backend, "mail", "archive_read")
         assert name == mcp_tool_name(backend, "mail_archive", "read")
         assert mcp_server_of(name, ["mail", "mail_archive"], backend) == "mail_archive"
