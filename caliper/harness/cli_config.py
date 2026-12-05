@@ -76,7 +76,7 @@ class CliConfig:
     path: str
     codec: Codec
     connection_keys: frozenset[str]
-    servers_key: str = "mcp_servers"
+    servers_key: str | None = "mcp_servers"
     dropped_keys: frozenset[str] = frozenset()
     entry: Callable[[ResolvedMcpServer], dict] = ResolvedMcpServer.entry
     pinned: Callable[[], dict] = dict
@@ -90,27 +90,35 @@ class CliConfig:
 
     def write(self, ctx: RunContext, home: Path, *, backend: str, real: Path) -> None:
         """Write the 0600 attempt config copy into ``home`` (docs/adr/0009)."""
-        resolved = resolve_servers(ctx.mcp_servers)
-        declared = {n: self.entry(s) for n, s in resolved.items()}
+        declared = (
+            {n: self.entry(s) for n, s in resolve_servers(ctx.mcp_servers).items()}
+            if self.servers_key is not None
+            else {}
+        )
         pinned, sources = self.pinned(), self.sources(real)
         if not (sources or declared or pinned):
             return
         cfg: dict = {}
         for src in sources:
             cfg = _deep_merge(cfg, self.normalize(self._read_file(src, backend)))
-        servers = merge_user_servers(cfg.get(self.servers_key), declared, ctx)
+        servers = (
+            merge_user_servers(cfg.get(self.servers_key), declared, ctx)
+            if self.servers_key is not None
+            else {}
+        )
         keep = cfg.keys() if ctx.user_customizations else self.connection_keys
         cfg = {k: v for k, v in cfg.items() if k in keep and k not in self.dropped_keys}
         if pinned:
             cfg = _deep_merge(cfg, pinned)
-        cfg.pop(self.servers_key, None)
-        if servers:
-            cfg[self.servers_key] = servers
+        if self.servers_key is not None:
+            cfg.pop(self.servers_key, None)
+            if servers:
+                cfg[self.servers_key] = servers
         write_private(home / self.path, self.codec.dumps(cfg))
 
     def _read_file(self, path: Path, backend: str | None = None) -> dict:
         try:
-            loaded = self.codec.loads(path.read_text("utf-8"))
+            loaded = self.codec.loads(path.read_text("utf-8-sig"))
         except self.codec.error as exc:
             if backend is None:
                 raise
@@ -125,6 +133,8 @@ class CliConfig:
         return self._read_file(p) if (p := home / self.path).exists() else {}
 
     def servers(self, home: Path) -> set[str]:
+        if self.servers_key is None:
+            return set()
         s = self.read(home).get(self.servers_key)
         if not isinstance(s, dict):
             return set()

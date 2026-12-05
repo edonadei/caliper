@@ -14,6 +14,7 @@ from caliper.harness.codex import CODEX_CONFIG
 from caliper.harness.hermes import HERMES_CONFIG
 from caliper.harness.mcp import resolve_servers
 from caliper.harness.opencode import OPENCODE_CONFIG
+from caliper.harness.pi import PI_CONFIG
 from caliper.schema.spec import McpServer
 from tests.conftest import run_context
 
@@ -318,3 +319,67 @@ def test_declared_spec_server_overrides_disabled_user_server(
     )
 
     assert config.servers(attempt) == {"personal"}
+
+
+def test_pi_config_keeps_only_connection_keys_when_isolated_and_ignores_mcp(
+    tmp_path,
+) -> None:
+    path = tmp_path / "home" / PI_CONFIG.path
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        PI_CONFIG.codec.dumps(
+            {
+                "defaultProvider": "anthropic",
+                "defaultModel": "claude-sonnet-4-6",
+                "httpProxy": "http://proxy.internal:8080",
+                "defaultThinkingLevel": "high",
+                "skills": ["/tmp/personal-skill"],
+                "extensions": ["/tmp/ext.ts"],
+                "packages": ["npm:my-pkg"],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    attempt = _write(
+        PI_CONFIG,
+        "pi",
+        tmp_path,
+        mcp_servers={"echo": McpServer(command="echo")},
+    )
+
+    assert PI_CONFIG.read(attempt) == {
+        "defaultProvider": "anthropic",
+        "defaultModel": "claude-sonnet-4-6",
+        "httpProxy": "http://proxy.internal:8080",
+    }
+    assert PI_CONFIG.servers(attempt) == set()
+    if os.name == "posix":
+        mode = (attempt / PI_CONFIG.path).stat().st_mode
+        assert stat.S_IMODE(mode) == 0o600
+
+
+def test_pi_config_handles_missing_empty_bom_and_corrupt_files(tmp_path) -> None:
+    # Missing file writes nothing.
+    attempt = _write(PI_CONFIG, "pi", tmp_path)
+    assert not (attempt / PI_CONFIG.path).exists()
+
+    # Empty file writes an empty object without error.
+    real = tmp_path / "home" / PI_CONFIG.path
+    real.parent.mkdir(parents=True)
+    real.write_text("", encoding="utf-8")
+    attempt = _write(PI_CONFIG, "pi", tmp_path)
+    assert PI_CONFIG.read(attempt) == {}
+
+    # UTF-8 BOM parses cleanly.
+    real.write_text(
+        '\ufeff{"defaultProvider": "openai", "defaultThinkingLevel": "high"}',
+        encoding="utf-8",
+    )
+    attempt = _write(PI_CONFIG, "pi", tmp_path)
+    assert PI_CONFIG.read(attempt) == {"defaultProvider": "openai"}
+
+    # Corrupt JSON raises HarnessConfigurationError.
+    real.write_text("{not valid json", encoding="utf-8")
+    with pytest.raises(HarnessConfigurationError, match="not valid JSON"):
+        _write(PI_CONFIG, "pi", tmp_path)

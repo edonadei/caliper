@@ -69,7 +69,6 @@ SEED_INVENTORIES = [
         PiHarness,
         {
             ".pi/agent/auth.json": "pi auth",
-            ".pi/agent/settings.json": "pi settings",
             ".pi/agent/models.json": "pi models",
         },
     ),
@@ -112,7 +111,6 @@ CONFIG_HOME_SOURCES = [
         "PI_CODING_AGENT_DIR",
         {
             ".pi/agent/auth.json": "auth.json",
-            ".pi/agent/settings.json": "settings.json",
             ".pi/agent/models.json": "models.json",
         },
     ),
