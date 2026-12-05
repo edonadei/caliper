@@ -357,7 +357,7 @@ def print_results(results: schema.RunResults, verbose: bool = False) -> None:
             rm = [Text.assemble((n, "dim strike"), (" removed", "yellow")) for n in rem]
             add(key, _join_text([Text(n) for n in cur] + rm, empty="none"))
     add("setup", _setup_text(run))
-    probes_only = bool(tasks) and all(t.trigger_only for t in tasks)
+    probes_only = results.trigger_only
     st_rows: list[tuple[str, str, str]] = []
     if run.ablated:
         ext = f" {_SEP} activation observed, not scored" if run.ablated_skills else ""
@@ -408,7 +408,8 @@ def print_results(results: schema.RunResults, verbose: bool = False) -> None:
         mid = pick(_success_cell(task, k), v_cells, _activation_cell(task, k))
         rows.append([name, *mid, cost(task.usage, "dim")])
     score = agg.avg_score if agg.measured else None
-    o_ok = _overall_rate(score, results.pooled_success, "no execution checks")
+    empty_ok = "no execution checks" if probes_only else "no usable attempts"
+    o_ok = _overall_rate(score, results.pooled_success, empty_ok)
     o_act = _overall_rate(agg.avg_activation_score, results.pooled_activation)
     o_mid = pick(o_ok, [Text(), Text()], o_act)
     pad = [Text()] * (len(cols) - 2)
