@@ -237,7 +237,147 @@ def test_pi_json_stream_captures_tool_calls(monkeypatch, tmp_path) -> None:
     assert result.transcript[0].tool_name == "write"
     # tool_input carries file paths so the cheat-detector can inspect them
     assert result.transcript[0].tool_input == {"path": "notes.txt", "content": "HELLO"}
+    assert result.transcript[1].tool_name == "write"
     assert "Successfully wrote 5 bytes" in result.transcript[1].tool_output
+
+
+def test_pi_tool_result_preserves_bash_tool_name(monkeypatch, tmp_path) -> None:
+    events = [
+        {
+            "type": "tool_execution_start",
+            "toolCallId": "call_1",
+            "toolName": "bash",
+            "args": {"command": "echo hello"},
+        },
+        {
+            "type": "tool_execution_end",
+            "toolCallId": "call_1",
+            "toolName": "bash",
+            "result": {"content": [{"type": "text", "text": "hello\n"}]},
+            "isError": False,
+        },
+        {
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "Done."}],
+            },
+        },
+    ]
+    result = _run_with_stream(
+        monkeypatch, tmp_path, "\n".join(json.dumps(e) for e in events)
+    )
+
+    tool_results = [t for t in result.transcript if t.role == "tool_result"]
+    assert len(tool_results) == 1
+    assert tool_results[0].tool_name == "bash"
+    assert tool_results[0].tool_output == "hello"
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {},
+        {"toolName": None},
+        {"toolName": ""},
+        {"toolName": 42},
+        {"toolName": ["bash"]},
+        {"toolName": {"name": "bash"}},
+    ],
+    ids=["missing", "none", "empty", "int", "list", "dict"],
+)
+def test_pi_tool_result_invalid_or_missing_tool_name_falls_back_to_none(
+    monkeypatch, tmp_path, extra: dict
+) -> None:
+    events = [
+        {
+            "type": "tool_execution_start",
+            "toolCallId": "call_1",
+            "toolName": "bash",
+            "args": {"command": "echo hi"},
+        },
+        {
+            "type": "tool_execution_end",
+            "toolCallId": "call_1",
+            "result": {"content": [{"type": "text", "text": "hi"}]},
+            "isError": False,
+            **extra,
+        },
+    ]
+    result = _run_with_stream(
+        monkeypatch, tmp_path, "\n".join(json.dumps(e) for e in events)
+    )
+
+    tool_results = [t for t in result.transcript if t.role == "tool_result"]
+    assert len(tool_results) == 1
+    assert tool_results[0].tool_name is None
+    assert tool_results[0].tool_output == "hi"
+
+
+def test_pi_multiple_tool_calls_preserve_each_tool_result_name(
+    monkeypatch, tmp_path
+) -> None:
+    events = [
+        {
+            "type": "tool_execution_start",
+            "toolCallId": "call_1",
+            "toolName": "read",
+            "args": {"path": "a.txt"},
+        },
+        {
+            "type": "tool_execution_end",
+            "toolCallId": "call_1",
+            "toolName": "read",
+            "result": {"content": [{"type": "text", "text": "old"}]},
+            "isError": False,
+        },
+        {
+            "type": "tool_execution_start",
+            "toolCallId": "call_2",
+            "toolName": "write",
+            "args": {"path": "a.txt", "content": "new"},
+        },
+        {
+            "type": "tool_execution_end",
+            "toolCallId": "call_2",
+            "toolName": "write",
+            "result": {"content": [{"type": "text", "text": "wrote 3 bytes"}]},
+            "isError": False,
+        },
+        {
+            "type": "tool_execution_start",
+            "toolCallId": "call_3",
+            "toolName": "bash",
+            "args": {"command": "cat a.txt"},
+        },
+        {
+            "type": "tool_execution_end",
+            "toolCallId": "call_3",
+            "toolName": "bash",
+            "result": {"content": [{"type": "text", "text": "new"}]},
+            "isError": False,
+        },
+        {
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "Updated a.txt."}],
+            },
+        },
+    ]
+    result = _run_with_stream(
+        monkeypatch, tmp_path, "\n".join(json.dumps(e) for e in events)
+    )
+
+    assert [(t.role, t.tool_name) for t in result.transcript] == [
+        ("tool_use", "read"),
+        ("tool_result", "read"),
+        ("tool_use", "write"),
+        ("tool_result", "write"),
+        ("tool_use", "bash"),
+        ("tool_result", "bash"),
+        ("assistant", None),
+    ]
 
 
 def test_pi_run_captures_token_usage_end_to_end(monkeypatch, tmp_path) -> None:
