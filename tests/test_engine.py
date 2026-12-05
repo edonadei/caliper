@@ -69,6 +69,10 @@ def test_the_judge_follows_the_backend_but_not_its_effort() -> None:
         ("claude-code@ultra", None, "--model", "claude-code"),
         ("claude-code@turbo", None, "--model", "claude-code"),
         (None, "pi:sonnet@ultra", "--judge-model", "pi"),
+        ("opencode@bogus", None, "--model", "opencode"),
+        ("opencode:openai/gpt-5.6-terra-fast@ultra", None, "--model", "opencode"),
+        (None, "opencode@bogus", "--judge-model", "opencode"),
+        (None, "opencode:openai/gpt-5.6-terra-fast@ultra", "--judge-model", "opencode"),
     ],
 )
 def test_an_effort_the_backend_does_not_take_is_refused(
@@ -87,9 +91,16 @@ def test_hermes_takes_its_own_top_level() -> None:
     assert resolve_engine("hermes@ultra", None).effort == "ultra"
 
 
-@pytest.mark.parametrize("model", ["codex@turbo", "opencode@turbo"])
-def test_a_backend_that_validates_its_own_effort_gets_any_word(model) -> None:
-    assert resolve_engine(model, None).effort == "turbo"
+@pytest.mark.parametrize(
+    "level", ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+)
+def test_opencode_accepts_known_variant_effort_levels(level) -> None:
+    assert resolve_engine(f"opencode@{level}", None).effort == level
+    assert resolve_engine(f"opencode:openai/gpt-6-luna@{level}", None).effort == level
+
+
+def test_a_backend_that_validates_its_own_effort_gets_any_word() -> None:
+    assert resolve_engine("codex@turbo", None).effort == "turbo"
 
 
 @pytest.mark.parametrize(

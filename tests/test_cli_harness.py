@@ -1122,10 +1122,16 @@ def test_codex_reports_the_effort_in_its_rollout(tmp_path) -> None:
     assert harness._read(_proc(), ctx).resolved_effort == "low"
 
 
-def test_opencode_reports_the_variant_in_its_database(tmp_path) -> None:
+@pytest.mark.parametrize(
+    ("effort", "db_variant"),
+    [(None, "low"), ("low", "low"), ("bogus", "bogus")],
+)
+def test_opencode_does_not_report_unvalidated_db_variant(
+    tmp_path, effort, db_variant
+) -> None:
     import sqlite3
 
-    harness = OpenCodeHarness()
+    harness = OpenCodeHarness(effort=effort)
     ctx = run_context(isolated_home=str(tmp_path))
     data = tmp_path / ".local" / "share" / "opencode"
     data.mkdir(parents=True)
@@ -1135,7 +1141,7 @@ def test_opencode_reports_the_variant_in_its_database(tmp_path) -> None:
             " time_updated integer, data text)"
         )
         for i, info in enumerate(
-            [{"role": "user"}, {"role": "assistant", "variant": "low"}]
+            [{"role": "user"}, {"role": "assistant", "variant": db_variant}]
         ):
             db.execute(
                 "INSERT INTO message VALUES (?, 's', ?, ?, ?)",
@@ -1143,7 +1149,7 @@ def test_opencode_reports_the_variant_in_its_database(tmp_path) -> None:
             )
     db.close()
 
-    assert harness._read(_proc(), ctx).resolved_effort == "low"
+    assert harness._read(_proc(), ctx).resolved_effort is None
 
 
 @pytest.mark.parametrize("backend", [CodexHarness, OpenCodeHarness])
