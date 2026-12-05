@@ -47,3 +47,13 @@ and recorded in `RunMeta` as `effort`, `effort_source` and `judge_effort`.
 - An effort word caliper doesn't know, after a model, stays part of the model.
   An opencode variant outside the known words can still be named after a bare
   `opencode@`, but not after a model.
+
+## Update
+
+Live testing (#376) showed that `opencode` does not validate `--variant` — it
+exits `0`, drops unknown reasoning options, and echoes the raw CLI string into
+`opencode.db`. `opencode` therefore declares its static level set
+(`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) in
+`caliper/backends.py` and leaves `resolved_effort` unset so `@<effort>` runs
+record `effort_source: "named"` rather than `"reported"`. Only `codex` remains
+`None` in `caliper/backends.py`.

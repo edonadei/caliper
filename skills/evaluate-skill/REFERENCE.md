@@ -163,8 +163,8 @@ caliper run spec.eval.yaml --model claude-code@low --judge-model claude-code:son
 ```
 
 `@<effort>` names the effort level, in the words each CLI uses: `low` to `max`
-on `claude-code` and `antigravity`, `off` to `max` on `pi`, `none` to `ultra`
-on `hermes`; `codex` and `opencode` check their own. A level the backend
+on `claude-code` and `antigravity`, `off` to `max` on `pi`, `none` to `max` on
+`opencode`, `none` to `ultra` on `hermes`; `codex` checks its own. A level the backend
 doesn't take stops the run before the first attempt. pi's `<model>:<level>`
 shorthand is refused in favour of `@<level>`. The judge follows the `--model`
 backend, not its effort. With no `@`, the CLI runs at its own default, or at

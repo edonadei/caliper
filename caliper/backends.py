@@ -23,7 +23,7 @@ BACKENDS: dict[str, Backend] = {
         ("hermes", "hermes:HermesHarness", "__", _BASE | {"none", "minimal", "ultra"}),
         ("pi", "pi:PiHarness", "__", _BASE | {"off", "minimal"}),
         ("antigravity", "antigravity:AntigravityHarness", "_", _BASE),
-        ("opencode", "opencode:OpenCodeHarness", "__", None),
+        ("opencode", "opencode:OpenCodeHarness", "__", _BASE | {"none", "minimal"}),
     )
 }
 VALID_BACKENDS: frozenset[str] = frozenset(BACKENDS)

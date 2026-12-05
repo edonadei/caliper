@@ -303,26 +303,23 @@ class OpenCodeHarness(CliHarness):
             report.read_usage = partial(
                 base.sum_usage, usages, keys, ("read", "write"), "cache"
             )
+        # opencode echoes --variant into opencode.db unvalidated; read model only.
         if ctx is not None:
             if not self._has_wellknown_auth(ctx):
                 report.read_mcp_servers = lambda: servers
             db = Path(ctx.isolated_home, self.data_home, "opencode.db")
-            report.resolved_model, report.resolved_effort = _db_model_and_effort(
-                db, session_id=session_id
-            )
+            report.resolved_model = _db_model(db, session_id=session_id)
         elif session_id is not None:
             db = self.user_data_home() / "opencode.db"
-            report.resolved_model, _ = _db_model_and_effort(db, session_id=session_id)
+            report.resolved_model = _db_model(db, session_id=session_id)
         return report
 
     _read_prompt = _read
 
 
-def _db_model_and_effort(
-    db: Path, *, session_id: str | None = None
-) -> tuple[str | None, str | None]:
+def _db_model(db: Path, *, session_id: str | None = None) -> str | None:
     if not db.is_file():
-        return None, None
+        return None
     where = "WHERE session_id = ? " if session_id is not None else ""
     query = f"SELECT data FROM message {where}ORDER BY time_created DESC"
     params: tuple[str, ...] = (session_id,) if session_id is not None else ()
@@ -336,13 +333,8 @@ def _db_model_and_effort(
                     continue
                 if (info.get("providerID"), info.get("modelID")) == planted:
                     continue
-                model = base.qualified_model(
-                    info.get("providerID"), info.get("modelID")
-                )
-                raw_val = info.get("variant")
-                effort = raw_val if isinstance(raw_val, str) and raw_val else None
-                return model, effort
-    return None, None
+                return base.qualified_model(info.get("providerID"), info.get("modelID"))
+    return None
 
 
 def _walk_files(

@@ -859,7 +859,7 @@ def _write_opencode_db(db_path: Path, rows: list[tuple[str, int, dict]]) -> None
         ("openai", 123, None),
     ],
 )
-def test_opencode_extracts_resolved_model_and_variant_from_database(
+def test_opencode_extracts_resolved_model_without_reporting_db_variant(
     tmp_path, provider, model, expected
 ) -> None:
     iso = tmp_path / "home"
@@ -884,7 +884,7 @@ def test_opencode_extracts_resolved_model_and_variant_from_database(
     report = OpenCodeHarness()._read(proc, run_context(isolated_home=str(iso)))
 
     assert report.resolved_model == expected
-    assert report.resolved_effort == "low"
+    assert report.resolved_effort is None
 
 
 def test_opencode_db_skips_planted_and_non_assistant_rows(tmp_path) -> None:
@@ -1015,4 +1015,41 @@ def test_opencode_db_filters_by_session_id_for_attempts_and_judge(
     )
     report = OpenCodeHarness()._read(proc, run_context(isolated_home=str(iso)))
     assert report.resolved_model == "openai/gpt-6.1-terra"
-    assert report.resolved_effort == "high"
+    assert report.resolved_effort is None
+
+
+def test_opencode_records_named_effort_not_reported_even_when_db_echoes_variant(
+    monkeypatch, tmp_path
+) -> None:
+    import sqlite3
+
+    def fake_run(cmd, **kwargs):
+        if cmd[1:] == ["--version"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="1.19.5\n", stderr="")
+        data = tmp_path / "home" / ".local" / "share" / "opencode"
+        data.mkdir(parents=True, exist_ok=True)
+        with sqlite3.connect(data / "opencode.db") as db:
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS message (id text, session_id text,"
+                " time_created integer, time_updated integer, data text)"
+            )
+            db.execute(
+                "INSERT INTO message VALUES ('m1', 's', 1, 1, ?)",
+                (json.dumps({"role": "assistant", "variant": "low"}),),
+            )
+        db.close()
+        return subprocess.CompletedProcess(cmd, 0, stdout=_stdout(_STREAM), stderr="")
+
+    monkeypatch.setattr("caliper.harness.base.shutil.which", lambda _n, **_: "opencode")
+    patch_cli_calls(monkeypatch, fake_run)
+    (tmp_path / "work").mkdir(exist_ok=True)
+    ctx = run_context(
+        isolated_home=str(tmp_path / "home"),
+        workdir=str(tmp_path / "work"),
+    )
+
+    with_effort = OpenCodeHarness(effort="low").run(ctx)
+    assert (with_effort.effort, with_effort.effort_source) == ("low", "named")
+
+    without_effort = OpenCodeHarness().run(ctx)
+    assert (without_effort.effort, without_effort.effort_source) == (None, None)

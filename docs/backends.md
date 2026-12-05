@@ -62,7 +62,7 @@ Each backend takes the words its own CLI uses:
 | `pi` | `--thinking` | `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` |
 | `antigravity` | `--effort` | `low`, `medium`, `high`, `xhigh`, `max` |
 | `hermes` | `--reasoning` | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra` |
-| `opencode` | `--variant` | provider-specific (opencode checks it) |
+| `opencode` | `--variant` | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` |
 
 - A level the backend doesn't list stops the run before the first attempt
   (exit `2`), naming the levels it takes.
@@ -130,10 +130,12 @@ stay traceable even though the spec doesn't pin an engine.
   Otherwise it's the model you named.
 - `judge_model` stays empty for an `assert:`-only run, where no LLM judge ran.
 - `effort` is the level the agent ran at, and `effort_source` says how Caliper
-  knows it: `reported` when the CLI wrote it down (codex, pi, opencode and
-  hermes do, even for a level your config set), `named` when it came from
-  `@<effort>` (claude-code and antigravity report none), or `config` when no
-  `@` was given and your copied claude-code `settings.json` pins `effortLevel`.
+  knows it: `reported` when the CLI wrote it down (codex, pi and hermes do,
+  even for a level your config set), `named` when it came from `@<effort>`
+  (claude-code, antigravity and opencode report no validated effort; opencode
+  echoes `--variant` into its database without validating it), or `config` when
+  no `@` was given and your copied claude-code `settings.json` pins
+  `effortLevel`.
   Both are empty when the CLI ran at its own default. A reported level that
   differs from the named one wins and prints a warning, as a model does.
 - `judge_effort` is the level `--judge-model` named. The judge runs in your
