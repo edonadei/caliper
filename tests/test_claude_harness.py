@@ -460,6 +460,46 @@ def test_claude_harness_user_customizations_merge_with_the_spec_winning(
     assert result.loaded_user_customizations == ["mcp:claude.ai Gmail", "mcp:personal"]
 
 
+def test_claude_harness_skips_disabled_servers_in_init_event(
+    monkeypatch, tmp_path
+) -> None:
+    real_home = tmp_path / "real"
+    real_home.mkdir()
+    monkeypatch.setattr("caliper.harness.claude_code.Path.home", lambda: real_home)
+    monkeypatch.setattr(
+        ClaudeCodeHarness, "_seed_credentials_from_keychain", lambda *a: None
+    )
+
+    def fake_run(cmd, **kwargs):
+        init = json.dumps(
+            {
+                "type": "system",
+                "subtype": "init",
+                "mcp_servers": [
+                    {"name": "active", "status": "connected"},
+                    {"name": "failing", "status": "failed"},
+                    {"name": "off", "status": "disabled"},
+                    {"name": "plain"},
+                ],
+            }
+        )
+        ok = _ok_stream(cmd)
+        ok.stdout = init + "\n" + ok.stdout
+        return ok
+
+    patch_cli_calls(monkeypatch, fake_run)
+    result = ClaudeCodeHarness().run(
+        run_context(
+            prompt="p", isolated_home=str(tmp_path / "home"), user_customizations=True
+        )
+    )
+    assert result.loaded_user_customizations == [
+        "mcp:active",
+        "mcp:failing",
+        "mcp:plain",
+    ]
+
+
 def test_claude_harness_reports_the_cli_built_in_skills_apart_from_declared(
     monkeypatch, tmp_path
 ) -> None:

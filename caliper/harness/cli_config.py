@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -52,6 +52,12 @@ TOML = Codec("TOML", tomllib.loads, tomli_w.dumps, tomllib.TOMLDecodeError)
 JSON = Codec("JSON", lambda s: json.loads(s) if s.strip() else {}, _DJ, _JE)
 JSONC = Codec("JSONC", _loads_jsonc, _DJ, _JE)
 YAML = Codec("YAML", yaml.safe_load, _DY, yaml.YAMLError)
+
+
+def _is_disabled(entry: object) -> bool:
+    return isinstance(entry, Mapping) and (
+        entry.get("enabled") is False or entry.get("disabled") is True
+    )
 
 
 def _deep_merge(earlier: dict, later: dict) -> dict:
@@ -120,4 +126,6 @@ class CliConfig:
 
     def servers(self, home: Path) -> set[str]:
         s = self.read(home).get(self.servers_key)
-        return set(s) if isinstance(s, dict) else set()
+        if not isinstance(s, dict):
+            return set()
+        return {name for name, entry in s.items() if not _is_disabled(entry)}

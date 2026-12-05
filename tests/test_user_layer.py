@@ -3,18 +3,22 @@
 import json
 import subprocess
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
 from conftest import patch_cli_calls, run_context
 
 from caliper.harness import user_layer
+from caliper.harness.antigravity import AntigravityHarness
 from caliper.harness.base import AgentReport
 from caliper.harness.claude_code import ClaudeCodeHarness
 from caliper.harness.codex import CodexHarness
 from caliper.harness.hermes import HermesHarness
+from caliper.harness.opencode import OpenCodeHarness
 from caliper.harness.pi import PiHarness
 from caliper.harness.user_layer import UNLISTED_MCP
+from caliper.schema.results import AggregateScore, McpUsage, RunMeta, RunResults
 from caliper.skills import SkillRef
 
 
@@ -537,3 +541,123 @@ def test_synced_account_skills_are_the_users_never_built_in(
     else:
         assert staged.loaded(report) is None
         assert staged.user_skill_names(report) == []
+
+
+@pytest.mark.parametrize(
+    ("backend", "config_rel", "config_body", "stdout"),
+    [
+        pytest.param(
+            CodexHarness,
+            ".codex/config.toml",
+            '[mcp_servers.active]\ncommand = "echo"\n\n'
+            '[mcp_servers.off]\ncommand = "echo"\nenabled = false\n',
+            "",
+            id="codex",
+        ),
+        pytest.param(
+            OpenCodeHarness,
+            ".config/opencode/opencode.json",
+            json.dumps(
+                {
+                    "mcp": {
+                        "active": {"type": "local", "command": ["echo"]},
+                        "off": {
+                            "type": "local",
+                            "command": ["echo"],
+                            "enabled": False,
+                        },
+                    }
+                }
+            ),
+            "",
+            id="opencode",
+        ),
+        pytest.param(
+            AntigravityHarness,
+            ".gemini/config/mcp_config.json",
+            json.dumps(
+                {
+                    "mcpServers": {
+                        "active": {"command": "echo"},
+                        "off": {"command": "echo", "disabled": True},
+                    }
+                }
+            ),
+            "",
+            id="antigravity",
+        ),
+        pytest.param(
+            HermesHarness,
+            ".hermes/config.yaml",
+            "mcp_servers:\n"
+            "  active:\n    command: echo\n"
+            "  off:\n    command: echo\n    enabled: false\n",
+            "",
+            id="hermes",
+        ),
+        pytest.param(
+            ClaudeCodeHarness,
+            ".claude.json",
+            json.dumps({"mcpServers": {"active": {"command": "echo"}}}),
+            json.dumps(
+                {
+                    "type": "system",
+                    "subtype": "init",
+                    "mcp_servers": [
+                        {"name": "active", "status": "connected"},
+                        {"name": "off", "status": "disabled"},
+                    ],
+                }
+            ),
+            id="claude-code",
+        ),
+    ],
+)
+def test_disabled_user_mcp_servers_stay_out_of_customizations_and_mcp_usage(
+    monkeypatch, tmp_path, backend, config_rel, config_body, stdout
+):
+    home = tmp_path / "real"
+    cfg = home / config_rel
+    cfg.parent.mkdir(parents=True)
+    cfg.write_text(config_body, encoding="utf-8")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    monkeypatch.delenv("HERMES_HOME", raising=False)
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    monkeypatch.delenv("XDG_DATA_HOME", raising=False)
+    monkeypatch.setattr("caliper.harness.base.shutil.which", lambda n, **_: n)
+    monkeypatch.setattr("caliper.harness.codex.CODEX_APP_CLI", tmp_path / "missing")
+    monkeypatch.setattr(
+        ClaudeCodeHarness, "_seed_credentials_from_keychain", lambda *a: None
+    )
+    patch_cli_calls(
+        monkeypatch,
+        lambda cmd, **kwargs: subprocess.CompletedProcess(
+            cmd, 0, stdout=stdout, stderr=""
+        ),
+    )
+
+    harness = backend()
+    result = harness.run(
+        run_context(isolated_home=str(tmp_path / "iso"), user_customizations=True)
+    )
+
+    assert result.loaded_user_customizations is not None
+    assert "mcp:active" in result.loaded_user_customizations
+    assert "mcp:off" not in result.loaded_user_customizations
+
+    saved = RunResults(
+        run=RunMeta(
+            spec="demo",
+            timestamp=datetime(2026, 8, 1, tzinfo=timezone.utc),
+            k=1,
+            backend=harness.name,
+            mcp_servers=[],
+            user_customizations=True,
+            loaded_user_customizations=result.loaded_user_customizations,
+        ),
+        task_results=[],
+        aggregate=AggregateScore(avg_score=0.0, per_task=[]),
+    )
+    assert [u.server for u in McpUsage.from_run_results(saved)] == ["active"]
