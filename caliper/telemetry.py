@@ -18,6 +18,7 @@ import typer
 from typer.core import TyperCommand
 
 from caliper import config
+from caliper.backends import VALID_BACKENDS
 from caliper.commands.diagnosis import CannotRun, ExitCode
 
 # Public ingestion-only token; never put a personal API key here.
@@ -35,7 +36,8 @@ _OFF = {"", "0", "false", "no"}
 
 def preference() -> bool | None:
     try:
-        consent = json.loads((config.config_home() / "telemetry.json").read_text())
+        raw = (config.config_home() / "telemetry.json").read_text(encoding="utf-8")
+        consent = json.loads(raw)
     except FileNotFoundError:
         return None
     except (OSError, RuntimeError, ValueError):
@@ -48,7 +50,9 @@ def set_enabled(value: bool) -> None:
     home.mkdir(parents=True, exist_ok=True)
     tmp: Path | None = None
     try:
-        with tempfile.NamedTemporaryFile("w", dir=home, delete=False) as f:
+        with tempfile.NamedTemporaryFile(
+            "w", encoding="utf-8", dir=home, delete=False
+        ) as f:
             tmp = Path(f.name)
             json.dump({"enabled": value}, f)
         tmp.replace(home / "telemetry.json")
@@ -85,7 +89,9 @@ def _post(host: str, body: bytes) -> None:
         pass
 
 
-def record(command: str, outcome: str, secs: float, model: str | None = None) -> None:
+def record(
+    command: str, outcome: str, seconds: float, model: str | None = None
+) -> None:
     """Emit one anonymous command event with a bounded wait, never affecting CLI exit."""
     try:
         if command not in COMMANDS or forced_off():
@@ -101,12 +107,13 @@ def record(command: str, outcome: str, secs: float, model: str | None = None) ->
             from caliper.commands.engine import resolve_engine
 
             with contextlib.suppress(CannotRun):
-                backend = resolve_engine(model, None).backend
+                chosen = resolve_engine(model, None).backend
+                backend = chosen if chosen in VALID_BACKENDS else None
         ver = "unknown"
         with contextlib.suppress(PackageNotFoundError):
             if _VERSION_RE.fullmatch(raw := version("caliper-eval")):
                 ver = raw
-        bucket = next((n for lim, n in _BUCKETS if secs < lim), "ge_10m")
+        bucket = next((n for lim, n in _BUCKETS if seconds < lim), "ge_10m")
         payload = {
             "api_key": target[1],
             "event": "caliper_command_completed",
