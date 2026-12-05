@@ -11,7 +11,8 @@ from collections.abc import Sequence
 from functools import partial
 from pathlib import Path
 
-from caliper.harness import base, history, refusal
+from caliper.backends import mcp_tool_name
+from caliper.harness import base, history, mcp, refusal
 from caliper.harness.base import CliHarness, stream_events
 from caliper.harness.cli_config import JSON, CliConfig
 from caliper.schema.spec import PlantedShellCall
@@ -89,21 +90,44 @@ class _PiSession(history.SessionFormat):
 PI_SESSION = _PiSession()
 
 
+def _escape_pi_literal(value: str) -> str:
+    esc = value.replace("$", "$$")
+    return "$" + esc if esc.startswith("!") else esc
+
+
+def _pi_mcp_entry(server: mcp.ResolvedMcpServer) -> dict:
+    """Format a declared MCP server for pi's mcp.json (docs/adr/0049)."""
+    entry = server.entry()
+    for key in ("env", "headers"):
+        if isinstance(tbl := entry.get(key), dict):
+            entry[key] = {k: _escape_pi_literal(v) for k, v in tbl.items()}
+    return entry
+
+
+# Native mcp.json (docs/adr/0049); Streamable HTTP only for remotes.
+PI_MCP_CONFIG = CliConfig(
+    "mcp.json", JSON, frozenset(), "mcpServers", entry=_pi_mcp_entry
+)
+
+
 class PiHarness(CliHarness):
-    """CLI-subprocess backend for the `pi` coding agent (docs/adr/0013)."""
+    """CLI-subprocess backend for the `pi` coding agent (docs/adr/0013, 0049)."""
 
     name = "pi"
-    # Permanent by design (docs/adr/0010); supports_mcp stays False.
-    mcp_unsupported_hint = (
-        "The pi agent has no MCP support, and this is by design. Wrap the capability "
-        "as a CLI tool with a README or a pi extension, or measure MCP-based skills "
-        "on `--model claude-code`."
-    )
-    cli_config = PI_CONFIG
+    supports_mcp = True
+    cli_config = PI_MCP_CONFIG
     cli_name = "pi"
     cli_path_env_var = "PI_CLI_PATH"
     config_home_env = "PI_CODING_AGENT_DIR"
     config_home = ".pi/agent"
+    user_rules = (
+        "AGENTS.override.md",
+        "AGENTS.md",
+        "CLAUDE.md",
+        "SYSTEM.md",
+        "APPEND_SYSTEM.md",
+    )
+    user_settings_files = ("settings.json",)
     # Auth and models only; settings.json is filtered by PI_CONFIG (docs/adr/0012, 0028, 0040).
     seed_names = ("auth.json", "models.json")
     session_format = PI_SESSION
@@ -147,8 +171,19 @@ class PiHarness(CliHarness):
         flags = [*session, "--approve"]
         return self._argv(self._cli(), ctx.prompt, ctx.model, flags), None, None
 
+    def seed_files(self, ctx: base.RunContext) -> list[Path]:
+        files = super().seed_files(ctx)
+        if ctx.user_customizations:
+            files.append(self.attempt_config_home(ctx) / "mcp-auth.json")
+        return files
+
     def _prepare(self, ctx: base.RunContext) -> None:
-        _resolve_credentials(self.attempt_config_home(ctx) / "models.json")
+        home = self.attempt_config_home(ctx)
+        real_settings = self.user_path(home / PI_CONFIG.path, ctx)
+        PI_CONFIG.write(ctx, home, backend=self.name, real=real_settings)
+        _resolve_credentials(home / "models.json")
+        if ctx.user_customizations:
+            _resolve_mcp_credentials(home / "mcp.json", ctx.spec_mcp_names)
 
     def _prompt_command(self, prompt: str, model: str | None) -> base.PromptCall:
         flags = ("--no-session", *JUDGE_FLAGS)
@@ -158,20 +193,31 @@ class PiHarness(CliHarness):
     def _read(
         self, proc: base.ProcessResult, ctx: base.RunContext | None = None
     ) -> base.AgentReport:
+        home = self.attempt_config_home(ctx) if ctx else None
+        servers = PI_MCP_CONFIG.servers(home) if home else set()
+        srvs = sorted(servers, key=len, reverse=True)
+        ordered = [(s, f"mcp__{re.sub(r'[^A-Za-z0-9_]', '_', s)}__") for s in srvs]
+
+        def norm_tool(raw: object) -> str | None:
+            if not isinstance(raw, str) or not raw:
+                return None
+            for srv, pfx in ordered:
+                if raw.startswith(pfx):
+                    return mcp_tool_name(self.name, srv, raw[len(pfx) :])
+            return raw
+
         report, usages = base.AgentReport(), []
         for ev in stream_events(proc.stdout):
             etype = ev.get("type")
             if etype == "tool_execution_start":
-                report.tool(ev.get("toolName"), ev.get("args"))
+                raw_tool = ev.get("toolName")
+                report.tool(norm_tool(raw_tool) or raw_tool, ev.get("args"))
             elif etype == "tool_execution_end":
                 res = ev.get("result")
                 out = (
                     _flatten_text(res.get("content")) if isinstance(res, dict) else res
                 )
-                name = ev.get("toolName")
-                report.tool_result(
-                    out, name if isinstance(name, str) and name else None
-                )
+                report.tool_result(out, norm_tool(ev.get("toolName")))
             elif etype == "message_end" and isinstance(msg := ev.get("message"), dict):
                 if msg.get("role") != "assistant":
                     continue
@@ -190,6 +236,8 @@ class PiHarness(CliHarness):
             # pi's input is non-cached; cacheRead/cacheWrite are disjoint.
             keys, cache = ("input", "output"), ("cacheRead", "cacheWrite")
             report.read_usage = partial(base.sum_usage, usages, keys, cache)
+        if ctx is not None:
+            report.read_mcp_servers = lambda: servers
         return report
 
     _read_prompt = _read
@@ -212,27 +260,56 @@ def _dicts(table: object, key: str) -> list[dict]:
     return [x for x in seq if isinstance(x, dict)]
 
 
+def _resolve_targets(targets: list[tuple[dict, str]]) -> bool:
+    changed = False
+    for tbl, key in targets:
+        if not isinstance(val := tbl.get(key), str):
+            continue
+        res = _run_cred_cmd(val[1:]) if val.startswith("!") else _interpolate(val)
+        if res is None:
+            continue
+        tbl[key] = _escape_pi_literal(res)
+        changed = True
+    return changed
+
+
 def _resolve_credentials(models_json: Path) -> None:
     """Resolve host `!command` and `$NAME` values in seeded models.json (docs/adr/0040)."""
     if not (models := base.json_dict(models_json)):
         return
-    changed = False
+    targets: list[tuple[dict, str]] = []
     for prov in _dicts(models, "providers"):
-        targets: list[tuple[dict, str]] = [(prov, "apiKey")]
+        targets.append((prov, "apiKey"))
         for tbl in (prov, *_dicts(prov, "models"), *_dicts(prov, "modelOverrides")):
             if isinstance(hdrs := tbl.get("headers"), dict):
                 targets.extend((hdrs, name) for name in list(hdrs))
-        for tbl, key in targets:
-            if not isinstance(val := tbl.get(key), str):
-                continue
-            res = _run_cred_cmd(val[1:]) if val.startswith("!") else _interpolate(val)
-            if res is None:
-                continue
-            esc = res.replace("$", "$$")
-            tbl[key] = "$" + esc if esc.startswith("!") else esc
-            changed = True
-    if changed:
+    if _resolve_targets(targets):
         base.write_private(models_json, json.dumps(models, indent=2))
+
+
+def _resolve_mcp_credentials(mcp_json: Path, skip: frozenset[str]) -> None:
+    """Resolve host `!command` and `$NAME` values in user mcp.json servers."""
+    if not (cfg := base.json_dict(mcp_json)):
+        return
+    srvs = cfg.get("mcpServers")
+    if not isinstance(srvs, dict):
+        return
+    targets: list[tuple[dict, str]] = []
+    for name, srv in srvs.items():
+        if (
+            name in skip
+            or not isinstance(srv, dict)
+            or srv.get("enabled") is False
+            or srv.get("disabled") is True
+        ):
+            continue
+        for key in ("env", "headers"):
+            if isinstance(tbl := srv.get(key), dict):
+                targets.extend((tbl, k) for k in list(tbl))
+        if isinstance(oauth := srv.get("oauth"), dict):
+            targets.append((oauth, "clientSecret"))
+    if _resolve_targets(targets):
+        base.write_private(mcp_json, json.dumps(cfg, indent=2))
 
 
 def _interpolate(value: str) -> str | None:

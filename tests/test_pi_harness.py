@@ -11,9 +11,12 @@ from pathlib import Path
 import pytest
 from conftest import patch_cli_calls, run_context
 
+from caliper.backends import mcp_server_of
+from caliper.environment import resolve_environment
 from caliper.harness.base import HarnessConfigurationError, LoginRequired
 from caliper.harness.pi import JUDGE_FLAGS, PiHarness, _windows_bash
 from caliper.harness.refusal import RefusalKind
+from caliper.schema.spec import EvalSpec, McpServer, TaskSpec
 from caliper.skills import resolve_skills
 
 
@@ -913,14 +916,11 @@ def test_pi_reads_a_credential_command_that_prints_non_utf8_without_crashing(
     assert seeded["providers"]["mine"]["apiKey"] == "�"
 
 
-def test_pi_declares_mcp_unsupported_by_design() -> None:
-    # pi has no MCP support by design; the harness advertises that permanence via
-    # a hint (the run seam turns it into a tailored refusal) and never claims to
-    # support MCP.
+def test_pi_declares_native_mcp_support() -> None:
     harness = PiHarness()
-    assert harness.supports_mcp is False
-    assert harness.mcp_unsupported_hint is not None
-    assert "by design" in harness.mcp_unsupported_hint
+    assert harness.supports_mcp is True
+    assert harness.mcp_unsupported_hint is None
+    assert harness.speaks_modern_mcp is False
 
 
 def test_pi_isolated_settings_strips_behavioral_and_resource_keys(
@@ -1261,3 +1261,356 @@ def test_pi_judge_extracts_resolved_model_from_stream(monkeypatch, tmp_path) -> 
 
     assert result.error is None
     assert result.resolved_model == "openai-codex/gpt-6-luna"
+
+
+def test_pi_writes_declared_mcp_servers_into_attempt_mcp_json(
+    monkeypatch, tmp_path
+) -> None:
+    real_home = tmp_path / "real"
+    agent = real_home / ".pi" / "agent"
+    agent.mkdir(parents=True)
+    # UTF-8 BOM + personal server + top-level option must all be stripped when isolated.
+    user_mcp = "\ufeff" + json.dumps(
+        {
+            "autoEnableCodemode": False,
+            "mcpServers": {"personal": {"command": "personal-cli"}},
+        }
+    )
+    (agent / "mcp.json").write_text(user_mcp, encoding="utf-8")
+    (agent / "mcp-auth.json").write_text('{"personal": {"token": "x"}}')
+    monkeypatch.setattr(Path, "home", lambda: real_home)
+    monkeypatch.setenv("MCP_TOKEN", "s3cr$t")
+    monkeypatch.setenv("MCP_BANG", "!literal")
+    monkeypatch.setattr(
+        "caliper.harness.mcp.preflight_stdio_servers", lambda *a, **kw: None
+    )
+
+    def fake_run(cmd, **kwargs):
+        if cmd[1:] == ["--version"]:
+            return _version(cmd)
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr("caliper.harness.base.shutil.which", lambda _n, **_: "pi")
+    patch_cli_calls(monkeypatch, fake_run)
+
+    attempt_home = tmp_path / "attempt"
+    result = PiHarness().run(
+        run_context(
+            isolated_home=str(attempt_home),
+            user_customizations=False,
+            mcp_servers={
+                "echo": McpServer(
+                    command="python3",
+                    args=["echo.py"],
+                    env={"SECRET": "${MCP_BANG}"},
+                ),
+                "remote": McpServer(
+                    type="http",
+                    url="https://x.example/mcp",
+                    headers={"Authorization": "Bearer ${MCP_TOKEN}"},
+                ),
+                "legacy": McpServer(type="sse", url="https://y.example/mcp"),
+            },
+            spec_mcp_names=frozenset({"echo", "remote", "legacy"}),
+        )
+    )
+
+    written = attempt_home / ".pi" / "agent" / "mcp.json"
+    assert json.loads(written.read_text(encoding="utf-8")) == {
+        "mcpServers": {
+            "echo": {
+                "command": "python3",
+                "args": ["echo.py"],
+                "env": {"SECRET": "$!literal"},
+            },
+            "remote": {
+                "url": "https://x.example/mcp",
+                "headers": {"Authorization": "Bearer s3cr$$t"},
+            },
+            "legacy": {"url": "https://y.example/mcp"},
+        }
+    }
+    if os.name == "posix":
+        assert stat.S_IMODE(written.stat().st_mode) == 0o600
+    assert not (attempt_home / ".pi" / "agent" / "mcp-auth.json").exists()
+    assert (agent / "mcp.json").read_text(encoding="utf-8") == user_mcp
+    assert result.loaded_user_customizations is None
+
+
+def test_pi_strips_user_mcp_json_when_isolated_without_declared_servers(
+    monkeypatch, tmp_path
+) -> None:
+    real_home = tmp_path / "real"
+    agent = real_home / ".pi" / "agent"
+    agent.mkdir(parents=True)
+    (agent / "mcp.json").write_text(
+        json.dumps({"mcpServers": {"personal": {"command": "mine"}}})
+    )
+    monkeypatch.setattr(Path, "home", lambda: real_home)
+
+    attempt_home = tmp_path / "attempt"
+    PiHarness().stage_home(
+        run_context(isolated_home=str(attempt_home), user_customizations=False)
+    )
+
+    written = attempt_home / ".pi" / "agent" / "mcp.json"
+    assert json.loads(written.read_text(encoding="utf-8")) == {}
+
+
+def test_pi_mcp_tool_calls_and_hyphenated_server_attribution(
+    monkeypatch, tmp_path
+) -> None:
+    # Mirrors real pi 1.4.0 codemode output: a nested MCP tool call emits
+    # tool_execution_start/end with parentToolCallId and `-` sanitized to `_`.
+    events = [
+        {
+            "type": "tool_execution_start",
+            "toolCallId": "call_1",
+            "toolName": "codemode",
+            "args": {"code": "return await tools.mcp__my_echo__secret_word({});"},
+        },
+        {
+            "type": "tool_execution_start",
+            "toolCallId": "call_1/1",
+            "parentToolCallId": "call_1",
+            "toolName": "mcp__my_echo__secret_word",
+            "args": {},
+        },
+        {
+            "type": "tool_execution_end",
+            "toolCallId": "call_1/1",
+            "parentToolCallId": "call_1",
+            "toolName": "mcp__my_echo__secret_word",
+            "result": {
+                "content": [{"type": "text", "text": "caliper"}],
+                "details": {"server": "my-echo", "tool": "secret_word"},
+            },
+            "isError": False,
+        },
+        {
+            "type": "tool_execution_end",
+            "toolCallId": "call_1",
+            "toolName": "codemode",
+            "result": {"content": [{"type": "text", "text": "caliper"}]},
+            "isError": False,
+        },
+        {
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "caliper"}],
+                "stopReason": "stop",
+            },
+        },
+    ]
+    stdout = "\n".join(json.dumps(e) for e in events)
+    monkeypatch.setattr(
+        "caliper.harness.mcp.preflight_stdio_servers", lambda *a, **kw: None
+    )
+    monkeypatch.setattr("caliper.harness.base.shutil.which", lambda _n, **_: "pi")
+    patch_cli_calls(
+        monkeypatch,
+        lambda cmd, **kw: (
+            _version(cmd)
+            if cmd[1:] == ["--version"]
+            else subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")
+        ),
+    )
+
+    result = PiHarness().run(
+        run_context(
+            isolated_home=str(tmp_path / "attempt"),
+            mcp_servers={"my-echo": McpServer(command="python3", args=["echo.py"])},
+            spec_mcp_names=frozenset({"my-echo"}),
+        )
+    )
+
+    tool_names = [t.tool_name for t in result.transcript if t.role == "tool_use"]
+    assert tool_names == ["codemode", "mcp__my-echo__secret_word"]
+    assert mcp_server_of(tool_names[1], ["my-echo"], "pi") == "my-echo"
+    assert result.final_output == "caliper"
+
+
+def test_pi_ablate_omits_declared_mcp_server_even_when_user_has_same_name(
+    monkeypatch, tmp_path
+) -> None:
+    real_home = tmp_path / "real"
+    agent = real_home / ".pi" / "agent"
+    agent.mkdir(parents=True)
+    (agent / "mcp.json").write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "echo": {"command": "user-echo"},
+                    "personal": {"command": "personal-cli"},
+                }
+            }
+        )
+    )
+    monkeypatch.setattr(Path, "home", lambda: real_home)
+    spec_path = tmp_path / "s.eval.yaml"
+    spec_path.write_text("tasks: []\n")
+    spec = EvalSpec(
+        mcp={"echo": McpServer(command="python3", args=["echo.py"])},
+        tasks=[
+            TaskSpec(id="task-001", name="t", prompt="p", assert_script="assert True")
+        ],
+    )
+    harness = PiHarness()
+    env = resolve_environment(
+        spec,
+        spec_path,
+        harness=harness,
+        ablate=["mcp:echo"],
+        user_customizations=True,
+        timeout=30,
+    )
+    attempt_home = tmp_path / "attempt"
+    ctx = run_context(
+        isolated_home=str(attempt_home),
+        mcp_servers=env.base.mcp_servers,
+        spec_mcp_names=env.base.spec_mcp_names,
+        user_customizations=env.base.user_customizations,
+    )
+    harness.stage_home(ctx)
+
+    written = json.loads(
+        (attempt_home / ".pi" / "agent" / "mcp.json").read_text(encoding="utf-8")
+    )
+    assert list(written["mcpServers"]) == ["personal"]
+    assert env.ablated == ["mcp:echo"]
+
+
+def test_pi_user_customizations_loads_mcp_skills_rules_and_settings(
+    monkeypatch, tmp_path
+) -> None:
+    real_agent = tmp_path / "custom-pi-agent"
+    (real_agent / "skills" / "helper").mkdir(parents=True)
+    (real_agent / "skills" / "helper" / "SKILL.md").write_text(
+        "---\nname: helper\ndescription: Personal helper\n---\nHelp."
+    )
+    (real_agent / "AGENTS.md").write_text("Global agent rules.")
+    (real_agent / "CLAUDE.md").write_text("Fallback rules.")
+    (real_agent / "APPEND_SYSTEM.md").write_text("Extra prompt.")
+    (real_agent / "settings.json").write_text('{"defaultProvider": "anthropic"}')
+    (real_agent / "mcp-auth.json").write_text('{"oauth-srv": {"token": "abc"}}')
+    (real_agent / "mcp.json").write_text(
+        json.dumps(
+            {
+                "autoEnableCodemode": False,
+                "mcpServers": {
+                    "personal": {
+                        "url": "https://docs.example/mcp",
+                        "headers": {"Authorization": "Bearer ${USER_DOCS_TOK}"},
+                        "oauth": {
+                            "clientSecret": "!"
+                            + _python("print('sec' + chr(36) + 'ret')")
+                        },
+                    },
+                    "paused": {
+                        "command": "paused-cli",
+                        "env": {"BAD": "!" + _python("raise SystemExit(1)")},
+                        "enabled": False,
+                    },
+                    "echo": {"command": "user-echo"},
+                },
+            }
+        )
+    )
+    monkeypatch.setenv("PI_CODING_AGENT_DIR", str(real_agent))
+    monkeypatch.setenv("USER_DOCS_TOK", "doc-tok")
+    monkeypatch.setattr(
+        "caliper.harness.mcp.preflight_stdio_servers", lambda *a, **kw: None
+    )
+
+    def fake_run(cmd, **kwargs):
+        if isinstance(cmd, str) or cmd[0] != "pi":
+            return _host_run(cmd, **kwargs)
+        if cmd[1:] == ["--version"]:
+            return _version(cmd)
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(
+        "caliper.harness.base.shutil.which",
+        lambda name, **kw: "pi" if name == "pi" else _real_which(name, **kw),
+    )
+    patch_cli_calls(monkeypatch, fake_run)
+
+    attempt_home = tmp_path / "attempt"
+    result = PiHarness().run(
+        run_context(
+            isolated_home=str(attempt_home),
+            user_customizations=True,
+            mcp_servers={
+                "echo": McpServer(
+                    command="python3",
+                    args=["spec_echo.py"],
+                    env={"RAW": "!echo not-a-cmd"},
+                )
+            },
+            spec_mcp_names=frozenset({"echo"}),
+        )
+    )
+
+    staged = attempt_home / ".pi" / "agent"
+    written = json.loads((staged / "mcp.json").read_text(encoding="utf-8"))
+    assert written["autoEnableCodemode"] is False
+    assert written["mcpServers"]["echo"] == {
+        "command": "python3",
+        "args": ["spec_echo.py"],
+        "env": {"RAW": "$!echo not-a-cmd"},
+    }
+    assert written["mcpServers"]["personal"] == {
+        "url": "https://docs.example/mcp",
+        "headers": {"Authorization": "Bearer doc-tok"},
+        "oauth": {"clientSecret": "sec$$ret"},
+    }
+    assert written["mcpServers"]["paused"]["enabled"] is False
+    assert (staged / "mcp-auth.json").read_text() == '{"oauth-srv": {"token": "abc"}}'
+    assert (staged / "skills" / "helper" / "SKILL.md").is_file()
+    assert (staged / "AGENTS.md").read_text() == "Global agent rules."
+    assert (staged / "CLAUDE.md").read_text() == "Fallback rules."
+    assert (staged / "APPEND_SYSTEM.md").read_text() == "Extra prompt."
+    assert result.loaded_user_customizations == [
+        "mcp:personal",
+        "rules:AGENTS.md",
+        "rules:APPEND_SYSTEM.md",
+        "rules:CLAUDE.md",
+        "settings:settings.json",
+        "skill:helper",
+    ]
+
+
+def test_pi_isolated_run_excludes_user_customizations(monkeypatch, tmp_path) -> None:
+    real_agent = tmp_path / "custom-pi-agent"
+    (real_agent / "skills" / "helper").mkdir(parents=True)
+    (real_agent / "skills" / "helper" / "SKILL.md").write_text(
+        "---\nname: helper\ndescription: Personal helper\n---\nHelp."
+    )
+    (real_agent / "AGENTS.md").write_text("Global agent rules.")
+    (real_agent / "mcp-auth.json").write_text('{"personal": {"token": "abc"}}')
+    (real_agent / "mcp.json").write_text(
+        json.dumps({"mcpServers": {"personal": {"command": "personal-cli"}}})
+    )
+    monkeypatch.setenv("PI_CODING_AGENT_DIR", str(real_agent))
+    monkeypatch.setattr("caliper.harness.base.shutil.which", lambda _n, **_: "pi")
+    patch_cli_calls(
+        monkeypatch,
+        lambda cmd, **kw: (
+            _version(cmd)
+            if cmd[1:] == ["--version"]
+            else subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        ),
+    )
+
+    attempt_home = tmp_path / "attempt"
+    result = PiHarness().run(
+        run_context(isolated_home=str(attempt_home), user_customizations=False)
+    )
+
+    staged = attempt_home / ".pi" / "agent"
+    assert json.loads((staged / "mcp.json").read_text(encoding="utf-8")) == {}
+    assert not (staged / "mcp-auth.json").exists()
+    assert not (staged / "skills" / "helper").exists()
+    assert not (staged / "AGENTS.md").exists()
+    assert result.loaded_user_customizations is None

@@ -1,5 +1,10 @@
 # The `pi` backend's `mcp:` refusal is permanent-by-design, not a pending slice
 
+> **Superseded by [ADR 0049](0049-pi-native-mcp-support.md).** `pi` added
+> first-class native MCP support (`mcp.json`, `pi mcp`, stdio and Streamable
+> HTTP) in `0.99.0`, so Caliper now honors `mcp:` and user customizations on
+> `pi` natively.
+
 The `pi` coding agent (`@earendil-works/pi-coding-agent`) has **no MCP support,
 and this is a deliberate stance of the tool** — its own README says "No MCP.
 Build a CLI tool with a README (a skill), or an extension that adds MCP." There

@@ -61,12 +61,7 @@ names a call `<server>_<tool>`, which caliper records under the doubled form
 `mcp__<server>__<tool>`, matching the longest declared server name. `antigravity`
 honors `mcp:` (stdio, plus remote *header-auth*) the same way, recording its
 tool calls under the single-underscore form `mcp_<server>_<tool>` (see
-[ADR 0043](adr/0043-antigravity-names-a-lazy-mcp-call-by-its-server-and-tool.md)). `pi` will *never* honor `mcp:`
-natively — its agent has no MCP by design (see [ADR 0010](adr/0010-pi-mcp-unsupported-by-design.md)),
-so caliper refuses an `mcp:` spec on `pi` with guidance to wrap the server as a
-CLI tool the skill drives, or as a pi extension. `pi` is now the only backend
-that refuses `mcp:`, and its refusal is permanent by design — not the
-"not-yet-implemented" placeholder codex used before it gained support.
+[ADR 0043](adr/0043-antigravity-names-a-lazy-mcp-call-by-its-server-and-tool.md)). `pi` also honors `mcp:` natively (stdio, plus remote *header-auth* over Streamable HTTP) via `mcpServers` in its isolated `mcp.json`, naming tool calls `mcp__<server>__<tool>` (see [ADR 0049](adr/0049-pi-native-mcp-support.md), superseding [ADR 0010](adr/0010-pi-mcp-unsupported-by-design.md)).
 _Avoid_: MCP config, tool server.
 
 ## User customizations
