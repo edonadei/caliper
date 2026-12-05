@@ -1,12 +1,9 @@
 """Exit-code contract and failure diagnosis for all CLI commands (README → Exit codes)."""
 
-from __future__ import annotations
-
 from collections.abc import Generator
 from contextlib import contextmanager
-from dataclasses import dataclass
 from enum import IntEnum
-from typing import NoReturn
+from typing import NamedTuple, NoReturn
 
 import typer
 from pydantic import ValidationError
@@ -14,13 +11,9 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.text import Text
 
-from caliper.compare import IncomparableRunsError
-from caliper.harness.base import HarnessConfigurationError, LoginRequired
-from caliper.retry import SpendingCapReached
-from caliper.runner import RunAborted
-from caliper.runstore import UnreadableRun, UnusableResultsRoot
-from caliper.schema.spec import UnreadableSpec
-from caliper.skills import SkillResolutionError
+from caliper import compare, retry, runner, runstore, skills
+from caliper.harness import base as hbase
+from caliper.schema import spec
 
 console = Console()
 
@@ -49,8 +42,7 @@ class CannotRun(CommandError):
     code = ExitCode.CANNOT_RUN
 
 
-@dataclass(frozen=True)
-class Diagnosis:
+class Diagnosis(NamedTuple):
     body: str
     code: ExitCode
     title: str | None = None
@@ -58,47 +50,43 @@ class Diagnosis:
 
 _BAD, _CANT = ExitCode.BAD_INPUT, ExitCode.CANNOT_RUN
 # Order matters: LoginRequired subclasses HarnessConfigurationError.
-_RULES: tuple[tuple[type[Exception], ExitCode, str | None, str], ...] = (
+_RULES = (
     (ValidationError, _BAD, "Validation failed", ""),
-    (IncomparableRunsError, _BAD, "Refusing to compare", ""),
-    (UnusableResultsRoot, _CANT, "Cannot save runs", ""),
-    (UnreadableRun, _BAD, None, "Error parsing results: "),
-    (UnreadableSpec, _BAD, None, "Invalid spec: "),
-    (SpendingCapReached, _CANT, "Spending cap reached", ""),
-    (LoginRequired, _CANT, "Not logged in", ""),
-    (HarnessConfigurationError, _CANT, "Backend configuration error", ""),
+    (compare.IncomparableRunsError, _BAD, "Refusing to compare", ""),
+    (runstore.UnusableResultsRoot, _CANT, "Cannot save runs", ""),
+    (runstore.UnreadableRun, _BAD, None, "Error parsing results: "),
+    (spec.UnreadableSpec, _BAD, None, "Invalid spec: "),
+    (retry.SpendingCapReached, _CANT, "Spending cap reached", ""),
+    (hbase.LoginRequired, _CANT, "Not logged in", ""),
+    (hbase.HarnessConfigurationError, _CANT, "Backend configuration error", ""),
 )
 
 
 def diagnose(exc: Exception) -> Diagnosis:
-    """Map any failure to its rendered message, optional panel title, and exit code."""
-    if isinstance(exc, RunAborted):
-        cause = diagnose(exc.cause)
-        title = f"Run stopped: {cause.title or 'failed'}"
-        return Diagnosis(cause.body, cause.code, title)
+    if isinstance(exc, runner.RunAborted):
+        c = diagnose(exc.cause)
+        return Diagnosis(c.body, c.code, f"Run stopped: {c.title or 'failed'}")
     if isinstance(exc, CommandError):
         return Diagnosis(exc.body, exc.code, exc.title)
-    if isinstance(exc, SkillResolutionError):
+    if isinstance(exc, skills.SkillResolutionError):
         return Diagnosis(str(exc), _BAD, exc.title or "Invalid skills")
-    for exc_type, code, title, prefix in _RULES:
-        if isinstance(exc, exc_type):
-            return Diagnosis(f"{prefix}{exc}", code, title)
+    for typ, code, title, pfx in _RULES:
+        if isinstance(exc, typ):
+            return Diagnosis(f"{pfx}{exc}", code, title)
     return Diagnosis(str(exc), _CANT, "Unexpected error")
 
 
 def render(exc: Exception) -> ExitCode:
-    diag = diagnose(exc)
-    body = Text(diag.body)
-    if diag.title:
-        title = f"[bold red]{diag.title}[/bold red]"
-        console.print(Panel(body, title=title, border_style="red"))
+    d = diagnose(exc)
+    if d.title:
+        t = f"[bold red]{d.title}[/bold red]"
+        console.print(Panel(Text(d.body), title=t, border_style="red"))
     else:
-        console.print(Text.assemble(("Error:", "bold red"), " ", body))
-    return diag.code
+        console.print(Text.assemble(("Error:", "bold red"), " ", d.body))
+    return d.code
 
 
 def fail(exc: Exception) -> NoReturn:
-    """Render ``exc`` and exit; never call inside a broad ``except``."""
     raise typer.Exit(render(exc))
 
 

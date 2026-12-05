@@ -1,82 +1,48 @@
-from __future__ import annotations
-
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from pathlib import Path
-from typing import TypeVar
 
 import typer
 from rich import box
-from rich.console import Console
 from rich.table import Column, Table
 
-from caliper.commands.diagnosis import BadInput, fail, fail_on
+from caliper.commands.diagnosis import BadInput, console, fail, fail_on
 from caliper.commands.report import FormatOpt, OutputFormat
 from caliper.reporter import RULE_GLYPH, UNUSABLE_GLYPH
 from caliper.runstore import RunStore, UnreadableRun, UnusableResultsRoot
 from caliper.schema.results import RunResults
 
-_Meta = TypeVar("_Meta")
-console = Console()
-_INTERRUPTED = UNUSABLE_GLYPH
-
-
-def _score(results: RunResults) -> float | None:
-    return results.aggregate.avg_score if results.aggregate.measured else None
-
 
 def _score_cell(results: RunResults) -> str:
-    val = _score(results)
+    val = results.aggregate.avg_score if results.aggregate.measured else None
     cell = f"{val * 100:.1f}%" if val is not None else f"[dim]{RULE_GLYPH}[/dim]"
     if results.run.interrupted:
-        return f"{cell} [yellow]{_INTERRUPTED}[/yellow]"
+        return f"{cell} [yellow]{UNUSABLE_GLYPH}[/yellow]"
     return cell
 
 
-def _rcol(title: str) -> Column:
-    return Column(title, justify="right")
+def _try_load(store: RunStore, path: Path) -> RunResults | None:
+    try:
+        return store.load(path)
+    except UnreadableRun as exc:
+        console.print(f"[yellow]Skipping unreadable run:[/yellow] [dim]{exc}[/dim]")
+        return None
 
 
-def _print_listing(
-    store: RunStore,
+def _print_table(
     cols: Sequence[Column | str],
-    entries: Sequence[tuple[Path, _Meta]],
-    make_row: Callable[[_Meta, RunResults | None], Sequence[str]],
+    rows: Sequence[Sequence[str]],
+    loaded: list[RunResults | None],
 ) -> None:
     table = Table(*cols, box=box.ROUNDED, header_style="bold cyan", expand=False)
-    marked = unmeasured = False
-    for path, meta in entries:
-        try:
-            loaded: RunResults | None = store.load(path)
-        except UnreadableRun as exc:
-            console.print(f"[yellow]Skipping unreadable run:[/yellow] [dim]{exc}[/dim]")
-            loaded = None
-        if loaded is not None:
-            marked = marked or loaded.run.interrupted
-            unmeasured = unmeasured or not loaded.aggregate.measured
-        table.add_row(*make_row(meta, loaded))
+    for row in rows:
+        table.add_row(*row)
     console.print(table)
-    if marked:
+    valid = [r for r in loaded if r is not None]
+    if any(r.run.interrupted for r in valid):
         msg = "stopped early: scored over fewer attempts than its k"
-        console.print(f" [dim][yellow]{_INTERRUPTED}[/yellow] {msg}[/dim]")
-    if unmeasured:
+        console.print(f" [dim][yellow]{UNUSABLE_GLYPH}[/yellow] {msg}[/dim]")
+    if any(not r.aggregate.measured for r in valid):
         console.print(f" [dim]{RULE_GLYPH} no execution checks[/dim]")
-
-
-def _run_json(store: RunStore, path: Path) -> dict[str, object]:
-    row: dict[str, object] = {"run": path.stem, "path": str(path)}
-    try:
-        results = store.load(path)
-    except UnreadableRun as exc:
-        keys = ("k", "tasks", "score", "ablated", "interrupted")
-        return {**row, **dict.fromkeys(keys), "error": str(exc.cause)}
-    vals = {
-        "k": results.run.k,
-        "tasks": len(results.task_results),
-        "score": _score(results),
-        "ablated": results.run.ablated,
-        "interrupted": results.run.interrupted,
-    }
-    return {**row, **vals}
 
 
 def list_cmd_fn(
@@ -90,65 +56,58 @@ def list_cmd_fn(
     if fmt is OutputFormat.JSON and not spec:
         fail(BadInput("JSON lists one spec's runs: caliper list <spec> --format json"))
     if not spec:
-        specs = store.specs()
-        if not specs:
+        if not (specs := store.specs()):
             empty = f"No evaluation results under {store.root}."
             console.print(f"[dim]{empty} Run [bold]caliper run[/bold] first.[/dim]")
             return
-
-        def spec_row(
-            meta: tuple[str, int, Path], results: RunResults | None
-        ) -> tuple[str, str, str, str]:
-            name, count, latest = meta
-            if results is None:
-                return name, str(count), latest.stem, "?"
-            stamp = results.run.timestamp.strftime("%Y-%m-%d %H:%M")
-            return name, str(count), stamp, _score_cell(results)
-
-        cols: list[Column | str] = [
-            "Spec",
-            _rcol("Runs"),
-            "Latest run",
-            _rcol("success"),
-        ]
-        entries = [
-            (runs[-1], (name, len(runs), runs[-1]))
-            for name in specs
-            if (runs := store.runs(name))
-        ]
-        _print_listing(store, cols, entries, spec_row)
+        rows: list[tuple[str, ...]] = []
+        loaded: list[RunResults | None] = []
+        for name in specs:
+            if not (s_runs := store.runs(name)):
+                continue
+            latest = s_runs[-1]
+            loaded.append(res := _try_load(store, latest))
+            if res is None:
+                rows.append((name, str(len(s_runs)), latest.stem, "?"))
+            else:
+                stamp = res.run.timestamp.strftime("%Y-%m-%d %H:%M")
+                rows.append((name, str(len(s_runs)), stamp, _score_cell(res)))
+        c_runs = Column("Runs", justify="right")
+        c_ok = Column("success", justify="right")
+        _print_table(("Spec", c_runs, "Latest run", c_ok), rows, loaded)
         return
-
     spec_name = store.spec_ref(spec)
     if not store.has_spec(spec_name):
         fail(BadInput(store.no_results(spec_name)))
     runs = store.runs(spec_name)
     if fmt is OutputFormat.JSON:
-        console.print_json(data=[_run_json(store, path) for path in runs])
+        keys = ("k", "tasks", "score", "ablated", "interrupted")
+        data: list[dict[str, object]] = []
+        for path in runs:
+            base: dict[str, object] = {"run": path.stem, "path": str(path)}
+            try:
+                res = store.load(path)
+                sc = res.aggregate.avg_score if res.aggregate.measured else None
+                r = res.run
+                vals = (r.k, len(res.task_results), sc, r.ablated, r.interrupted)
+                data.append({**base, **dict(zip(keys, vals, strict=True))})
+            except UnreadableRun as exc:
+                data.append({**base, **dict.fromkeys(keys), "error": str(exc.cause)})
+        console.print_json(data=data)
         return
     if not runs:
         console.print(f"[dim]No runs for {spec_name}.[/dim]")
         return
-
-    def run_row(
-        path: Path, results: RunResults | None
-    ) -> tuple[str, str, str, str, str]:
-        if results is None:
-            return "?", "?", "?", "", path.stem
-        ablated = ", ".join(results.run.ablated)
-        return (
-            str(results.run.k),
-            str(len(results.task_results)),
-            _score_cell(results),
-            ablated,
-            path.stem,
-        )
-
-    cols = [
-        _rcol("k"),
-        _rcol("Tasks"),
-        _rcol("success"),
-        Column("ablated", style="yellow"),
-        Column("Run", style="dim", overflow="fold"),
-    ]
-    _print_listing(store, cols, [(path, path) for path in runs], run_row)
+    loaded = [_try_load(store, p) for p in runs]
+    rows = []
+    for p, r in zip(runs, loaded, strict=True):
+        if r is None:
+            rows.append(("?", "?", "?", "", p.stem))
+        else:
+            abl = ", ".join(r.run.ablated)
+            k_s, n_s = str(r.run.k), str(len(r.task_results))
+            rows.append((k_s, n_s, _score_cell(r), abl, p.stem))
+    c_num = tuple(Column(h, justify="right") for h in ("k", "Tasks", "success"))
+    c_abl = Column("ablated", style="yellow")
+    c_run = Column("Run", style="dim", overflow="fold")
+    _print_table((*c_num, c_abl, c_run), rows, loaded)
