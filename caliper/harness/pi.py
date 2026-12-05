@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import uuid
+from collections.abc import Sequence
 from functools import partial
 from pathlib import Path
 
@@ -24,6 +25,17 @@ _PROVIDER_DIAGNOSIS = (
 _ENV_TOKEN = re.compile(r"\$(?:([$!])|\{([^}]*)\}|([A-Za-z_][A-Za-z0-9_]*))")
 _NO_USAGE = {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 0}
 _PI_BASE = {"role": "assistant", "api": "caliper", "provider": "caliper"}
+# Text-only judge flags: no tools, MCP, skills, extensions, context, or CWD trust.
+JUDGE_FLAGS = (
+    "--no-approve",
+    "--no-tools",
+    "--no-mcp",
+    "--no-skills",
+    "--no-extensions",
+    "--no-prompt-templates",
+    "--no-themes",
+    "--no-context-files",
+)
 
 
 class _PiSession(history.SessionFormat):
@@ -118,22 +130,24 @@ class PiHarness(CliHarness):
     )
 
     def _argv(
-        self, cli: str, prompt: str, model: str | None, sess: list[str]
+        self, cli: str, prompt: str, model: str | None, flags: Sequence[str]
     ) -> list[str]:
-        head = [cli, "--print", "--mode", "json", *sess, "--approve"]
+        head = [cli, "--print", "--mode", "json", *flags]
         return [*head, *self._model_flags(model, "--thinking"), "--", prompt]
 
     def _command(
         self, ctx: base.RunContext, planted: history.PlantedSession | None
     ) -> base.CommandSpec:
         session = ["--session", str(planted.path)] if planted else ["--no-session"]
-        return self._argv(self._cli(), ctx.prompt, ctx.model, session), None, None
+        flags = [*session, "--approve"]
+        return self._argv(self._cli(), ctx.prompt, ctx.model, flags), None, None
 
     def _prepare(self, ctx: base.RunContext) -> None:
         _resolve_credentials(self.attempt_config_home(ctx) / "models.json")
 
     def _prompt_command(self, prompt: str, model: str | None) -> base.PromptCall:
-        argv = self._argv(self._cli(required=True), prompt, model, ["--no-session"])
+        flags = ("--no-session", *JUDGE_FLAGS)
+        argv = self._argv(self._cli(required=True), prompt, model, flags)
         return base.PromptCall(argv)
 
     def _read(

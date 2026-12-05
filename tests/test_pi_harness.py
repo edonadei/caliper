@@ -10,7 +10,7 @@ import pytest
 from conftest import patch_cli_calls, run_context
 
 from caliper.harness.base import HarnessConfigurationError, LoginRequired
-from caliper.harness.pi import PiHarness, _windows_bash
+from caliper.harness.pi import JUDGE_FLAGS, PiHarness, _windows_bash
 from caliper.harness.refusal import RefusalKind
 from caliper.skills import resolve_skills
 
@@ -56,6 +56,7 @@ def test_pi_installs_the_skill_and_passes_no_preload_flag(
     assert run_cmd[run_cmd.index("--mode") + 1] == "json"
     assert "--no-session" in run_cmd
     assert "--approve" in run_cmd
+    assert not (set(JUDGE_FLAGS) & set(run_cmd))
     assert calls[1][1]["stdin"] is subprocess.DEVNULL
     assert run_cmd[run_cmd.index("--model") + 1] == "claude-sonnet-4-6"
     # --skill preloads; pi's own --no-skills exists because discovery is its
@@ -132,6 +133,46 @@ def test_pi_judge_passes_a_flag_shaped_prompt_as_the_message(
     PiHarness().run_prompt("--help", cwd=str(tmp_path))
 
     assert calls[-1][-2:] == ["--", "--help"]
+
+
+def test_pi_judge_disables_tools_mcp_skills_and_project_approval(
+    monkeypatch, tmp_path
+) -> None:
+    """The pi judge runs text-only without tools, MCP, skills, extensions, or CWD trust."""
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr("caliper.harness.base.shutil.which", lambda _n, **_: "pi")
+    monkeypatch.delenv("PI_CLI_PATH", raising=False)
+    patch_cli_calls(monkeypatch, fake_run)
+
+    PiHarness(effort="low").run_prompt(
+        "--version", model="claude-sonnet-4-6", cwd=str(tmp_path)
+    )
+
+    cmd = calls[-1]
+    sep = cmd.index("--")
+    options = cmd[:sep]
+    assert "--approve" not in options
+    assert "--no-session" in options
+    expected = (
+        "--no-approve",
+        "--no-tools",
+        "--no-mcp",
+        "--no-skills",
+        "--no-extensions",
+        "--no-prompt-templates",
+        "--no-themes",
+        "--no-context-files",
+    )
+    for flag in expected:
+        assert flag in options
+    assert options[options.index("--model") + 1] == "claude-sonnet-4-6"
+    assert options[options.index("--thinking") + 1] == "low"
+    assert cmd[sep:] == ["--", "--version"]
 
 
 def test_pi_json_stream_captures_tool_calls(monkeypatch, tmp_path) -> None:

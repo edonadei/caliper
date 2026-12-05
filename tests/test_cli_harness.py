@@ -38,7 +38,7 @@ from caliper.harness.claude_code import ClaudeCodeHarness
 from caliper.harness.codex import CodexHarness
 from caliper.harness.hermes import HermesHarness
 from caliper.harness.opencode import OpenCodeHarness
-from caliper.harness.pi import PiHarness
+from caliper.harness.pi import JUDGE_FLAGS, PiHarness
 from caliper.harness.refusal import RefusalKind
 from caliper.runner import run
 from caliper.schema.results import Outcome
@@ -1045,7 +1045,9 @@ def test_hermes_takes_the_effort_through_the_environment(monkeypatch, tmp_path) 
 
     assert '--reasoning "$CALIPER_EFFORT"' in script
     assert harness._environment(ctx)["CALIPER_EFFORT"] == "ultra"
-    assert _has_run(_prompt_argv(harness, monkeypatch), ["--reasoning", "ultra"])
+    argv = _prompt_argv(harness, monkeypatch)
+    assert argv[argv.index("-z") + 1] == "Grade this"
+    assert _has_run(argv, ["--reasoning", "ultra"])
 
 
 def test_hermes_without_an_effort_names_none(monkeypatch, tmp_path) -> None:
@@ -1056,6 +1058,23 @@ def test_hermes_without_an_effort_names_none(monkeypatch, tmp_path) -> None:
     assert "--reasoning" not in script
     assert "CALIPER_EFFORT" not in harness._environment(ctx)
     assert "--reasoning" not in _prompt_argv(harness, monkeypatch)
+
+
+def test_pi_prompt_command_keeps_lockdown_model_and_effort_before_terminator(
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr("caliper.harness.base.shutil.which", lambda name: name)
+    call = PiHarness(effort="low")._prompt_command("--grade", "openai-codex/gpt-6-luna")
+    sep = call.argv.index("--")
+    options = call.argv[:sep]
+
+    assert "--approve" not in options
+    assert "--no-session" in options
+    for flag in JUDGE_FLAGS:
+        assert flag in options
+    assert _has_run(options, ["--model", "openai-codex/gpt-6-luna"])
+    assert _has_run(options, ["--thinking", "low"])
+    assert call.argv[sep:] == ["--", "--grade"]
 
 
 def _proc(stdout: str = "") -> ProcessResult:

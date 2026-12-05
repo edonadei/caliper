@@ -201,7 +201,7 @@ retry their usage limit until the attempt times out, so use a provider you're
 logged in to.
 
 An MCP tool call appears in the transcript as `mcp__<server>__<tool>` on
-`claude-code`, `codex` and `opencode`, and `mcp_<server>_<tool>` on `hermes` and `antigravity`. If the spec
+`claude-code`, `codex`, `hermes` and `opencode`, and `mcp_<server>_<tool>` on `antigravity`. If the spec
 runs on more than one engine, word `expect:` around the behaviour rather than
 one backend's spelling.
 

@@ -154,3 +154,167 @@ def test_antigravity_mcp_config_keeps_only_declared_servers_when_isolated(
     )
 
     assert AGY_MCP_CONFIG.servers(attempt) == {"echo"}
+
+
+@pytest.mark.parametrize(
+    ("config", "entries", "expected"),
+    [
+        pytest.param(
+            CODEX_CONFIG,
+            {
+                "off": {"command": "echo", "enabled": False},
+                "on": {"command": "echo", "enabled": True},
+                "default": {"command": "echo"},
+            },
+            {"on", "default"},
+            id="codex",
+        ),
+        pytest.param(
+            OPENCODE_CONFIG,
+            {
+                "off_enabled": {
+                    "type": "local",
+                    "command": ["echo"],
+                    "enabled": False,
+                },
+                "off_disabled": {
+                    "type": "local",
+                    "command": ["echo"],
+                    "disabled": True,
+                },
+                "on_enabled": {"type": "local", "command": ["echo"], "enabled": True},
+                "on_disabled_false": {
+                    "type": "local",
+                    "command": ["echo"],
+                    "disabled": False,
+                },
+                "default": {"type": "local", "command": ["echo"]},
+            },
+            {"on_enabled", "on_disabled_false", "default"},
+            id="opencode",
+        ),
+        pytest.param(
+            AGY_MCP_CONFIG,
+            {
+                "off": {"command": "echo", "disabled": True},
+                "on": {"command": "echo", "disabled": False},
+                "default": {"command": "echo"},
+            },
+            {"on", "default"},
+            id="antigravity",
+        ),
+        pytest.param(
+            HERMES_CONFIG,
+            {
+                "off": {"command": "echo", "enabled": False},
+                "on": {"command": "echo", "enabled": True},
+                "default": {"command": "echo"},
+            },
+            {"on", "default"},
+            id="hermes",
+        ),
+    ],
+)
+def test_servers_excludes_disabled_entries_across_backends(
+    tmp_path, config, entries, expected
+) -> None:
+    attempt = tmp_path / "attempt"
+    path = attempt / config.path
+    path.parent.mkdir(parents=True)
+    path.write_text(config.codec.dumps({config.servers_key: entries}))
+
+    assert config.servers(attempt) == expected
+
+
+def test_servers_checks_disabled_booleans_strictly_and_tolerates_non_mappings(
+    tmp_path,
+) -> None:
+    attempt = tmp_path / "attempt"
+    path = attempt / OPENCODE_CONFIG.path
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        OPENCODE_CONFIG.codec.dumps(
+            {
+                "mcp": {
+                    "real_off": {"command": ["echo"], "enabled": False},
+                    "real_disabled": {"command": ["echo"], "disabled": True},
+                    "str_false": {"command": ["echo"], "enabled": "false"},
+                    "zero_enabled": {"command": ["echo"], "enabled": 0},
+                    "none_enabled": {"command": ["echo"], "enabled": None},
+                    "str_true": {"command": ["echo"], "disabled": "true"},
+                    "one_disabled": {"command": ["echo"], "disabled": 1},
+                    "none_disabled": {"command": ["echo"], "disabled": None},
+                    "null_entry": None,
+                    "scalar_entry": "not-a-mapping",
+                }
+            }
+        )
+    )
+
+    assert OPENCODE_CONFIG.servers(attempt) == {
+        "str_false",
+        "zero_enabled",
+        "none_enabled",
+        "str_true",
+        "one_disabled",
+        "none_disabled",
+        "null_entry",
+        "scalar_entry",
+    }
+
+
+@pytest.mark.parametrize(
+    ("config", "backend", "disabled_entry"),
+    [
+        pytest.param(
+            CODEX_CONFIG,
+            "codex",
+            {"command": "mine", "enabled": False},
+            id="codex",
+        ),
+        pytest.param(
+            OPENCODE_CONFIG,
+            "opencode",
+            {"type": "local", "command": ["mine"], "enabled": False},
+            id="opencode",
+        ),
+        pytest.param(
+            AGY_MCP_CONFIG,
+            "antigravity",
+            {"command": "mine", "disabled": True},
+            id="antigravity",
+        ),
+        pytest.param(
+            HERMES_CONFIG,
+            "hermes",
+            {"command": "mine", "enabled": False},
+            id="hermes",
+        ),
+    ],
+)
+def test_declared_spec_server_overrides_disabled_user_server(
+    tmp_path, config, backend, disabled_entry
+) -> None:
+    path = tmp_path / "home" / config.path
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        config.codec.dumps(
+            {
+                config.servers_key: {
+                    "personal": disabled_entry,
+                    "still_off": disabled_entry,
+                }
+            }
+        )
+    )
+
+    attempt = _write(
+        config,
+        backend,
+        tmp_path,
+        mcp_servers={"personal": McpServer(command="declared")},
+        spec_mcp_names=frozenset({"personal"}),
+        user_customizations=True,
+    )
+
+    assert config.servers(attempt) == {"personal"}

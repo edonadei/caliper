@@ -167,6 +167,50 @@ def test_an_mcp_tool_reads_under_its_servers_qualified_name(
     ]
 
 
+def test_disabled_user_mcp_server_does_not_normalize_tool_prefixes(
+    monkeypatch, tmp_path
+) -> None:
+    config_root = tmp_path / "user-config"
+    real = config_root / "opencode"
+    real.mkdir(parents=True)
+    (real / "opencode.json").write_text(
+        json.dumps(
+            {
+                "mcp": {
+                    "web": {
+                        "type": "local",
+                        "command": ["web-mcp"],
+                        "enabled": False,
+                    },
+                    "mail": {
+                        "type": "local",
+                        "command": ["mail-mcp"],
+                        "enabled": True,
+                    },
+                }
+            }
+        )
+    )
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(config_root))
+    calls = [
+        {"type": "tool_use", "part": {"tool": tool, "state": {"output": "ok"}}}
+        for tool in ("web_fetch", "mail_send")
+    ]
+
+    _, result = _spawned(
+        monkeypatch, tmp_path, stdout=_stdout(calls), user_customizations=True
+    )
+
+    assert [t.tool_name for t in result.transcript if t.role == "tool_use"] == [
+        "web_fetch",
+        "mcp__mail__send",
+    ]
+    assert result.loaded_user_customizations == [
+        "mcp:mail",
+        "settings:opencode.json",
+    ]
+
+
 def test_declared_servers_are_written_in_opencodes_shape(monkeypatch, tmp_path) -> None:
     servers = {
         "echo": McpServer(command="python3", args=["echo.py"], env={"K": "v"}),
