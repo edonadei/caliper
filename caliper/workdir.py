@@ -14,20 +14,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from subprocess import PIPE, STDOUT, Popen, TimeoutExpired
 from threading import Event, Thread
-from typing import Literal
 
 from caliper import cancel
 
-WORKDIR_ENV = "CALIPER_WORKDIR"
-SPEC_DIR_ENV = "CALIPER_SPEC_DIR"
-StepPhase = Literal["setup", "assert", "check", "cleanup"]
-
 _STEP_TIMEOUTS = {"setup": 600, "cleanup": 600, "assert": 30, "check": 30}
-_OUTPUT_TAIL = 16000
 
 
-class StepCancelled(Exception):
-    pass
+class StepCancelled(Exception): ...
 
 
 @dataclass(frozen=True)
@@ -52,7 +45,7 @@ class AttemptWorkdir:
         return self
 
     def __exit__(self, *exc: object) -> None:
-        if self._root is not None:
+        if self._root:
             shutil.rmtree(self._root, ignore_errors=True)
 
     @property
@@ -65,10 +58,10 @@ class AttemptWorkdir:
     def path(self) -> str:
         return str(Path(self.home) / "work")
 
-    def run_shell(self, phase: StepPhase, cmd: str) -> StepResult:
+    def run_shell(self, phase: str, cmd: str) -> StepResult:
         return self._run(phase, cmd, shell=True)
 
-    def run_python(self, phase: StepPhase, code: str) -> StepResult:
+    def run_python(self, phase: str, code: str) -> StepResult:
         script = Path(self.home) / f"step-{uuid.uuid4().hex}.py"
         script.write_text(code, encoding="utf-8")
         try:
@@ -76,23 +69,16 @@ class AttemptWorkdir:
         finally:
             script.unlink(missing_ok=True)
 
-    def _run(
-        self, phase: StepPhase, args: str | list[str], *, shell: bool
-    ) -> StepResult:
+    def _run(self, phase: str, args: str | list[str], *, shell: bool):
         limit, tag = _STEP_TIMEOUTS[phase], uuid.uuid4().hex
         env = os.environ | {
-            WORKDIR_ENV: self.path,
-            SPEC_DIR_ENV: self.spec_dir,
+            "CALIPER_WORKDIR": self.path,
+            "CALIPER_SPEC_DIR": self.spec_dir,
             cancel.PROCESS_TAG: tag,
         }
         if not shell:
             env.pop("PYTHONOPTIMIZE", None)
         tail = bytearray()
-
-        def keep(chunk: bytes) -> None:
-            tail.extend(chunk)
-            del tail[:-_OUTPUT_TAIL]
-
         with (
             Popen(
                 args,
@@ -105,65 +91,65 @@ class AttemptWorkdir:
             ) as proc,
             cancel.track(proc, cancel_if_requested=phase != "cleanup", process_tag=tag),
         ):
-            assert proc.stdout is not None
-            drain = _drain_windows if os.name == "nt" else _drain_posix
-            finished = drain(proc, proc.stdout.fileno(), keep, time.monotonic() + limit)
+            finished = _drain(proc, tail, time.monotonic() + limit)
             if not finished:
                 cancel.kill(proc)
                 proc.wait()
-        if finished and cancel.was_killed(proc):
-            raise StepCancelled(phase)
         output = tail.decode("utf-8", errors="replace").strip()
+        if finished:
+            if cancel.was_killed(proc):
+                raise StepCancelled(phase)
+            return StepResult(proc.returncode, output)
+        note = f"[caliper: {phase} timed out after {limit}s]"
+        return StepResult(proc.returncode, f"{output}\n{note}".lstrip("\n"), limit)
+
+
+def _drain(proc: Popen[bytes], tail: bytearray, deadline: float) -> bool:
+    assert proc.stdout is not None
+    fd = proc.stdout.fileno()
+
+    def read_chunk() -> bool:
+        if chunk := os.read(fd, 8192):
+            tail.extend(chunk)
+            del tail[:-16000]
+        return bool(chunk)
+
+    if os.name == "nt":
+        stopped = Event()
+
+        def pump() -> None:
+            with suppress(OSError):
+                while not stopped.is_set() and read_chunk():
+                    pass
+
+        reader = Thread(target=pump, name="caliper-hook-output", daemon=True)
+        reader.start()
+        finished = False
+        with suppress(TimeoutExpired):
+            proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+            finished = True
         if not finished:
-            marker = f"[caliper: {phase} timed out after {limit}s]"
-            output = f"{output}\n{marker}" if output else marker
-        return StepResult(proc.returncode, output, None if finished else limit)
+            cancel.kill(proc)
+            proc.wait()
+        reader.join(timeout=0.1)
+        if reader.is_alive():
+            stopped.set()
+            cancel.cancel_synchronous_io(reader)
+            proc.stdout.close()
+            reader.join(timeout=1)
+            if reader.is_alive():
+                raise RuntimeError("Could not stop lifecycle hook output reader")
+        return finished
 
-
-def _drain_posix(proc: Popen, fd: int, keep, deadline: float) -> bool:
     while proc.poll() is None:
         if time.monotonic() > deadline:
             return False
-        if select.select([fd], [], [], 0.1)[0]:
-            if chunk := os.read(fd, 8192):
-                keep(chunk)
-            else:
-                try:
-                    proc.wait(timeout=max(0.0, deadline - time.monotonic()))
-                    break
-                except TimeoutExpired:
-                    return False
+        if select.select([fd], [], [], 0.1)[0] and not read_chunk():
+            with suppress(TimeoutExpired):
+                proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+                break
+            return False
     for _ in range(128):
-        if not select.select([fd], [], [], 0)[0] or not (chunk := os.read(fd, 8192)):
+        if not select.select([fd], [], [], 0)[0] or not read_chunk():
             break
-        keep(chunk)
     return True
-
-
-def _drain_windows(proc: Popen, fd: int, keep, deadline: float) -> bool:
-    stopped = Event()
-
-    def drain() -> None:
-        with suppress(OSError):
-            while not stopped.is_set() and (chunk := os.read(fd, 8192)):
-                keep(chunk)
-
-    reader = Thread(target=drain, name="caliper-hook-output", daemon=True)
-    reader.start()
-    finished = True
-    try:
-        proc.wait(timeout=max(0.0, deadline - time.monotonic()))
-    except TimeoutExpired:
-        cancel.kill(proc)
-        proc.wait()
-        finished = False
-    reader.join(timeout=0.1)
-    if reader.is_alive():
-        stopped.set()
-        cancel.cancel_synchronous_io(reader)
-        assert proc.stdout is not None
-        proc.stdout.close()
-        reader.join(timeout=1)
-        if reader.is_alive():
-            raise RuntimeError("Could not stop lifecycle hook output reader")
-    return finished

@@ -5,7 +5,6 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
-import os
 import secrets
 import sys
 import threading
@@ -13,61 +12,92 @@ import time
 import uuid
 from collections.abc import Callable, Generator
 from contextlib import contextmanager, suppress
+from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from urllib import error, parse, request
 
 from caliper.config import config_home
-from caliper.harness.base import HarnessConfigurationError, LoginRequired
+from caliper.harness import base as hb
 
-AUTH_ORIGIN = "https://auth.openai.com"
+if sys.platform == "win32":
+    import msvcrt
+else:
+    import fcntl
+
 RESOURCE = "https://api.openai.com/v1"
 PLAN_SCOPE = "chatgpt.tokens.use.direct"
 LOGIN_COMMAND = ["caliper", "login", "chatgpt"]
-_CALLBACK_PATH = "/auth/callback"
 _THREAD_LOCK = threading.Lock()
 
 
-class ChatGPTLoginError(RuntimeError):
-    """Signing in or out did not complete."""
+class ChatGPTLoginError(RuntimeError): ...
 
 
 def chatgpt_account() -> ChatGPTAccount:
     return ChatGPTAccount(config_home())
 
 
-class ChatGPTAccount:
-    """One ChatGPT login stored as ``chatgpt.json`` beside ``host-id`` under ``home``."""
+def _require(ok: object, message: str) -> None:
+    if not ok:
+        raise ChatGPTLoginError(message)
 
-    def __init__(
-        self,
-        home: Path,
-        *,
-        auth_origin: str = AUTH_ORIGIN,
-        callback_port: int = 1455,
-        clock: Callable[[], float] = time.time,
-    ) -> None:
-        self._home, self._clock = Path(home), clock
-        self._origin, self._callback_port = auth_origin, callback_port
-        self._token_url = f"{auth_origin}/api/accounts/oauth/token"
-        self.path = self._home / "chatgpt.json"
+
+@dataclass
+class ChatGPTAccount:
+    home: Path
+    auth_origin: str = "https://auth.openai.com"
+    callback_port: int = 1455
+    clock: Callable[[], float] = time.time
+
+    def __post_init__(self) -> None:
+        self.home = Path(self.home)
+        self.path = self.home / "chatgpt.json"
+
+    def _token(self, grant: str, cid: str, retry: bool = False, **extra: str):
+        form = {"grant_type": grant, "client_id": cid, "resource": RESOURCE, **extra}
+        return _http_json(f"{self.auth_origin}/api/accounts/oauth/token", form, retry)
 
     @property
     def signed_in(self) -> bool:
         return self.path.is_file()
 
     def sign_in(self, open_browser: Callable[[str], object]) -> str:
-        """Run browser PKCE sign-in, store tokens, and return email or subject."""
-        saved = self._load() if self.signed_in else {}
-        client_id = saved.get("client_id")
-        state, nonce = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
-        verifier = secrets.token_urlsafe(64)
+        saved = hb.json_dict(self.path) or {}
+        cid = saved.get("client_id")
+        state, nonce, verifier = (secrets.token_urlsafe(n) for n in (32, 32, 64))
         digest = hashlib.sha256(verifier.encode()).digest()
         challenge = base64.urlsafe_b64encode(digest).rstrip(b"=").decode()
-        with _callback(self._callback_port) as (redirect_uri, done, reply):
+        host_path = self.home / "host-id"
+        if not host_path.is_file():
+            hb.write_private(host_path, f"urn:uuid:{uuid.uuid4()}\n")
+
+        reply, done = dict[str, str](), threading.Event()
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None: ...
+
+            def do_GET(self) -> None:
+                url = parse.urlparse(self.path)
+                ok = url.path == "/auth/callback" and not done.is_set()
+                self.send_response(200 if ok else 404)
+                self.end_headers()
+                if ok:
+                    qs = parse.parse_qs(url.query)
+                    reply.update((k, v[0]) for k, v in qs.items())
+                    self.wfile.write(b"Signed in to caliper. You can close this tab.\n")
+                    done.set()
+
+        try:
+            srv = HTTPServer(("127.0.0.1", self.callback_port), Handler)
+        except OSError:
+            srv = HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=srv.serve_forever, args=(0.05,), daemon=True).start()
+        try:
+            redirect_uri = f"http://127.0.0.1:{srv.server_port}/auth/callback"
             params = {
-                "client_id": client_id or "dynamic_agent_client",
-                "ext_agent_host_id": self._host_id(),
+                "client_id": cid or "dynamic_agent_client",
+                "ext_agent_host_id": host_path.read_text("utf-8").strip(),
                 "response_type": "code",
                 "redirect_uri": redirect_uri,
                 "scope": f"openid profile email offline_access resource.invoke {PLAN_SCOPE}",
@@ -76,290 +106,144 @@ class ChatGPTAccount:
                 "nonce": nonce,
                 "code_challenge_method": "S256",
                 "code_challenge": challenge,
-                "login_hint" if client_id else "agent_name_hint": (
-                    saved.get("email", "") if client_id else "Caliper"
-                ),
             }
-            open_browser(
-                f"{self._origin}/api/accounts/authorize?{parse.urlencode(params)}"
-            )
-            if not done.wait(300):
-                raise ChatGPTLoginError("No sign-in arrived within 5 minutes.")
+            hint_k = "login_hint" if cid else "agent_name_hint"
+            params[hint_k] = saved.get("email", "") if cid else "Caliper"
+            query = parse.urlencode(params)
+            open_browser(f"{self.auth_origin}/api/accounts/authorize?{query}")
+            _require(done.wait(300), "No sign-in arrived within 5 minutes.")
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
-        if reply.get("state") != state:
-            raise ChatGPTLoginError("The sign-in reply did not match this sign-in.")
-        if "error" in reply:
-            raise ChatGPTLoginError(f"ChatGPT did not sign you in ({reply['error']}).")
+        _require(reply.get("state") == state, "Sign-in state mismatch.")
+        _require("error" not in reply, f"Sign-in failed ({reply.get('error')}).")
         issued = reply.get("client_id")
-        if client_id and issued and issued != client_id:
-            raise ChatGPTLoginError(
-                "ChatGPT answered for another caliper registration."
-            )
-        if not (client_id := client_id or issued):
+        _require(not (cid and issued and issued != cid), "Wrong caliper registration.")
+        if not (cid := cid or issued):
             raise ChatGPTLoginError("ChatGPT did not finish registering caliper.")
 
-        form = {
-            "grant_type": "authorization_code",
-            "client_id": client_id,
-            "code": reply.get("code", ""),
-            "code_verifier": verifier,
-            "redirect_uri": redirect_uri,
-            "resource": RESOURCE,
-        }
-        try:
-            status, tokens = _http_json(self._token_url, form)
-        except OSError as exc:
-            raise ChatGPTLoginError(f"Could not reach {self._origin}: {exc}") from exc
-        if status != 200:
-            raise ChatGPTLoginError(
-                f"ChatGPT refused sign-in ({_error_code(tokens) or status})."
-            )
+        status, tokens, code = self._token(
+            "authorization_code",
+            cid,
+            code=reply.get("code", ""),
+            code_verifier=verifier,
+            redirect_uri=redirect_uri,
+        )
+        _require(status == 200, f"Sign-in refused ({code or status}).")
 
-        identity = self._identity(tokens.get("id_token"), client_id, nonce)
-        if saved.get("subject") not in (None, identity["sub"]):
-            raise ChatGPTLoginError(
-                "Different ChatGPT account; run `caliper logout chatgpt` first."
-            )
-        if PLAN_SCOPE not in tokens.get("scope", "").split():
-            raise ChatGPTLoginError(
-                "Plan usage not allowed; run `caliper login chatgpt` and allow it."
-            )
-        base = {
-            "client_id": client_id,
-            "issuer": identity["iss"],
-            "subject": identity["sub"],
-            "email": identity.get("email"),
-        }
+        claims = self._identity(tokens.get("id_token"), cid, nonce)
+        sub, email, iss = claims["sub"], claims.get("email"), claims["iss"]
+        _require(saved.get("subject") in (None, sub), "Run `caliper logout chatgpt`.")
+        scope = tokens.get("scope", "").split()
+        _require(PLAN_SCOPE in scope, "Plan usage not allowed; re-login to allow.")
+        base = {"client_id": cid, "issuer": iss, "subject": sub, "email": email}
         with self._locked():
-            self._save(_with_tokens(base, tokens, self._clock()))
-        return identity.get("email") or identity["sub"]
+            self._save_tokens(base, tokens)
+        return email or sub
 
     def _identity(self, id_token: str | None, client_id: str, nonce: str) -> dict:
-        """Validate ID token claims over TLS (OIDC Core 3.1.3.7)."""
-        try:
+        claims = None
+        with suppress(IndexError, ValueError):
             part = id_token.split(".")[1] if isinstance(id_token, str) else ""
-            claims = json.loads(base64.urlsafe_b64decode(part + "===="))
-        except (IndexError, ValueError) as exc:
-            raise ChatGPTLoginError("ChatGPT returned no usable ID token.") from exc
-        if not isinstance(claims, dict):
+            claims = hb.json_dict(base64.urlsafe_b64decode(part + "====").decode())
+        if claims is None:
             raise ChatGPTLoginError("ChatGPT returned no usable ID token.")
         aud, exp = claims.get("aud"), claims.get("exp")
-        if (
-            claims.get("iss") != self._origin
-            or client_id not in (aud if isinstance(aud, list) else [aud])
-            or claims.get("nonce") != nonce
-            or not isinstance(exp, (int, float))
-            or exp < self._clock()
-            or not claims.get("sub")
-        ):
-            raise ChatGPTLoginError("ChatGPT returned an ID token for another sign-in.")
+        ok = (
+            (claims.get("iss"), claims.get("nonce")) == (self.auth_origin, nonce)
+            and client_id in (aud if isinstance(aud, list) else [aud])
+            and isinstance(exp, (int, float))
+            and exp >= self.clock()
+            and claims.get("sub")
+        )
+        _require(ok, "ChatGPT returned an ID token for another sign-in.")
         return claims
 
     def access_token(self, *, lasting: int) -> str:
-        """Return an access token valid for at least ``lasting`` more seconds."""
         with self._locked():
-            rec = self._load()
+            rec = json.loads(self.path.read_text("utf-8"))
             if rec.get("lapsed"):
                 raise _lapsed(rec["lapsed"])
             if PLAN_SCOPE not in rec.get("scope", "").split():
                 raise _lapsed("it may not use your ChatGPT plan")
-            left = rec["expires_at"] - self._clock()
+            left = rec["expires_at"] - self.clock()
             if left < lasting and left < 0.9 * rec.get("lifetime", 0):
-                rec = self._refresh(rec)
+                rtok = rec["refresh_token"]
+                status, body, code = self._token(
+                    "refresh_token", rec["client_id"], True, refresh_token=rtok
+                )
+                if status is None or status >= 500 or status == 429:
+                    err = status or code or "no reply"
+                    raise hb.HarnessConfigurationError(f"Refresh failed ({err}).")
+                if code == "invalid_client":
+                    msg = "Invalid client; run `caliper logout chatgpt`, then login."
+                    raise hb.HarnessConfigurationError(msg)
+                if status != 200 or not body.get("access_token"):
+                    reason = code or f"HTTP {status}"
+                    hb.write_private(self.path, json.dumps(rec | {"lapsed": reason}))
+                    raise _lapsed(reason)
+                rec = self._save_tokens(rec, body)
             return rec["access_token"]
 
     @contextmanager
     def _locked(self) -> Generator[None, None, None]:
-        self._home.mkdir(parents=True, exist_ok=True)
-        with _THREAD_LOCK, (self._home / "chatgpt.lock").open("a+b") as fh:
+        self.home.mkdir(parents=True, exist_ok=True)
+        with _THREAD_LOCK, (self.home / "chatgpt.lock").open("a+b") as fh:
             if sys.platform == "win32":
-                import msvcrt
-
                 fh.seek(0)
                 while True:
-                    try:
+                    with suppress(OSError):
                         msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
                         break
-                    except OSError:
-                        time.sleep(0.05)
-                try:
-                    yield
-                finally:
-                    fh.seek(0)
-                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
-                return
-            import fcntl
-
-            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-            try:
-                yield
-            finally:
-                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
-
-    def _refresh(self, rec: dict) -> dict:
-        form = {
-            "grant_type": "refresh_token",
-            "client_id": rec["client_id"],
-            "refresh_token": rec["refresh_token"],
-            "resource": RESOURCE,
-        }
-        status, body = _http_json(self._token_url, form, retry=True, retry_429=True)
-        code = _error_code(body)
-        if status is None or status >= 500 or status == 429:
-            err = status or code or "no reply"
-            raise HarnessConfigurationError(
-                f"Could not refresh ChatGPT login ({self._origin}: {err})."
-            )
-        if code == "invalid_client":
-            raise HarnessConfigurationError(
-                "ChatGPT registration invalid (invalid_client). "
-                "Run `caliper logout chatgpt`, then `caliper login chatgpt`."
-            )
-        if status != 200 or not body.get("access_token"):
-            reason = code or f"HTTP {status}"
-            self._save({**rec, "lapsed": reason})
-            raise _lapsed(reason)
-        rec = _with_tokens(rec, body, self._clock())
-        self._save(rec)
-        return rec
+                    time.sleep(0.05)
+            else:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            yield
 
     def sign_out(self) -> bool:
-        """Revoke the refresh token at OpenAI and delete local credentials."""
         with self._locked():
-            rec = self._load()
-            status, discovery = _http_json(
-                f"{self._origin}/.well-known/openid-configuration", retry=True
-            )
-            endpoint = discovery.get("revocation_endpoint") if status == 200 else None
-            form = {
-                "token": rec["refresh_token"],
-                "token_type_hint": "refresh_token",
-                "client_id": rec["client_id"],
-            }
-            revoked = (
-                isinstance(endpoint, str)
-                and _http_json(endpoint, form, retry=True)[0] == 200
-            )
+            rec = json.loads(self.path.read_text("utf-8"))
+            disc_url = f"{self.auth_origin}/.well-known/openid-configuration"
+            status, disc, _ = _http_json(disc_url, retry=True)
+            ep = disc.get("revocation_endpoint") if status == 200 else None
+            cid, tok = rec["client_id"], rec["refresh_token"]
+            form = {"token": tok, "token_type_hint": "refresh_token", "client_id": cid}
+            revoked = isinstance(ep, str) and _http_json(ep, form, retry=True)[0] == 200
             self.path.unlink()
         return revoked
 
-    def _host_id(self) -> str:
-        path = self._home / "host-id"
-        if not path.is_file():
-            _write_private(path, f"urn:uuid:{uuid.uuid4()}\n")
-        return path.read_text(encoding="utf-8").strip()
-
-    def _load(self) -> dict:
-        return json.loads(self.path.read_text(encoding="utf-8"))
-
-    def _save(self, rec: dict) -> None:
-        _write_private(self.path, json.dumps(rec, indent=2) + "\n")
+    def _save_tokens(self, rec: dict, tok: dict) -> dict:
+        now, life = self.clock(), float(tok.get("expires_in", 3600))
+        keys = ("access_token", "id_token", "refresh_token", "token_type", "scope")
+        rec = {"token_type": "Bearer", "scope": "", "refresh_token": None} | rec
+        rec |= {k: tok[k] for k in keys if tok.get(k)}
+        rec |= {"expires_at": now + life, "lifetime": life, "saved_at": now}
+        hb.write_private(self.path, json.dumps(rec, indent=2) + "\n")
+        return rec
 
 
-def _lapsed(reason: str) -> LoginRequired:
+def _lapsed(reason: str) -> hb.LoginRequired:
     msg = f"Your ChatGPT login has lapsed ({reason}). Run `{' '.join(LOGIN_COMMAND)}`."
-    return LoginRequired(msg, backend="codex", command=LOGIN_COMMAND)
+    return hb.LoginRequired(msg, backend="codex", command=LOGIN_COMMAND)
 
 
-def _with_tokens(rec: dict, tok: dict, now: float) -> dict:
-    life = float(tok.get("expires_in", 3600))
-    return {
-        **rec,
-        **{k: tok[k] for k in ("access_token", "id_token") if tok.get(k)},
-        "refresh_token": tok.get("refresh_token", rec.get("refresh_token")),
-        "token_type": tok.get("token_type", "Bearer"),
-        "scope": tok.get("scope", rec.get("scope", "")),
-        "expires_at": now + life,
-        "lifetime": life,
-        "saved_at": now,
-    }
-
-
-def _http_json(
-    url: str,
-    form: dict[str, str] | None = None,
-    *,
-    retry: bool = False,
-    retry_429: bool = False,
-) -> tuple[int | None, dict]:
-    data = parse.urlencode(form).encode() if form is not None else None
-    hdrs = {"Content-Type": "application/x-www-form-urlencoded"} if form else {}
-    req = request.Request(url, data=data, headers=hdrs)
-    status: int | None = None
-    body: dict = {}
-    for delay in (1, 3, None) if retry else (None,):
-        raw: bytes | None = None
+def _http_json(url: str, form: dict[str, str] | None = None, retry: bool = False):
+    req = request.Request(url, parse.urlencode(form).encode() if form else None)
+    for delay in (1, 3, 0) if retry else (0,):
+        status: int | None = None
+        raw, body = b"", {}
         try:
             with request.urlopen(req, timeout=30) as reply:
                 status, raw = reply.status, reply.read()
         except error.HTTPError as exc:
             status, raw = exc.code, exc.read()
         except OSError as exc:
-            if not retry:
-                raise
-            status, body = None, {"error": str(exc)}
-        if raw is not None:
-            body = {}
-            with suppress(ValueError):
-                if isinstance(parsed := json.loads(raw) if raw else {}, dict):
-                    body = parsed
-        if status is not None and status < 500 and not (retry_429 and status == 429):
-            break
-        if delay is not None:
-            time.sleep(delay)
-    return status, body
-
-
-def _error_code(body: dict) -> str | None:
-    err = body.get("error")
-    if isinstance(err, dict):
-        err = err.get("code")
-    return err if isinstance(err, str) else None
-
-
-def _write_private(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        fh.write(text)
-    tmp.replace(path)
-
-
-@contextmanager
-def _callback(
-    port: int,
-) -> Generator[tuple[str, threading.Event, dict[str, str]], None, None]:
-    reply: dict[str, str] = {}
-    done = threading.Event()
-
-    class Handler(BaseHTTPRequestHandler):
-        def log_message(self, format: str, *args: object) -> None:
-            pass
-
-        def do_GET(self) -> None:
-            url = parse.urlparse(self.path)
-            ok = url.path == _CALLBACK_PATH and not done.is_set()
-            page = b"Signed in to caliper. You can close this tab.\n"
-            self.send_response(200 if ok else 404)
-            if ok:
-                reply.update({k: v[0] for k, v in parse.parse_qs(url.query).items()})
-                self.send_header("Content-Type", "text/plain; charset=utf-8")
-                self.send_header("Content-Length", str(len(page)))
-            self.end_headers()
-            if ok:
-                self.wfile.write(page)
-                done.set()
-
-    try:
-        srv = HTTPServer(("127.0.0.1", port), Handler)
-    except OSError:
-        srv = HTTPServer(("127.0.0.1", 0), Handler)
-    threading.Thread(
-        target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
-    ).start()
-    try:
-        yield f"http://127.0.0.1:{srv.server_port}{_CALLBACK_PATH}", done, reply
-    finally:
-        srv.shutdown()
-        srv.server_close()
+            body = {"error": str(exc)}
+        body = hb.json_dict(raw.decode(errors="replace")) or body
+        if (status is not None and status < 500 and status != 429) or not delay:
+            err = body.get("error")
+            code = err.get("code") if isinstance(err, dict) else err
+            return status, body, code if isinstance(code, str) else None
+        time.sleep(delay)
+    return None, {}, None

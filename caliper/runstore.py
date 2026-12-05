@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from contextlib import suppress
 from pathlib import Path
 
 from caliper.schema.results import RunResults
@@ -10,7 +10,6 @@ from caliper.schema.spec import is_usable_spec_name, spec_name
 
 CALIPER_DIR = ".caliper"
 RESULTS_DIR = "results"
-RUN_ID_FORMAT = "%Y-%m-%dT%H-%M-%SZ"
 
 
 class UnreadableRun(Exception):
@@ -19,13 +18,14 @@ class UnreadableRun(Exception):
         self.path, self.cause = path, cause
 
 
-class UnusableResultsRoot(Exception):
-    pass
+class UnusableResultsRoot(Exception): ...
 
 
-@dataclass(frozen=True)
 class RunStore:
-    root: Path = Path()
+    def __init__(self, root: Path = Path()) -> None:
+        self.root = root
+        self.caliper_dir = root / CALIPER_DIR
+        self.results_dir = self.caliper_dir / RESULTS_DIR
 
     @classmethod
     def discover(cls, start: Path | None = None) -> RunStore:
@@ -34,14 +34,6 @@ class RunStore:
             if (directory / CALIPER_DIR).is_dir() or (directory / ".git").exists():
                 return cls(directory)
         return cls(start)
-
-    @property
-    def caliper_dir(self) -> Path:
-        return self.root / CALIPER_DIR
-
-    @property
-    def results_dir(self) -> Path:
-        return self.caliper_dir / RESULTS_DIR
 
     def check(self) -> None:
         for path in (self.caliper_dir, self.results_dir):
@@ -55,12 +47,9 @@ class RunStore:
         path = Path(ref)
         if path.is_file() and path.suffix != ".json" and not ref.endswith(".eval.yaml"):
             return f"{ref} is not a results file."
-        if not self.has_any_results():
+        if not self.results_dir.is_dir():
             return f"No evaluation results under {self.root}."
         return f"No results found for {ref!r} under {self.root}"
-
-    def has_any_results(self) -> bool:
-        return self.results_dir.is_dir()
 
     def has_spec(self, spec: str) -> bool:
         return self.spec_dir(spec).is_dir()
@@ -72,16 +61,13 @@ class RunStore:
         out_dir = self.spec_dir(results.run.spec)
         out_dir.mkdir(parents=True, exist_ok=True)
         payload = results.model_dump_json(indent=2)
-        stamp = results.run.timestamp.strftime(RUN_ID_FORMAT)
-        n = 1
+        stamp, n = results.run.timestamp.strftime("%Y-%m-%dT%H-%M-%SZ"), 1
         while True:
             out_file = out_dir / f"{stamp}{'' if n == 1 else f'-{n}'}.json"
-            try:
-                with out_file.open("x") as f:
-                    f.write(payload)
+            with suppress(FileExistsError), out_file.open("x") as fh:
+                fh.write(payload)
                 return out_file
-            except FileExistsError:
-                n += 1
+            n += 1
 
     @staticmethod
     def load(path: Path) -> RunResults:
@@ -90,8 +76,7 @@ class RunStore:
         except Exception as exc:
             raise UnreadableRun(path, exc) from exc
 
-    @staticmethod
-    def spec_ref(ref: str) -> str:
+    def spec_ref(self, ref: str) -> str:
         return spec_name(Path(ref)) if ref.endswith(".eval.yaml") else ref
 
     def resolve(self, spec_or_file: str, run: str | None = None) -> Path | None:
@@ -99,24 +84,19 @@ class RunStore:
         if path.suffix != ".json":
             spec = self.spec_ref(spec_or_file)
             if not run:
-                return self.latest(spec)
+                return runs[-1] if (runs := self.runs(spec)) else None
             path = self.spec_dir(spec) / f"{run}.json"
         return path if path.exists() else None
 
     def runs(self, spec: str) -> list[Path]:
-        return sorted(self.spec_dir(spec).glob("*.json"), key=_run_order)
+        def order(path: Path) -> tuple[str, int]:
+            stem, sep, num = path.stem.rpartition("-")
+            ok = sep and stem.endswith("Z") and num.isdigit()
+            return (stem, int(num)) if ok else (path.stem, 1)
 
-    def latest(self, spec: str) -> Path | None:
-        return runs[-1] if (runs := self.runs(spec)) else None
+        return sorted(self.spec_dir(spec).glob("*.json"), key=order)
 
     def specs(self) -> list[str]:
         self.check()
         dirs = self.results_dir.iterdir() if self.results_dir.exists() else ()
         return sorted(d.name for d in dirs if d.is_dir() and any(d.glob("*.json")))
-
-
-def _run_order(path: Path) -> tuple[str, int]:
-    stamp, sep, suffix = path.stem.rpartition("-")
-    if sep and stamp.endswith("Z") and suffix.isdigit():
-        return stamp, int(suffix)
-    return path.stem, 1
