@@ -27,7 +27,7 @@ from caliper.harness.base import (
 from caliper.harness.claude_code import NO_ACCOUNT_CONTENT
 from caliper.harness.codex import CodexHarness, _extract_codex_error
 from caliper.harness.hermes import HermesHarness
-from caliper.harness.pi import PiHarness
+from caliper.harness.pi import JUDGE_FLAGS, PiHarness
 from caliper.judge import EvalJudge, eval_judge, render_judge_prompt
 from caliper.schema.results import TranscriptTurn
 from caliper.schema.spec import TaskSpec
@@ -704,7 +704,7 @@ def test_pi_backend_is_a_valid_judge(monkeypatch, tmp_path, attempt_workdir) -> 
         stdout=_pi_stream('{"mode": "verdict", "passed": true, "reasoning": "ok"}'),
     )
 
-    result = EvalJudge(backend="pi", model="claude-sonnet-4-6").evaluate(
+    result = EvalJudge(backend="pi", model="claude-sonnet-4-6", effort="low").evaluate(
         task=_task(),
         transcript=[ConversationTurn(role="assistant", content="ok")],
         workdir=attempt_workdir,
@@ -712,11 +712,20 @@ def test_pi_backend_is_a_valid_judge(monkeypatch, tmp_path, attempt_workdir) -> 
 
     assert result.passed is True
     assert result.autorater_passed is True
-    # The judge model reached the CLI (backend:model form resolves through).
+    # The judge model and lockdown flags reach the CLI before `--`.
     cmd, _ = calls[0]
-    assert cmd[cmd.index("--model") + 1] == "claude-sonnet-4-6"
-    assert "--print" in cmd
-    assert "--mode" in cmd
+    sep = cmd.index("--")
+    options = cmd[:sep]
+    assert "--print" in options
+    assert "--mode" in options
+    assert "--no-session" in options
+    assert "--approve" not in options
+    start = options.index(JUDGE_FLAGS[0])
+    assert tuple(options[start : start + len(JUDGE_FLAGS)]) == JUDGE_FLAGS
+    assert options[options.index("--model") + 1] == "claude-sonnet-4-6"
+    assert options[options.index("--thinking") + 1] == "low"
+    assert len(cmd) == sep + 2
+    assert "says ok" in cmd[sep + 1]
 
 
 def test_pi_judge_reports_cli_error_as_errored(monkeypatch, tmp_path) -> None:
