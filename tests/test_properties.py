@@ -7,6 +7,8 @@ and docs/adr/0019 (retries).
 
 from __future__ import annotations
 
+import math
+
 from hypothesis import given
 from hypothesis import strategies as st
 
@@ -37,6 +39,7 @@ usages = st.builds(
     cache_creation_tokens=token_counts,
 )
 durations = st.floats(min_value=0, max_value=1e4, allow_nan=False)
+optional_durations = st.none() | st.just(0.0) | durations
 
 
 def _counts(values: list[Outcome]) -> OutcomeCounts:
@@ -196,10 +199,74 @@ def test_noise_spend_never_moves_tokens_per_attempt(attempts, noise) -> None:
     assert per_attempt([*attempts, *noise]) == per_attempt(attempts)
 
 
+@given(
+    st.lists(
+        st.tuples(
+            st.sampled_from(Outcome),
+            durations,
+            optional_durations,
+            st.none() | usages,
+        ),
+        max_size=15,
+    )
+)
+def test_usage_totals_tool_time_invariants_and_json_roundtrip(attempts) -> None:
+    totals = UsageTotals.from_task_results(
+        [
+            _task(
+                [
+                    AttemptRecord(
+                        attempt=i,
+                        output="",
+                        duration_seconds=wall,
+                        outcome=outcome,
+                        tool_seconds=tool,
+                        usage=usage,
+                    )
+                    for i, (outcome, wall, tool, usage) in enumerate(attempts, start=1)
+                ]
+            )
+        ]
+    )
+    assert totals.tool_timed_attempts == sum(
+        tool is not None for _, _, tool, _ in attempts
+    )
+    assert totals.usable_tool_timed_attempts == sum(
+        tool is not None and not outcome.is_execution_noise
+        for outcome, _, tool, _ in attempts
+    )
+    assert 0 <= totals.usable_tool_timed_attempts <= totals.tool_timed_attempts
+    assert totals.tool_timed_attempts <= totals.attempts
+    assert totals.usable_tool_seconds >= 0.0
+    assert math.isclose(
+        totals.usable_tool_seconds + totals.unusable_tool_seconds,
+        totals.tool_seconds,
+        rel_tol=1e-12,
+        abs_tol=1e-12,
+    )
+    if totals.tool_timed_attempts and totals.tool_timed_wall_seconds > 0:
+        assert totals.tool_share is not None
+        assert 0.0 <= totals.tool_share <= 1.0
+    else:
+        assert totals.tool_share is None
+    if totals.usable_tool_timed_attempts:
+        assert totals.tool_per_attempt is not None
+        assert totals.tool_per_attempt >= 0.0
+    else:
+        assert totals.tool_per_attempt is None
+
+    reloaded = UsageTotals.model_validate_json(totals.model_dump_json())
+    assert reloaded == totals
+    assert reloaded.usable_tool_seconds == totals.usable_tool_seconds
+    assert reloaded.tool_per_attempt == totals.tool_per_attempt
+    assert reloaded.tool_share == totals.tool_share
+
+
 turns = st.builds(
     ConversationTurn,
-    role=st.sampled_from(["user", "assistant", "tool"]),
+    role=st.sampled_from(["user", "assistant", "tool_use", "tool_result"]),
     content=st.text(max_size=8),
+    duration_seconds=optional_durations,
 )
 invocation_results = st.builds(
     AttemptResult,
@@ -207,6 +274,7 @@ invocation_results = st.builds(
     final_output=st.text(max_size=8),
     exit_code=st.integers(min_value=-1, max_value=2),
     duration_seconds=durations,
+    tool_seconds=optional_durations,
     timed_out=st.booleans(),
     error=st.none() | st.text(max_size=4),
     resolved_model=st.none() | st.text(max_size=4),
@@ -254,3 +322,13 @@ def test_merge_sums_each_reported_token_field(invocations) -> None:
     for name in TokenUsage.model_fields:
         present = [getattr(u, name) for u in reported if getattr(u, name) is not None]
         assert getattr(merged.usage, name) == (sum(present) if present else None)
+
+
+@given(st.lists(invocation_results, min_size=1, max_size=5))
+def test_merge_sums_reported_tool_seconds(invocations) -> None:
+    merged = merge(invocations)
+    reported = [inv.tool_seconds for inv in invocations if inv.tool_seconds is not None]
+    if not reported:
+        assert merged.tool_seconds is None
+    else:
+        assert merged.tool_seconds == sum(reported)

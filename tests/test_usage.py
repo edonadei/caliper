@@ -2,18 +2,30 @@ from __future__ import annotations
 
 import json
 from datetime import datetime, timezone
+from pathlib import Path
 
 import pytest
+from conftest import ScriptedJudge
 from pydantic import ValidationError
 from rich.console import Console
+from typer.testing import CliRunner
 
+from caliper.activation import ActivationDetector
+from caliper.attempt import SetupFailed, assemble_attempt
 from caliper.compare import diff_runs
-from caliper.harness.base import ProcessResult, RunContext
+from caliper.harness.base import (
+    AttemptResult,
+    ConversationTurn,
+    ProcessResult,
+    RunContext,
+)
 from caliper.harness.claude_code import ClaudeCodeHarness
 from caliper.harness.codex import CodexHarness
 from caliper.harness.hermes import HermesHarness
 from caliper.harness.pi import PiHarness
+from caliper.main import app
 from caliper.reporter import print_comparison, print_results
+from caliper.sandbox import SpecSandbox
 from caliper.schema.results import (
     AggregateScore,
     AttemptRecord,
@@ -23,8 +35,11 @@ from caliper.schema.results import (
     SkillSnapshot,
     TaskResult,
     TokenUsage,
+    TranscriptTurn,
     UsageTotals,
 )
+from caliper.schema.spec import TaskSpec
+from caliper.workdir import AttemptWorkdir
 
 
 def _ctx() -> RunContext:
@@ -586,3 +601,274 @@ def test_print_comparison_renders_usage_rows(capsys) -> None:
 def test_a_negative_token_count_is_refused(field):
     with pytest.raises(ValidationError):
         TokenUsage(**{field: -1})
+
+
+# --------------------------------------------------------------------------
+# Attempt assembly and `caliper report` CLI tool-time integration
+# --------------------------------------------------------------------------
+
+
+def _assemble_for_usage(ended: AttemptResult | SetupFailed):
+    return assemble_attempt(
+        ended,
+        attempt=1,
+        task=TaskSpec(id="task-001", name="alpha", prompt="go", expect="it works"),
+        workdir=AttemptWorkdir("/tmp"),
+        expected_activation=None,
+        activation=ActivationDetector([], frozenset()),
+        sandbox=SpecSandbox(),
+        judge=ScriptedJudge(),
+    )
+
+
+def test_assemble_attempt_forwards_tool_seconds_and_turn_durations() -> None:
+    turns = [
+        ConversationTurn(
+            role="tool_use",
+            content="[tool: bash]",
+            tool_name="bash",
+            tool_input={"cmd": "pytest"},
+            duration_seconds=2.5,
+        ),
+        ConversationTurn(
+            role="tool_result", content="ok", tool_name="bash", tool_output="ok"
+        ),
+        ConversationTurn(
+            role="tool_use",
+            content="[tool: read]",
+            tool_name="read",
+            duration_seconds=0.75,
+        ),
+        ConversationTurn(role="assistant", content="done"),
+    ]
+    assembled = _assemble_for_usage(
+        AttemptResult(
+            transcript=turns,
+            final_output="done",
+            exit_code=0,
+            duration_seconds=10.0,
+            tool_seconds=3.25,
+        )
+    )
+    assert assembled is not None
+    rec = assembled.record
+    assert rec.outcome is Outcome.PASS
+    assert rec.tool_seconds == pytest.approx(3.25)
+    assert rec.transcript is not None
+    assert all(isinstance(t, TranscriptTurn) for t in rec.transcript)
+    assert [(t.role, t.tool_name, t.duration_seconds) for t in rec.transcript] == [
+        ("tool_use", "bash", 2.5),
+        ("tool_result", "bash", None),
+        ("tool_use", "read", 0.75),
+        ("assistant", None, None),
+    ]
+
+    # Zero tool time stays 0.0 (measured zero), while None stays None (unreported).
+    for value in (0.0, None):
+        res = _assemble_for_usage(
+            AttemptResult(
+                transcript=[ConversationTurn(role="assistant", content="done")],
+                final_output="done",
+                exit_code=0,
+                duration_seconds=2.0,
+                tool_seconds=value,
+            )
+        )
+        assert res is not None
+        assert res.record.tool_seconds == value
+
+    # Pre-judge failure still preserves partial tool timing for unusable accounting.
+    timed_out = _assemble_for_usage(
+        AttemptResult(
+            transcript=[
+                ConversationTurn(
+                    role="tool_use",
+                    content="[tool: bash]",
+                    tool_name="bash",
+                    duration_seconds=4.5,
+                )
+            ],
+            final_output="",
+            exit_code=124,
+            duration_seconds=30.0,
+            timed_out=True,
+            error="timeout",
+            tool_seconds=4.5,
+        )
+    )
+    assert timed_out is not None
+    assert timed_out.record.outcome is Outcome.TIMEOUT
+    assert timed_out.record.tool_seconds == pytest.approx(4.5)
+    assert timed_out.record.transcript is not None
+    assert timed_out.record.transcript[0].duration_seconds == pytest.approx(4.5)
+
+
+def test_assemble_attempt_setup_failed_leaves_tool_seconds_none() -> None:
+    assembled = _assemble_for_usage(SetupFailed("setup hook exited 1"))
+    assert assembled is not None
+    assert assembled.record.outcome is Outcome.INFRA_ERROR
+    assert assembled.record.tool_seconds is None
+    assert assembled.record.transcript is None
+
+
+def _write_tool_time_run(tmp_path: Path) -> Path:
+    attempts = [
+        AttemptRecord(
+            attempt=1,
+            output="passed",
+            duration_seconds=20.0,
+            outcome=Outcome.PASS,
+            tool_seconds=8.0,
+            usage=TokenUsage(input_tokens=500, output_tokens=50),
+            transcript=[
+                TranscriptTurn(
+                    role="tool_use",
+                    content="[tool: bash]",
+                    tool_name="bash",
+                    duration_seconds=5.5,
+                ),
+                TranscriptTurn(
+                    role="tool_result", content="ok", tool_name="bash", tool_output="ok"
+                ),
+                TranscriptTurn(
+                    role="tool_use",
+                    content="[tool: read]",
+                    tool_name="read",
+                    duration_seconds=2.5,
+                ),
+                TranscriptTurn(role="assistant", content="passed"),
+            ],
+        ),
+        AttemptRecord(
+            attempt=2,
+            output="failed",
+            duration_seconds=10.0,
+            outcome=Outcome.TASK_FAIL,
+            tool_seconds=4.0,
+            transcript=[
+                TranscriptTurn(
+                    role="tool_use",
+                    content="[tool: bash]",
+                    tool_name="bash",
+                    duration_seconds=4.0,
+                ),
+                TranscriptTurn(role="assistant", content="failed"),
+            ],
+        ),
+        AttemptRecord(
+            attempt=3,
+            output="",
+            duration_seconds=30.0,
+            outcome=Outcome.TIMEOUT,
+            tool_seconds=18.0,
+            transcript=[
+                TranscriptTurn(
+                    role="tool_use",
+                    content="[tool: bash]",
+                    tool_name="bash",
+                    duration_seconds=18.0,
+                )
+            ],
+        ),
+        AttemptRecord(
+            attempt=4,
+            output="legacy-ish",
+            duration_seconds=15.0,
+            outcome=Outcome.PASS,
+            tool_seconds=None,
+            transcript=[
+                TranscriptTurn(
+                    role="tool_use",
+                    content="[tool: read]",
+                    tool_name="read",
+                    duration_seconds=None,
+                ),
+                TranscriptTurn(role="assistant", content="legacy-ish"),
+            ],
+        ),
+    ]
+    results = _run(
+        [TaskResult(task_id="task-001", task_name="alpha", attempts=attempts)], k=4
+    )
+    path = tmp_path / "run.json"
+    path.write_text(results.model_dump_json(indent=2), encoding="utf-8")
+    return path
+
+
+def test_report_json_exposes_tool_time_totals_and_transcript_durations(
+    tmp_path: Path,
+) -> None:
+    path = _write_tool_time_run(tmp_path)
+    result = CliRunner().invoke(app, ["report", str(path), "--format", "json"])
+    assert result.exit_code == 0, result.output
+
+    data = json.loads(result.output)
+    totals = data["usage_totals"]
+    assert totals["tool_seconds"] == pytest.approx(30.0)
+    assert totals["usable_tool_seconds"] == pytest.approx(12.0)
+    assert totals["unusable_tool_seconds"] == pytest.approx(18.0)
+    assert totals["tool_timed_attempts"] == 3
+    assert totals["usable_tool_timed_attempts"] == 2
+    assert totals["tool_timed_wall_seconds"] == pytest.approx(60.0)
+    assert totals["tool_per_attempt"] == pytest.approx(6.0)
+    assert totals["tool_share"] == pytest.approx(0.5)
+
+    attempts = data["task_results"][0]["attempts"]
+    assert [att["tool_seconds"] for att in attempts] == [8.0, 4.0, 18.0, None]
+    assert [t["duration_seconds"] for t in attempts[0]["transcript"]] == [
+        5.5,
+        None,
+        2.5,
+        None,
+    ]
+    assert [t["duration_seconds"] for t in attempts[1]["transcript"]] == [4.0, None]
+    assert [t["duration_seconds"] for t in attempts[2]["transcript"]] == [18.0]
+    assert [t["duration_seconds"] for t in attempts[3]["transcript"]] == [None, None]
+
+
+def test_report_cli_renders_tool_time_and_verbose_tools_breakdown(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setattr("caliper.reporter.console", Console(width=160, no_color=True))
+    path = _write_tool_time_run(tmp_path)
+    cli = CliRunner()
+
+    quiet = cli.invoke(app, ["report", str(path)])
+    assert quiet.exit_code == 0, quiet.output
+    assert "tool time" in quiet.output
+    assert "30s" in quiet.output
+    assert "6.0s per attempt" in quiet.output
+    assert "50% of wall" in quiet.output
+    assert "part of wall" in quiet.output
+    assert "10.0s (4.0s tools)" in quiet.output
+    assert "30.0s (18.0s tools)" in quiet.output
+    assert "per-call sums, from transcripts" not in quiet.output
+
+    verbose = cli.invoke(app, ["report", str(path), "--verbose"])
+    assert verbose.exit_code == 0, verbose.output
+    assert "tool time" in verbose.output
+    assert "Tools" in verbose.output
+    assert "per-call sums, from transcripts" in verbose.output
+    bash_row = next(
+        ln for ln in verbose.output.splitlines() if "bash" in ln and "│" in ln
+    )
+    read_row = next(
+        ln for ln in verbose.output.splitlines() if "read" in ln and "│" in ln
+    )
+    assert [c.strip() for c in bash_row.split("│")[1:-1]] == [
+        "bash",
+        "3",
+        "27.5s",
+        "9.2s",
+    ]
+    assert [c.strip() for c in read_row.split("│")[1:-1]] == [
+        "read",
+        "2",
+        "2.5s",
+        "2.5s",
+    ]
+    assert verbose.output.index(bash_row) < verbose.output.index(read_row)
+    assert "20.0s (8.0s tools)" in verbose.output
+    attempt4 = next(ln for ln in verbose.output.splitlines() if "attempt 4" in ln)
+    assert "15.0s" in attempt4
+    assert "tools)" not in attempt4

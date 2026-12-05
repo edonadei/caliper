@@ -45,14 +45,21 @@ def _result(
     timed_out: bool = False,
     salvaged: bool = False,
     refusal: CliRefusal | None = None,
+    tool_seconds: float | None = None,
+    transcript: list[ConversationTurn] | None = None,
 ) -> AttemptResult:
     """One invocation's result.
 
     ``refusal`` is what the harness read from what the CLI wrote; the retry
     seam acts on it alone (docs/adr/0030).
     """
+    turns = (
+        transcript
+        if transcript is not None
+        else [ConversationTurn(role="assistant", content=output)]
+    )
     return AttemptResult(
-        transcript=[ConversationTurn(role="assistant", content=output)],
+        transcript=turns,
         final_output=output,
         exit_code=exit_code,
         duration_seconds=duration,
@@ -61,6 +68,7 @@ def _result(
         timed_out=timed_out,
         salvaged=salvaged,
         refusal=refusal,
+        tool_seconds=tool_seconds,
     )
 
 
@@ -217,6 +225,118 @@ def test_merge_keeps_what_every_conversing_invocation_did() -> None:
     # The salvaged one is the CLI talking, not the agent: it adds no turns.
     assert [t.content for t in merged.transcript] == ["wrote done.txt", "the answer"]
     assert merged.final_output == "the answer"
+
+
+@pytest.mark.parametrize(
+    ("values", "expected"),
+    [
+        ([1.25, 2.5], 3.75),
+        ([None, 3.5], 3.5),
+        ([2.0, None], 2.0),
+        ([1.5, None, 2.25], 3.75),
+        ([None, None], None),
+        ([0.0, 0.0], 0.0),
+        ([None, 0.0], 0.0),
+        ([1.75], 1.75),
+        ([0.0], 0.0),
+        ([None], None),
+    ],
+)
+def test_merge_sums_tool_seconds_across_invocations(
+    values: list[float | None], expected: float | None
+) -> None:
+    merged = merge([_result(tool_seconds=v) for v in values])
+
+    if expected is None:
+        assert merged.tool_seconds is None
+    else:
+        assert merged.tool_seconds == pytest.approx(expected)
+
+
+def test_merge_preserves_turn_duration_seconds_from_non_salvaged_prior_spawns() -> None:
+    salvaged_prior = _result(
+        **{
+            **THROTTLED,
+            "salvaged": True,
+            "tool_seconds": None,
+            "transcript": [
+                ConversationTurn(
+                    role="tool_use",
+                    content="[tool: ignored]",
+                    tool_name="ignored",
+                    duration_seconds=9.9,
+                )
+            ],
+        }
+    )
+    conversing_prior = _result(
+        **{
+            **THROTTLED,
+            "salvaged": False,
+            "tool_seconds": 2.4,
+            "transcript": [
+                ConversationTurn(
+                    role="tool_use",
+                    content="[tool: bash]",
+                    tool_name="bash",
+                    duration_seconds=2.4,
+                ),
+                ConversationTurn(role="assistant", content="ran tests"),
+            ],
+        }
+    )
+    final = _result(
+        output="done",
+        tool_seconds=0.35,
+        transcript=[
+            ConversationTurn(
+                role="tool_use",
+                content="[tool: read]",
+                tool_name="read",
+                duration_seconds=0.35,
+            ),
+            ConversationTurn(role="assistant", content="done"),
+        ],
+    )
+
+    merged = merge([salvaged_prior, conversing_prior, final])
+
+    assert merged.tool_seconds == pytest.approx(2.75)
+    assert [(t.tool_name, t.duration_seconds) for t in merged.transcript] == [
+        ("bash", 2.4),
+        (None, None),
+        ("read", 0.35),
+        (None, None),
+    ]
+
+
+def test_invoke_with_retry_preserves_and_sums_tool_seconds() -> None:
+    for single in (4.2, 0.0, None):
+        invoke, _ = _queue(_result(tool_seconds=single))
+        invoked = invoke_with_retry(invoke, NO_WAIT)
+        assert invoked.retries == 0
+        if single is None:
+            assert invoked.result.tool_seconds is None
+        else:
+            assert invoked.result.tool_seconds == pytest.approx(single)
+
+    invoke, calls = _queue(
+        _result(**{**THROTTLED, "tool_seconds": 1.5}),
+        _result(**{**THROTTLED, "tool_seconds": None}),
+        _result(tool_seconds=2.25),
+    )
+    invoked = invoke_with_retry(invoke, NO_WAIT)
+    assert len(calls) == 3
+    assert invoked.retries == 2
+    assert invoked.result.tool_seconds == pytest.approx(3.75)
+
+    invoke_none, _ = _queue(
+        _result(**{**THROTTLED, "tool_seconds": None}),
+        _result(tool_seconds=None),
+    )
+    invoked_none = invoke_with_retry(invoke_none, NO_WAIT)
+    assert invoked_none.retries == 1
+    assert invoked_none.result.tool_seconds is None
 
 
 class ThrottleThenPassHarness(HarnessBackend):
@@ -478,3 +598,62 @@ def test_each_invocation_of_an_attempt_gets_its_own_context(
     assert first is not second
     # Same shot, second spawn: everything the caller decides is identical.
     assert (first.task_id, first.attempt) == (second.task_id, second.attempt)
+
+
+def test_retried_run_preserves_prior_turn_durations_and_sums_tool_seconds(
+    tmp_path, monkeypatch
+) -> None:
+    """Non-salvaged prior spawns keep TranscriptTurn.duration_seconds in saved records."""
+    monkeypatch.setattr("caliper.retry.RetryPolicy", lambda: NO_WAIT)
+    prior_talked = _result(
+        **{
+            **THROTTLED,
+            "salvaged": False,
+            "tool_seconds": 2.2,
+            "transcript": [
+                ConversationTurn(
+                    role="tool_use",
+                    content="[tool: bash]",
+                    tool_name="bash",
+                    duration_seconds=2.2,
+                ),
+                ConversationTurn(role="assistant", content="partial work"),
+            ],
+        }
+    )
+    prior_salvaged = _result(**{**THROTTLED, "salvaged": True, "tool_seconds": None})
+    final = _result(
+        output="finished",
+        tool_seconds=0.8,
+        transcript=[
+            ConversationTurn(
+                role="tool_use",
+                content="[tool: read]",
+                tool_name="read",
+                duration_seconds=0.8,
+            ),
+            ConversationTurn(role="assistant", content="finished"),
+        ],
+    )
+
+    results = run(
+        spec=_spec(),
+        spec_path=_spec_file(tmp_path),
+        harness=ScriptedHarness(in_turn(prior_talked, prior_salvaged, final)),
+        judge=ScriptedJudge(),
+        k=1,
+        workers=1,
+        timeout=5,
+    )
+
+    [attempt] = results.task_results[0].attempts
+    assert attempt.retries == 2
+    assert attempt.outcome is Outcome.PASS
+    assert attempt.tool_seconds == pytest.approx(3.0)
+    assert attempt.transcript is not None
+    assert [(t.tool_name, t.duration_seconds) for t in attempt.transcript] == [
+        ("bash", 2.2),
+        (None, None),
+        ("read", 0.8),
+        (None, None),
+    ]
