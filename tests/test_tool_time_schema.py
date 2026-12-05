@@ -545,6 +545,9 @@ def test_comparison_tool_delta_present_missing_antisymmetry_and_no_regression() 
         (0.1, "0.1s"),
         (2.34, "2.3s"),
         (59.9, "59.9s"),
+        (59.94, "59.9s"),
+        (59.95, "1m 0s"),
+        (59.96, "1m 0s"),
         (60.0, "1m 0s"),
         (125.0, "2m 5s"),
         (3660.0, "1h 1m"),
@@ -800,6 +803,54 @@ def test_verbose_tools_table_renders_slowest_first_and_respects_flags() -> None:
     )
 
 
+def test_verbose_tools_table_shows_timed_of_total_calls_only_when_partial() -> None:
+    turns = [
+        TranscriptTurn(
+            role="tool_use", content="", tool_name="bash", duration_seconds=1.0
+        ),
+        TranscriptTurn(
+            role="tool_use", content="", tool_name="bash", duration_seconds=2.0
+        ),
+        TranscriptTurn(
+            role="tool_use", content="", tool_name="bash", duration_seconds=3.0
+        ),
+        TranscriptTurn(
+            role="tool_use", content="", tool_name="read", duration_seconds=2.4
+        ),
+        TranscriptTurn(
+            role="tool_use", content="", tool_name="read", duration_seconds=None
+        ),
+        TranscriptTurn(
+            role="tool_use", content="", tool_name="read", duration_seconds=None
+        ),
+    ]
+    res = _run(
+        [
+            TaskResult(
+                task_id="t1",
+                task_name="alpha",
+                attempts=[_attempt(transcript=turns)],
+            )
+        ],
+        k=1,
+    )
+    out = _render_results(res, verbose=True)
+    bash_row = next(ln for ln in out.splitlines() if "bash" in ln and "│" in ln)
+    read_row = next(ln for ln in out.splitlines() if "read" in ln and "│" in ln)
+    assert [c.strip() for c in bash_row.split("│")[1:-1]] == [
+        "bash",
+        "3",
+        "6.0s",
+        "2.0s",
+    ]
+    assert [c.strip() for c in read_row.split("│")[1:-1]] == [
+        "read",
+        "1/3",
+        "2.4s",
+        "2.4s",
+    ]
+
+
 def test_print_comparison_tools_row_green_red_zero_and_hidden() -> None:
     a = _single_task_run(20.0, 10.0)
     b = _single_task_run(20.0, 5.0)
@@ -823,12 +874,48 @@ def test_print_comparison_tools_row_green_red_zero_and_hidden() -> None:
     tools_up_ansi = next(ln for ln in ansi_up.splitlines() if "Tools" in ln)
     assert "\x1b[31m+100%\x1b[0m" in tools_up_ansi
 
-    # 0s -> Ns shows absolute red delta (+12s).
+    # 0s -> Ns shows sub-second-aware absolute red delta (+12.0s, +0.4s, +0.03s).
     zero = _single_task_run(10.0, 0.0)
     twelve = _single_task_run(10.0, 6.0)
     ansi_zero = _render_comparison(zero, twelve, ansi=True)
     tools_zero_ansi = next(ln for ln in ansi_zero.splitlines() if "Tools" in ln)
-    assert "\x1b[31m+12s\x1b[0m" in tools_zero_ansi
+    assert "\x1b[31m+12.0s\x1b[0m" in tools_zero_ansi
+
+    sub_sec = _single_task_run(10.0, 0.2)  # 0.4s total across k=2
+    ansi_sub = _render_comparison(zero, sub_sec, ansi=True)
+    tools_sub_ansi = next(ln for ln in ansi_sub.splitlines() if "Tools" in ln)
+    assert "\x1b[31m+0.4s\x1b[0m" in tools_sub_ansi
+    assert "+0s" not in tools_sub_ansi
+
+    tiny = _run(
+        [
+            TaskResult(
+                task_id="t1",
+                task_name="alpha",
+                attempts=[_attempt(attempt=1, dur=10.0, tool_seconds=0.03)],
+            )
+        ],
+        k=1,
+    )
+    zero_one = _run(
+        [
+            TaskResult(
+                task_id="t1",
+                task_name="alpha",
+                attempts=[_attempt(attempt=1, dur=10.0, tool_seconds=0.0)],
+            )
+        ],
+        k=1,
+    )
+    ansi_tiny = _render_comparison(zero_one, tiny, ansi=True)
+    tools_tiny_ansi = next(ln for ln in ansi_tiny.splitlines() if "Tools" in ln)
+    assert "\x1b[31m+0.03s\x1b[0m" in tools_tiny_ansi
+
+    out_zero_eq = _render_comparison(zero, zero)
+    tools_zero_eq = next(
+        ln for ln in out_zero_eq.splitlines() if "Tools" in ln and "│" in ln
+    )
+    assert [c.strip() for c in tools_zero_eq.split("│")[1:-1]][3] == "—"
 
     # Unusable-only side omits "each" while keeping the row.
     unusable_a = _run(

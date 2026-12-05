@@ -124,7 +124,9 @@ def _fmt_duration(seconds: float) -> str:
 def _fmt_tool_duration(seconds: float) -> str:
     if seconds < 0.1:
         return f"{seconds:.2f}s"
-    return f"{seconds:.1f}s" if seconds < 60 else _fmt_duration(seconds)
+    if round(seconds, 1) >= 60:
+        return _fmt_duration(seconds)
+    return f"{seconds:.1f}s"
 
 
 def _fmt_score(score: float | None, sign: str = "") -> str:
@@ -507,11 +509,13 @@ def print_results(results: schema.RunResults, verbose: bool = False) -> None:
         t_rows: list[_Row] = [
             (
                 Text(r.tool),
-                Text(str(r.calls)),
+                Text(
+                    str(r.calls)
+                    if r.timed_calls == r.calls
+                    else f"{r.timed_calls}/{r.calls}"
+                ),
                 Text(_fmt_tool_duration(r.total_seconds)),
-                _txt(_fmt_tool_duration(r.avg_seconds))
-                if r.avg_seconds is not None
-                else _txt(_RULE),
+                _txt(_fmt_tool_duration(r.total_seconds / r.timed_calls)),
             )
             for r in tool_rows
         ]
@@ -794,7 +798,7 @@ def print_comparison(comp: schema.RunComparison, verbose: bool = False) -> None:
     tb = cpair(ub.wall_seconds, ub.wall_per_attempt)
     footer.append((_txt("Wall", "bold"), ta, tb, rel))
     if ua.tool_timed_attempts and ub.tool_timed_attempts:
-        rel = _relative(ua.tool_seconds, ub.tool_seconds, _fmt_duration)
+        rel = _relative(ua.tool_seconds, ub.tool_seconds, _fmt_tool_duration)
         ta = cpair(ua.tool_seconds, ua.tool_per_attempt)
         tb = cpair(ub.tool_seconds, ub.tool_per_attempt)
         footer.append((_txt("Tools", "bold"), ta, tb, rel))

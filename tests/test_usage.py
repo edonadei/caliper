@@ -863,7 +863,7 @@ def test_report_cli_renders_tool_time_and_verbose_tools_breakdown(
     ]
     assert [c.strip() for c in read_row.split("│")[1:-1]] == [
         "read",
-        "2",
+        "1/2",
         "2.5s",
         "2.5s",
     ]

@@ -414,3 +414,51 @@ def test_compare_legacy_vs_new_omits_tools_row_and_sets_tool_delta_none(
     assert data[legacy_key]["tool_seconds"] == 0.0
     assert data[new_key]["tool_timed_attempts"] == 1
     assert data[new_key]["tool_seconds"] == pytest.approx(6.0)
+
+
+def test_compare_tools_delta_from_zero_renders_subsecond_duration(
+    monkeypatch, tmp_path
+) -> None:
+    monkeypatch.setattr("caliper.reporter.console", Console(width=160, no_color=True))
+    a = _write_run(
+        tmp_path,
+        "demo",
+        datetime(2026, 8, 4, 10, 0, tzinfo=timezone.utc),
+        ablated=[],
+        skills=["mine"],
+        attempt=AttemptRecord(
+            attempt=1,
+            output="ok",
+            duration_seconds=5.0,
+            outcome=Outcome.PASS,
+            tool_seconds=0.0,
+        ),
+    )
+    b = _write_run(
+        tmp_path,
+        "demo",
+        datetime(2026, 8, 4, 10, 30, tzinfo=timezone.utc),
+        ablated=[],
+        skills=["mine"],
+        attempt=AttemptRecord(
+            attempt=1,
+            output="ok",
+            duration_seconds=5.4,
+            outcome=Outcome.PASS,
+            tool_seconds=0.4,
+        ),
+    )
+    monkeypatch.chdir(tmp_path)
+
+    table = runner.invoke(app, ["compare", str(a), str(b)])
+    assert table.exit_code == 0, table.output
+    tools_row = next(
+        ln for ln in table.output.splitlines() if "Tools" in ln and "│" in ln
+    )
+    assert [c.strip() for c in tools_row.split("│")[1:-1]] == [
+        "Tools",
+        "0s  0.0s each",
+        "0s  0.4s each",
+        "+0.4s",
+    ]
+    assert "+0s" not in tools_row

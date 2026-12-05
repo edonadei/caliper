@@ -177,6 +177,7 @@ class AttemptRecord(BaseModel):
     autorater_reasoning: str | None = None
     autorater_script: str | None = None
     judge_seconds: Seconds | None = None
+    # Wall-clock union of top-level tool calls; None = unmeasured (docs/adr/0050).
     tool_seconds: Seconds | None = None
     retries: Count = 0
 
@@ -609,6 +610,7 @@ class McpUsage:
         ]
 
 
+# Per-call sums across all transcripts, including timeouts (docs/adr/0050).
 @dataclass(frozen=True)
 class ToolUsage:
     tool: str
@@ -822,6 +824,7 @@ class RunComparison(BaseModel):
     def wall_delta(self) -> float:
         return self.b_usage.wall_seconds - self.a_usage.wall_seconds
 
+    # Cost delta only; None unless both sides timed, never a regression (docs/adr/0050).
     @_computed
     def tool_delta(self) -> float | None:
         if not (self.a_usage.tool_timed_attempts and self.b_usage.tool_timed_attempts):

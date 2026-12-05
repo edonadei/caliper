@@ -723,8 +723,12 @@ counted on top of their parent. `None` means unmeasured (a saved run from before
 tool time existed, a backend version without timing, or an attempt that failed
 before parsing a stream); `0.0` means measured on a supporting run where zero
 tools ran — a different claim, so the run roll-up averages it over timed usable
-attempts and computes its share against those timed attempts' wall time. An
-in-flight tool on `timeout` closes at the timeout, and across [[retry|retried]]
+attempts and computes its share against those timed attempts' wall time. On
+streaming backends (`claude-code`, `codex`, `pi`, `antigravity`), an in-flight
+tool on `timeout` closes at the timeout (recording both `tool_seconds` and a
+hung `tool_use` turn); `opencode` (stdout emits only on terminal tool states)
+and `hermes` (post-run session export without a live timeout anchor) time
+completed tools only. Across [[retry|retried]]
 invocations of one attempt, tool time sums across spawns just as
 [[wall-clock time]] does. Individual `tool_use` turns may also carry
 `duration_seconds` for per-tool attribution when the backend exposes per-call

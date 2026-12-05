@@ -336,10 +336,14 @@ The footer of the results table, then the notes under it:
   its duration.
 - **Per-tool and MCP breakdowns:** when transcripts carry per-call tool
   durations, the `MCP servers` table adds a `time` column showing each server's
-  cumulative tool time, and `--verbose` adds a `Tools` table (`Tool`, `calls`,
-  `total`, `avg`, slowest first, subtitled `per-call sums, from transcripts`).
-  Because parallel tool calls overlap, these per-call sums can exceed an
-  attempt's wall-clock union `tool_seconds`.
+  cumulative tool time across activation-admissible attempts (matching its
+  `called in` denominator), and `--verbose` adds a `Tools` table (`Tool`,
+  `calls`, `total`, `avg`, slowest first, subtitled `per-call sums, from
+  transcripts`). `--verbose` `Tools` includes timed-out transcripts so hung
+  tools surface in diagnostics, and shows `timed/total` (for example `1/3`) in
+  `calls` when only a subset of a tool's calls were timed so `avg` stays
+  unambiguous. Because parallel tool calls overlap, these per-call sums can
+  exceed an attempt's wall-clock union `tool_seconds`.
 - **Support:** `claude-code`, `codex`, `pi`, `hermes`, `antigravity` and
   `opencode` all report token usage, and all six report tool time (on `hermes`,
   modern builds that expose `timings.available` do; legacy batch-flushed builds
@@ -393,14 +397,19 @@ than rendered.
   `duration_seconds`, never added on top of it). `null` means unmeasured (a
   legacy saved run, older batch-flushed Hermes, or an attempt that failed before
   parsing a stream); `0.0` means measured on a supporting run where zero tools
-  ran. In-flight tools on `timeout` close at the timeout, and throttled retries
-  sum `tool_seconds` across spawns (staying `null` when none reported it).
+  ran. On streaming backends (`claude-code`, `codex`, `pi`, `antigravity`),
+  in-flight tools on `timeout` close at the timeout (recording both
+  `tool_seconds` and a hung `TranscriptTurn`); `opencode` (stdout emits only on
+  terminal tool states) and `hermes` (post-run session export without a live
+  timeout anchor) time completed tools only. Throttled retries sum
+  `tool_seconds` across spawns (staying `null` when none reported it).
 - Each `AttemptRecord` also has an optional `transcript` array of ordered turns
   (`role`, `content`, `tool_name`/`tool_input`/`tool_output` when present, and
   per-call `duration_seconds` on `role: "tool_use"` turns when the backend
   exposes individual call durations — `null` on non-tool turns, parallel Hermes
-  batches, or legacy runs). It preserves the full tool-call trace for later
-  inspection. Older JSON without the field still loads (`transcript` is `null`).
+  batches, unpaired or untimed calls, or legacy runs). It preserves the full
+  tool-call trace for later inspection. Older JSON without the field still loads
+  (`transcript` is `null`).
 - Each `SkillSnapshot` records `source_kind` (`"path"` or `"git"`) alongside
   `git_repo`/`git_sha`, so a saved run says how each member of the neighbourhood
   was obtained and, for a git source, the exact commit. Older JSON without the

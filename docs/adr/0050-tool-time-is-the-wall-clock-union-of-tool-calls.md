@@ -44,11 +44,15 @@ Caliper records tool execution time at two levels:
   the harness spawn).
 - **`TranscriptTurn.duration_seconds: Seconds | None = None`**: the individual
   elapsed seconds on a `role: "tool_use"` turn whenever the backend exposes
-  per-call durations (`None` on non-tool turns, parallel Hermes batches, or
-  legacy runs). Per-call durations feed the `--verbose` `Tools` breakdown and
-  the conditional `MCP servers` `time` column, which report per-call sums
-  explicitly labeled `per-call sums, from transcripts` (so overlapping parallel
-  calls can sum above the attempt's wall-clock union).
+  per-call durations (`None` on non-tool turns, parallel Hermes batches,
+  unpaired or untimed calls, or legacy runs). Per-call durations feed the
+  `--verbose` `Tools` breakdown and the conditional `MCP servers` `time`
+  column, which report per-call sums explicitly labeled `per-call sums, from
+  transcripts` (so overlapping parallel calls can sum above the attempt's
+  wall-clock union). `MCP servers` `time` covers activation-admissible attempts
+  (matching its `called in` denominator), whereas `--verbose` `Tools` includes
+  timed-out transcripts so hung tools surface in diagnostics, and shows
+  `timed/total` in `calls` when only a subset of calls were timed.
 
 ### 2. Report tool time and share of wall, not "inference time"
 
@@ -81,10 +85,14 @@ tool execution time.
   `Tools` footer row is omitted) unless both sides have timed attempts; like
   token and wall deltas ([ADR 0006](0006-track-token-volume-and-wall-time-not-dollar-cost.md)),
   `tool_delta` never feeds `has_regression`.
-- **Timeouts close in-flight tools.** When an attempt times out, any tool call
-  still running when the subprocess is killed closes at the timeout's monotonic
-  timestamp (`end_monotonic`), so a hung tool's wall time is captured instead of
-  dropped.
+- **Timeouts close in-flight tools on streaming backends.** When an attempt
+  times out on streaming backends (`claude-code`, `codex`, `pi`,
+  `antigravity`), any tool call still running when the subprocess is killed
+  closes at the timeout's monotonic timestamp (`end_monotonic`), recording both
+  `AttemptRecord.tool_seconds` and a hung `TranscriptTurn` so a hung tool's
+  wall time and identity are captured instead of dropped. `opencode` (whose
+  stdout emits only on terminal tool states) and `hermes` (post-run session
+  export without a live timeout anchor) time completed tools only.
 - **Retries sum across spawns.** Across throttled invocations folded into one
   attempt ([ADR 0019](0019-an-attempt-may-be-invoked-more-than-once.md)),
   `retry.merge()` sums `tool_seconds` across spawns that reported it and stays
@@ -104,16 +112,20 @@ tool execution time.
   Antigravity `step_update.duration_seconds`).
 - **Top-level only and deduplicated.** `AttemptRecord.tool_seconds` counts
   top-level tool calls only so child or subagent calls never double-count
-  inside their parent: `claude-code` skips events with `parent_tool_use_id`,
-  `codex` reads only root rollouts and tool item types (excluding
-  `agent_message`, `reasoning`, `todo_list`), `pi` skips events with
-  `parentToolCallId` in the attempt union (while still keeping per-call
-  `duration_seconds` on nested turns such as `codemode` MCP calls), and
-  `antigravity` excludes `step_type == "subagent"` (whose duration mixes child
-  inference and tools) and deduplicates terminal `DONE`/`ERROR` steps by
-  `step_index`. `opencode` deduplicates `tool_use` intervals by `part.id` /
-  `callID` so compaction pruning (`state.time.compacted`) never double-counts
-  already-finished calls.
+  inside their parent: `claude-code` excludes events with `parent_tool_use_id`
+  from `AttemptRecord.tool_seconds` while still keeping per-call
+  `TranscriptTurn.duration_seconds` on nested turns (matching `pi`, which
+  excludes `parentToolCallId` from the attempt union while keeping per-call
+  `duration_seconds` on nested turns such as `codemode` MCP calls), `codex`
+  reads only root rollouts and filters out non-tool stdout items
+  (`agent_message`, `user_message`, `reasoning`, `todo_list`, `error`,
+  `hook_prompt`) so all tool items including `image_view` and `extension` are
+  captured and timed, and `antigravity` excludes `step_type == "subagent"`
+  (whose duration mixes child inference and tools) and deduplicates terminal
+  `DONE`/`ERROR` steps by `step_index`. `opencode` deduplicates
+  compaction-pruned `tool_use` re-emissions (`state.time.compacted`) by
+  `part.id` / `callID` from both the transcript and timing so already-finished
+  calls are never duplicated or double-counted.
 - **Hermes `timings` gate.** Because older Hermes releases batch-flushed
   messages at turn end with millisecond-spaced timestamps, `hermes` computes
   tool time *only* when `sessions export` reports `timings.available is True`.
