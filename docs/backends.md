@@ -491,7 +491,7 @@ hosted OAuth connector a spec can't declare. `--no-user-customizations`, or
 
 | Backend | What is loaded |
 |---|---|
-| `claude-code` | The `mcpServers` in your `~/.claude.json`, plus claude.ai connectors and the skills and plugins synced from claude.ai, `~/.claude/skills`, `CLAUDE.md`, `settings.json` (including hooks, permissions and env), and enabled user-scope plugins from the installed registry |
+| `claude-code` | The `mcpServers` in your `~/.claude.json`, plus claude.ai connectors and the skills and plugins synced from claude.ai, the immediate child skill folders in `~/.claude/skills` (nested folders such as `synced/` are skipped, matching Claude Code's discovery), `CLAUDE.md`, `settings.json` (including hooks, permissions and env), and enabled user-scope plugins from the installed registry |
 | `codex` | The `[mcp_servers.*]` tables in your `~/.codex/config.toml`, your installed plugins (`~/.codex/plugins`, copied into the attempt), ChatGPT apps (`codex_apps`), `~/.codex/skills`, `AGENTS.md` / `AGENTS.override.md`, and `config.toml` settings (the top-level model pin is still stripped) |
 | `hermes` | `~/.hermes/skills` and `config.yaml` (`%LOCALAPPDATA%\hermes` on Windows), including `mcp_servers`; persona and memory remain excluded |
 | `pi` | Nothing: no MCP by design. The run records it as off, and warns only if a flag or the spec asked for it |

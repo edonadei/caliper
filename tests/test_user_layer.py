@@ -1,6 +1,7 @@
 """User customizations observed at the CLI attempt boundary."""
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -329,7 +330,6 @@ def test_claude_user_skills_keep_the_directory_command_name(
 @pytest.mark.parametrize(
     ("backend", "folder"),
     [
-        (ClaudeCodeHarness, ".claude"),
         (CodexHarness, ".codex"),
         (HermesHarness, ".hermes"),
     ],
@@ -351,9 +351,6 @@ def test_cli_shipped_skills_are_not_user_skills(monkeypatch, tmp_path, backend, 
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setattr("caliper.harness.base.shutil.which", lambda n: n)
     monkeypatch.setattr("caliper.harness.codex.CODEX_APP_CLI", tmp_path / "missing")
-    monkeypatch.setattr(
-        ClaudeCodeHarness, "_seed_credentials_from_keychain", lambda *a: None
-    )
     patch_cli_calls(
         monkeypatch,
         lambda cmd, **kwargs: subprocess.CompletedProcess(
@@ -371,7 +368,7 @@ def test_cli_shipped_skills_are_not_user_skills(monkeypatch, tmp_path, backend, 
         n for n in result.loaded_user_customizations if n.startswith("skill:")
     }
     # Only hermes ships a manifest of bundled skills; hidden roots are skipped
-    # everywhere, and the first of two same-named skills wins.
+    # everywhere, and the first of two same-named skills wins on recursive backends.
     expected = {"skill:personal"}
     if backend is not HermesHarness:
         expected.add("skill:apple-notes")
@@ -381,6 +378,91 @@ def test_cli_shipped_skills_are_not_user_skills(monkeypatch, tmp_path, backend, 
         .read_text()
         .endswith("notes/personal")
     )
+
+
+def test_claude_user_skills_skip_synced_cache_and_nested_dirs(monkeypatch, tmp_path):
+    home = tmp_path / "real"
+    skills = home / ".claude/skills"
+    for location, name in [
+        ("personal", "personal"),
+        ("synced/bucket-1/pdf", "pdf"),
+        ("synced/bucket-1/stale-cached", "stale-cached"),
+        ("category/nested", "nested"),
+        (".hidden", "hidden"),
+    ]:
+        (skills / location).mkdir(parents=True)
+        (skills / location / "SKILL.md").write_text(
+            f"---\nname: {name}\ndescription: test\n---\n{location}"
+        )
+    (skills / "personal/references").mkdir()
+    (skills / "personal/references/guide.md").write_text("guide")
+    (skills / "SKILL.md").write_text("---\nname: stray\ndescription: test\n---\n")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr(
+        ClaudeCodeHarness, "_seed_credentials_from_keychain", lambda *a: None
+    )
+    init = {
+        "type": "system",
+        "subtype": "init",
+        "mcp_servers": [],
+        "skills": ["personal", "anthropic-skills:pdf", "debug"],
+    }
+    patch_cli_calls(
+        monkeypatch,
+        lambda cmd, **kwargs: subprocess.CompletedProcess(
+            cmd, 0, stdout=json.dumps(init), stderr=""
+        ),
+    )
+    iso = tmp_path / "iso"
+    result = ClaudeCodeHarness().run(
+        run_context(isolated_home=str(iso), user_customizations=True)
+    )
+    installed = iso / ".claude/skills"
+    assert sorted(p.name for p in installed.iterdir()) == ["personal"]
+    assert (installed / "personal/references/guide.md").read_text() == "guide"
+    assert result.loaded_user_customizations == [
+        "skill:anthropic-skills:pdf",
+        "skill:personal",
+    ]
+    assert result.user_skill_names == ["anthropic-skills:pdf", "personal"]
+    assert result.builtin_skill_names == ["debug"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symlinks need privileges on Windows")
+def test_claude_user_skills_load_direct_symlinks(monkeypatch, tmp_path):
+    home = tmp_path / "real"
+    external = home / ".agents/skills/real-target"
+    external.mkdir(parents=True)
+    (external / "SKILL.md").write_text(
+        "---\nname: other-name\ndescription: test\n---\nLinked body"
+    )
+    skills = home / ".claude/skills"
+    (skills / "synced/bucket-1/cached").mkdir(parents=True)
+    (skills / "synced/bucket-1/cached/SKILL.md").write_text(
+        "---\nname: cached\ndescription: test\n---\nCached body"
+    )
+    (skills / "linked-skill").symlink_to(external, target_is_directory=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr(
+        ClaudeCodeHarness, "_seed_credentials_from_keychain", lambda *a: None
+    )
+    patch_cli_calls(
+        monkeypatch,
+        lambda cmd, **kwargs: subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout=json.dumps({"type": "system", "subtype": "init", "mcp_servers": []}),
+            stderr="",
+        ),
+    )
+    iso = tmp_path / "iso"
+    result = ClaudeCodeHarness().run(
+        run_context(isolated_home=str(iso), user_customizations=True)
+    )
+    installed = iso / ".claude/skills"
+    assert sorted(p.name for p in installed.iterdir()) == ["linked-skill"]
+    assert (installed / "linked-skill/SKILL.md").read_text().endswith("Linked body")
+    assert result.loaded_user_customizations == ["skill:linked-skill"]
 
 
 def test_skills_are_recorded_when_the_mcp_inventory_is_unknown(monkeypatch, tmp_path):

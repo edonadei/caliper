@@ -205,7 +205,7 @@ class HermesHarness(CliHarness):
 
     def _prompt_command(self, prompt: str, model: str | None) -> base.PromptCall:
         flags = self._model_flags(model, "--reasoning")
-        cmd = [self._cli(required=True), "-z", *flags, prompt, "--ignore-rules"]
+        cmd = [self._cli(required=True), "-z", prompt, *flags, "--ignore-rules"]
         return base.PromptCall(cmd)
 
     def _read(self, proc: base.ProcessResult, ctx: base.RunContext) -> base.AgentReport:

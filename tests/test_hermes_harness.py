@@ -723,6 +723,45 @@ def test_hermes_judge_timeout_never_exports(monkeypatch, tmp_path) -> None:
     assert [cmd[1] for cmd in calls] == ["-z"]
 
 
+@pytest.mark.parametrize(
+    ("model", "effort", "expected_flags"),
+    [
+        pytest.param(None, None, [], id="default"),
+        pytest.param(
+            "anthropic/claude-sonnet-4.6",
+            None,
+            ["--model", "anthropic/claude-sonnet-4.6"],
+            id="model",
+        ),
+        pytest.param(None, "low", ["--reasoning", "low"], id="effort"),
+        pytest.param(
+            "anthropic/claude-sonnet-4.6",
+            "low",
+            ["--model", "anthropic/claude-sonnet-4.6", "--reasoning", "low"],
+            id="model-and-effort",
+        ),
+    ],
+)
+def test_hermes_prompt_command_places_flags_after_z_prompt(
+    monkeypatch, model, effort, expected_flags
+) -> None:
+    # -z takes PROMPT as its option value; inserting flags between -z and
+    # prompt makes hermes' argparse exit 2 (#376).
+    monkeypatch.setattr("caliper.harness.base.shutil.which", lambda _n: "hermes")
+    monkeypatch.delenv("HERMES_CLI_PATH", raising=False)
+
+    call = HermesHarness(effort=effort)._prompt_command("Grade this", model)
+
+    assert call.argv == [
+        "hermes",
+        "-z",
+        "Grade this",
+        *expected_flags,
+        "--ignore-rules",
+    ]
+    assert call.argv[call.argv.index("-z") + 1] == "Grade this"
+
+
 def test_hermes_run_captures_token_usage_end_to_end(monkeypatch, tmp_path) -> None:
     """Smoke test: a full hermes run reads the export record's session-total token
     fields into AttemptResult.usage.

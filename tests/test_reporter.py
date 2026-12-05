@@ -3,14 +3,19 @@ from __future__ import annotations
 import io
 from datetime import datetime, timezone
 
+import pytest
 from rich.console import Console
 
+from caliper.compare import diff_runs
 from caliper.reporter import (
     _OUTPUT_TRUNCATE_AT,
     _format_output,
+    _relative,
     make_progress,
+    print_comparison,
     print_results,
     update_progress,
+    use_console,
 )
 from caliper.schema.results import (
     AggregateScore,
@@ -846,10 +851,16 @@ def _judge_row(results: RunResults) -> str:
 
 def test_a_judge_on_its_default_effort_is_not_the_engine_at_a_named_one() -> None:
     results = _with_effort(
-        model="opus", effort="max", effort_source="named", judge_backend="claude-code"
+        model="opus",
+        effort="max",
+        effort_source="named",
+        judge_backend="claude-code",
+        judge_model="opus",
     )
 
-    assert "same as engine" not in _judge_row(results)
+    row = _judge_row(results)
+    assert "same as engine" not in row
+    assert row.split() == ["judge", "claude-code", "·", "opus"]
 
 
 def test_a_judge_at_the_engines_effort_is_the_same_engine() -> None:
@@ -858,7 +869,318 @@ def test_a_judge_at_the_engines_effort_is_the_same_engine() -> None:
         effort="max",
         effort_source="named",
         judge_backend="claude-code",
+        judge_model="opus",
         judge_effort="max",
     )
 
     assert "same as engine" in _judge_row(results)
+
+
+def test_an_unresolved_default_judge_is_not_same_as_an_explicit_engine_model() -> None:
+    results = _with_effort(
+        backend="pi",
+        model="openai-codex/gpt-6-luna",
+        judge_backend="pi",
+        judge_model=None,
+    )
+
+    row = _judge_row(results)
+    assert "same as engine" not in row
+    assert row.split() == ["judge", "pi", "·", "default", "model"]
+
+
+def test_an_unresolved_default_judge_with_matching_effort_names_default_model() -> None:
+    results = _with_effort(
+        backend="pi",
+        model="openai-codex/gpt-6-luna",
+        effort="low",
+        effort_source="named",
+        judge_backend="pi",
+        judge_model=None,
+        judge_effort="low",
+    )
+
+    row = _judge_row(results)
+    assert "same as engine" not in row
+    assert row.split() == ["judge", "pi", "·", "default", "model", "·", "low"]
+
+
+def test_both_on_their_clis_default_model_are_same_as_engine() -> None:
+    results = _with_effort(
+        backend="codex",
+        model=None,
+        judge_backend="codex",
+        judge_model=None,
+    )
+
+    assert _judge_row(results).split() == ["judge", "same", "as", "engine"]
+
+
+def test_matching_explicit_model_on_same_backend_is_same_as_engine() -> None:
+    results = _with_effort(
+        backend="claude-code",
+        model="claude-haiku-4-5-20251001",
+        judge_backend="claude-code",
+        judge_model="claude-haiku-4-5-20251001",
+    )
+
+    assert _judge_row(results).split() == ["judge", "same", "as", "engine"]
+
+
+def test_explicit_judge_model_against_default_engine_is_not_same_as_engine() -> None:
+    results = _with_effort(
+        backend="claude-code",
+        model=None,
+        judge_backend="claude-code",
+        judge_model="claude-haiku-4-5-20251001",
+    )
+
+    assert _judge_row(results).split() == [
+        "judge",
+        "claude-code",
+        "·",
+        "claude-haiku-4-5-20251001",
+    ]
+
+
+def test_a_judge_on_a_different_backend_is_not_same_as_engine() -> None:
+    results = _with_effort(
+        backend="codex",
+        model=None,
+        judge_backend="claude-code",
+        judge_model=None,
+    )
+
+    assert _judge_row(results).split() == [
+        "judge",
+        "claude-code",
+        "·",
+        "default",
+        "model",
+    ]
+
+
+# --- unmeasured execution runs vs trigger-only runs -------------------------
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [Outcome.TIMEOUT, Outcome.INFRA_ERROR, Outcome.JUDGE_ERROR],
+)
+def test_all_unusable_execution_run_labels_footer_no_usable_attempts(
+    outcome: Outcome,
+) -> None:
+    task = TaskResult(
+        task_id="task-001",
+        task_name="Execution task",
+        attempts=[
+            AttemptRecord(
+                attempt=1,
+                output="",
+                duration_seconds=1.0,
+                outcome=outcome,
+            )
+        ],
+    )
+    out = _render(_make_results([task]))
+    overall = next(ln for ln in out.splitlines() if "Overall" in ln)
+
+    assert "no usable attempts" in overall
+    assert "no execution checks" not in out
+    assert "trigger probes only" not in out
+
+
+def test_mixed_spec_with_unusable_execution_task_labels_no_usable_attempts() -> None:
+    probe = TaskResult(
+        task_id="task-001",
+        task_name="Trigger probe",
+        attempts=[
+            AttemptRecord(
+                attempt=1,
+                output="",
+                duration_seconds=1.0,
+                outcome=Outcome.NOT_CHECKED,
+                activated=["demo"],
+                activation_passed=True,
+            )
+        ],
+        activation_expected=["demo"],
+    )
+    broken = TaskResult(
+        task_id="task-002",
+        task_name="Broken execution",
+        attempts=[
+            AttemptRecord(
+                attempt=1,
+                output="",
+                duration_seconds=1.0,
+                outcome=Outcome.INFRA_ERROR,
+            )
+        ],
+    )
+    out = _render(_make_results([probe, broken]))
+    overall = next(ln for ln in out.splitlines() if "Overall" in ln)
+
+    assert "no usable attempts" in overall
+    assert "no execution checks" not in out
+    assert "trigger probes only" not in out
+
+
+def test_trigger_only_run_still_labels_no_execution_checks() -> None:
+    probe = TaskResult(
+        task_id="task-001",
+        task_name="Trigger probe",
+        attempts=[
+            AttemptRecord(
+                attempt=1,
+                output="",
+                duration_seconds=1.0,
+                outcome=Outcome.NOT_CHECKED,
+                activated=["demo"],
+                activation_passed=True,
+            )
+        ],
+        activation_expected=["demo"],
+    )
+    out = _render(_make_results([probe]))
+
+    assert "trigger probes only" in out
+    assert "no execution checks" in out
+    assert "no usable attempts" not in out
+
+
+def test_zero_task_run_renders_cleanly_without_claiming_no_execution_checks() -> None:
+    out = _render(_make_results([]))
+    overall = next(ln for ln in out.splitlines() if "Overall" in ln)
+
+    assert "no usable attempts" in overall
+    assert "no execution checks" not in out
+
+
+# --- compare judge row & sub-0.5% relative deltas ---------------------------
+
+
+def _render_comparison(a: RunResults, b: RunResults) -> str:
+    buf = io.StringIO()
+    con = Console(file=buf, highlight=False, markup=False, width=160)
+    with use_console(con, unicode=True):
+        print_comparison(diff_runs(a, b))
+    return buf.getvalue()
+
+
+def _compare_run(
+    *,
+    judge_backend: str | None = "pi",
+    judge_model: str | None = None,
+    judge_cli_version: str | None = None,
+    graded: bool = False,
+) -> RunResults:
+    results = _make_results([_make_task("task-001", passed=True)])
+    results.run.judge_backend = judge_backend
+    results.run.judge_model = judge_model
+    results.run.judge_cli_version = judge_cli_version
+    if graded:
+        results.task_results[0].attempts[0].judge_seconds = 1.2
+    return results
+
+
+def _header_row(out: str, key: str) -> str:
+    parts = key.split()
+    return next(
+        ln
+        for ln in out.splitlines()
+        if ln.split()[: len(parts)] == parts
+        and (key != "judge" or ln.split()[:2] != ["judge", "cli"])
+    )
+
+
+def test_compare_hides_judge_row_when_neither_run_was_judged() -> None:
+    a = _compare_run(judge_backend="pi", judge_cli_version="1.4.0", graded=False)
+    b = _compare_run(judge_backend="claude-code", judge_model="opus", graded=False)
+
+    out = _render_comparison(a, b)
+
+    assert not any(ln.strip().startswith("judge") for ln in out.splitlines())
+    assert "judges differ" not in out
+
+
+def test_compare_renders_judge_row_when_both_runs_were_judged() -> None:
+    a = _compare_run(judge_backend="pi", judge_cli_version="1.4.0", graded=True)
+    b = _compare_run(judge_backend="pi", judge_cli_version="1.4.0", graded=True)
+
+    out = _render_comparison(a, b)
+    judge_row = _header_row(out, "judge")
+    cli_row = _header_row(out, "judge cli")
+
+    assert judge_row.split() == ["judge", "pi", "·", "default", "model", "same"]
+    assert cli_row.split() == ["judge", "cli", "1.4.0", "same"]
+
+
+def test_compare_renders_different_judges_when_both_runs_were_judged() -> None:
+    a = _compare_run(judge_backend="pi", graded=True)
+    b = _compare_run(
+        judge_backend="claude-code",
+        judge_model="opus",
+        judge_cli_version="2.1.0",
+        graded=True,
+    )
+
+    out = _render_comparison(a, b)
+    judge_row = _header_row(out, "judge")
+    cli_row = _header_row(out, "judge cli")
+
+    assert "pi · default model" in judge_row
+    assert "claude-code · opus" in judge_row
+    assert cli_row.split() == ["judge", "cli", "unknown", "2.1.0"]
+    assert "judges differ" in out
+
+
+def test_compare_renders_none_on_unjudged_side_when_only_one_run_was_judged() -> None:
+    unjudged = _compare_run(judge_backend="pi", graded=False)
+    judged = _compare_run(
+        judge_backend="claude-code",
+        judge_model="opus",
+        judge_cli_version="2.1.0",
+        graded=True,
+    )
+
+    out_ab = _render_comparison(unjudged, judged)
+    judge_ab = _header_row(out_ab, "judge")
+    cli_ab = _header_row(out_ab, "judge cli")
+    assert judge_ab.split() == ["judge", "none", "claude-code", "·", "opus"]
+    assert cli_ab.split() == ["judge", "cli", "none", "2.1.0"]
+    assert "unknown" not in cli_ab
+    assert "judges differ" not in out_ab
+
+    out_ba = _render_comparison(judged, unjudged)
+    judge_ba = _header_row(out_ba, "judge")
+    cli_ba = _header_row(out_ba, "judge cli")
+    assert judge_ba.split() == ["judge", "claude-code", "·", "opus", "none"]
+    assert cli_ba.split() == ["judge", "cli", "2.1.0", "none"]
+    assert "unknown" not in cli_ba
+    assert "judges differ" not in out_ba
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "expected_plain", "expected_style"),
+    [
+        (1000.0, 1000.0, "—", "dim"),
+        (1000.0, 1002.0, "—", "dim"),  # +0.2%
+        (1000.0, 998.0, "—", "dim"),  # -0.2%
+        (10000.0, 10049.0, "—", "dim"),  # +0.49%
+        (10000.0, 9951.0, "—", "dim"),  # -0.49%
+        (200.0, 201.0, "—", "dim"),  # +0.5% (round-half-to-even -> 0)
+        (200.0, 199.0, "—", "dim"),  # -0.5% (round-half-to-even -> 0)
+        (10000.0, 10051.0, "+1%", "red"),  # +0.51%
+        (10000.0, 9949.0, "-1%", "green"),  # -0.51%
+    ],
+)
+def test_relative_omits_signed_zero_percent(
+    before: float, after: float, expected_plain: str, expected_style: str
+) -> None:
+    with use_console(Console(file=io.StringIO()), unicode=True):
+        cell = _relative(before, after)
+
+    assert cell.plain == expected_plain
+    assert cell.style == expected_style
+    assert cell.plain not in ("-0%", "+0%")

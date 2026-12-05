@@ -100,6 +100,8 @@ class ClaudeCodeHarness(base.CliHarness):
     salvages_raw_stdout = False
     user_rules = ("CLAUDE.md",)
     user_settings_files = ("settings.json",)
+    # Direct children only; skips ~/.claude/skills/synced/ cache (matches claude).
+    recursive_user_skills = False
     skill_name_from_dir = True
     effort_setting = ("settings.json", "effortLevel")
     stderr_mode = "nonzero_empty"
