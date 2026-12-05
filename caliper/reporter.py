@@ -343,8 +343,12 @@ def print_results(results: schema.RunResults, verbose: bool = False) -> None:
         add("cli", run.cli_version)
     judged = any(a.judge_seconds is not None for t in tasks for a in t.attempts)
     if judged and run.judge_backend:
-        same = (run.judge_backend, run.judge_effort) == (run.backend, run.effort)
-        same = same and run.judge_model in (None, run.model)
+        # Judge follows the backend only, never run.model (docs/adr/0034).
+        same = (run.judge_backend, run.judge_model, run.judge_effort) == (
+            run.backend,
+            run.model,
+            run.effort,
+        )
         add("judge", _txt("same as engine") if same else _eng(run, True))
         if run.judge_cli_version and run.judge_cli_version != run.cli_version:
             add("judge cli", run.judge_cli_version)

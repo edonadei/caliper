@@ -829,10 +829,16 @@ def _judge_row(results: RunResults) -> str:
 
 def test_a_judge_on_its_default_effort_is_not_the_engine_at_a_named_one() -> None:
     results = _with_effort(
-        model="opus", effort="max", effort_source="named", judge_backend="claude-code"
+        model="opus",
+        effort="max",
+        effort_source="named",
+        judge_backend="claude-code",
+        judge_model="opus",
     )
 
-    assert "same as engine" not in _judge_row(results)
+    row = _judge_row(results)
+    assert "same as engine" not in row
+    assert row.split() == ["judge", "claude-code", "·", "opus"]
 
 
 def test_a_judge_at_the_engines_effort_is_the_same_engine() -> None:
@@ -841,10 +847,95 @@ def test_a_judge_at_the_engines_effort_is_the_same_engine() -> None:
         effort="max",
         effort_source="named",
         judge_backend="claude-code",
+        judge_model="opus",
         judge_effort="max",
     )
 
     assert "same as engine" in _judge_row(results)
+
+
+def test_an_unresolved_default_judge_is_not_same_as_an_explicit_engine_model() -> None:
+    results = _with_effort(
+        backend="pi",
+        model="openai-codex/gpt-6-luna",
+        judge_backend="pi",
+        judge_model=None,
+    )
+
+    row = _judge_row(results)
+    assert "same as engine" not in row
+    assert row.split() == ["judge", "pi", "·", "default", "model"]
+
+
+def test_an_unresolved_default_judge_with_matching_effort_names_default_model() -> None:
+    results = _with_effort(
+        backend="pi",
+        model="openai-codex/gpt-6-luna",
+        effort="low",
+        effort_source="named",
+        judge_backend="pi",
+        judge_model=None,
+        judge_effort="low",
+    )
+
+    row = _judge_row(results)
+    assert "same as engine" not in row
+    assert row.split() == ["judge", "pi", "·", "default", "model", "·", "low"]
+
+
+def test_both_on_their_clis_default_model_are_same_as_engine() -> None:
+    results = _with_effort(
+        backend="codex",
+        model=None,
+        judge_backend="codex",
+        judge_model=None,
+    )
+
+    assert _judge_row(results).split() == ["judge", "same", "as", "engine"]
+
+
+def test_matching_explicit_model_on_same_backend_is_same_as_engine() -> None:
+    results = _with_effort(
+        backend="claude-code",
+        model="claude-haiku-4-5-20251001",
+        judge_backend="claude-code",
+        judge_model="claude-haiku-4-5-20251001",
+    )
+
+    assert _judge_row(results).split() == ["judge", "same", "as", "engine"]
+
+
+def test_explicit_judge_model_against_default_engine_is_not_same_as_engine() -> None:
+    results = _with_effort(
+        backend="claude-code",
+        model=None,
+        judge_backend="claude-code",
+        judge_model="claude-haiku-4-5-20251001",
+    )
+
+    assert _judge_row(results).split() == [
+        "judge",
+        "claude-code",
+        "·",
+        "claude-haiku-4-5-20251001",
+    ]
+
+
+def test_a_judge_on_a_different_backend_is_not_same_as_engine() -> None:
+    results = _with_effort(
+        backend="codex",
+        model=None,
+        judge_backend="claude-code",
+        judge_model=None,
+    )
+
+    assert _judge_row(results).split() == [
+        "judge",
+        "claude-code",
+        "·",
+        "default",
+        "model",
+    ]
 
 
 # --- unmeasured execution runs vs trigger-only runs -------------------------
