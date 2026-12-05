@@ -7,9 +7,18 @@ of the six were then thrown away. There is one derivation now, and this is it.
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
+
 from conftest import task_result as _task
 
-from caliper.schema.results import AggregateScore, Outcome, TaskComparison, TaskResult
+from caliper.schema.results import (
+    AggregateScore,
+    Outcome,
+    RunMeta,
+    RunResults,
+    TaskComparison,
+    TaskResult,
+)
 
 
 def test_counts_split_usable_from_noise() -> None:
@@ -226,3 +235,37 @@ def test_a_compared_side_reads_the_same_numbers_as_its_task() -> None:
     )
     assert tc.b_counts.trigger_only == b.trigger_only is True
     assert not tc.probe
+
+
+def _run_results(*tasks: TaskResult) -> RunResults:
+    task_list = list(tasks)
+    return RunResults(
+        run=RunMeta(
+            spec="demo",
+            timestamp=datetime(2026, 7, 3, tzinfo=timezone.utc),
+            k=2,
+            backend="claude-code",
+        ),
+        task_results=task_list,
+        aggregate=AggregateScore.from_task_results(task_list, k=2),
+    )
+
+
+def test_run_results_trigger_only_requires_every_task_to_be_a_trigger_probe() -> None:
+    assert (
+        _run_results(
+            _task(Outcome.NOT_CHECKED, Outcome.NOT_CHECKED),
+            _task(Outcome.NOT_CHECKED, Outcome.TIMEOUT),
+        ).trigger_only
+        is True
+    )
+    assert (
+        _run_results(_task(Outcome.TIMEOUT, Outcome.INFRA_ERROR)).trigger_only is False
+    )
+    assert (
+        _run_results(
+            _task(Outcome.NOT_CHECKED), _task(Outcome.JUDGE_ERROR)
+        ).trigger_only
+        is False
+    )
+    assert _run_results().trigger_only is False

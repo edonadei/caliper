@@ -41,8 +41,14 @@ def _print_table(
     if any(r.run.interrupted for r in valid):
         msg = "stopped early: scored over fewer attempts than its k"
         console.print(f" [dim][yellow]{UNUSABLE_GLYPH}[/yellow] {msg}[/dim]")
-    if any(not r.aggregate.measured for r in valid):
-        console.print(f" [dim]{RULE_GLYPH} no execution checks[/dim]")
+    unmeasured = [r for r in valid if not r.aggregate.measured]
+    if unmeasured:
+        reasons: list[str] = []
+        if any(r.trigger_only for r in unmeasured):
+            reasons.append("no execution checks")
+        if any(not r.trigger_only for r in unmeasured):
+            reasons.append("no usable attempts")
+        console.print(f" [dim]{RULE_GLYPH} {' or '.join(reasons)}[/dim]")
 
 
 def list_cmd_fn(

@@ -3,6 +3,7 @@ from __future__ import annotations
 import io
 from datetime import datetime, timezone
 
+import pytest
 from rich.console import Console
 
 from caliper.reporter import (
@@ -844,3 +845,100 @@ def test_a_judge_at_the_engines_effort_is_the_same_engine() -> None:
     )
 
     assert "same as engine" in _judge_row(results)
+
+
+# --- unmeasured execution runs vs trigger-only runs -------------------------
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [Outcome.TIMEOUT, Outcome.INFRA_ERROR, Outcome.JUDGE_ERROR],
+)
+def test_all_unusable_execution_run_labels_footer_no_usable_attempts(
+    outcome: Outcome,
+) -> None:
+    task = TaskResult(
+        task_id="task-001",
+        task_name="Execution task",
+        attempts=[
+            AttemptRecord(
+                attempt=1,
+                output="",
+                duration_seconds=1.0,
+                outcome=outcome,
+            )
+        ],
+    )
+    out = _render(_make_results([task]))
+    overall = next(ln for ln in out.splitlines() if "Overall" in ln)
+
+    assert "no usable attempts" in overall
+    assert "no execution checks" not in out
+    assert "trigger probes only" not in out
+
+
+def test_mixed_spec_with_unusable_execution_task_labels_no_usable_attempts() -> None:
+    probe = TaskResult(
+        task_id="task-001",
+        task_name="Trigger probe",
+        attempts=[
+            AttemptRecord(
+                attempt=1,
+                output="",
+                duration_seconds=1.0,
+                outcome=Outcome.NOT_CHECKED,
+                activated=["demo"],
+                activation_passed=True,
+            )
+        ],
+        activation_expected=["demo"],
+    )
+    broken = TaskResult(
+        task_id="task-002",
+        task_name="Broken execution",
+        attempts=[
+            AttemptRecord(
+                attempt=1,
+                output="",
+                duration_seconds=1.0,
+                outcome=Outcome.INFRA_ERROR,
+            )
+        ],
+    )
+    out = _render(_make_results([probe, broken]))
+    overall = next(ln for ln in out.splitlines() if "Overall" in ln)
+
+    assert "no usable attempts" in overall
+    assert "no execution checks" not in out
+    assert "trigger probes only" not in out
+
+
+def test_trigger_only_run_still_labels_no_execution_checks() -> None:
+    probe = TaskResult(
+        task_id="task-001",
+        task_name="Trigger probe",
+        attempts=[
+            AttemptRecord(
+                attempt=1,
+                output="",
+                duration_seconds=1.0,
+                outcome=Outcome.NOT_CHECKED,
+                activated=["demo"],
+                activation_passed=True,
+            )
+        ],
+        activation_expected=["demo"],
+    )
+    out = _render(_make_results([probe]))
+
+    assert "trigger probes only" in out
+    assert "no execution checks" in out
+    assert "no usable attempts" not in out
+
+
+def test_zero_task_run_renders_cleanly_without_claiming_no_execution_checks() -> None:
+    out = _render(_make_results([]))
+    overall = next(ln for ln in out.splitlines() if "Overall" in ln)
+
+    assert "no usable attempts" in overall
+    assert "no execution checks" not in out
