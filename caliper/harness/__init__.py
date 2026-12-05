@@ -12,8 +12,7 @@ from caliper.harness.base import (
 def get_harness(
     backend: str, model: str | None = None, effort: str | None = None
 ) -> HarnessBackend:
-    entry = BACKENDS.get(normalize_backend(backend))
-    if entry is None:
+    if not (entry := BACKENDS.get(normalize_backend(backend))):
         raise ValueError(f"Unknown backend: {backend!r}")
     module, _, cls = entry.harness.partition(":")
     return getattr(importlib.import_module(module), cls)(model=model, effort=effort)
