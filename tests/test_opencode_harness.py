@@ -1053,3 +1053,243 @@ def test_opencode_records_named_effort_not_reported_even_when_db_echoes_variant(
 
     without_effort = OpenCodeHarness().run(ctx)
     assert (without_effort.effort, without_effort.effort_source) == (None, None)
+
+
+# --- tool time ---------------------------------------------------------------
+
+
+def _tool_event(
+    tool: str,
+    *,
+    start_ms: object,
+    end_ms: object,
+    part_id: str | None = None,
+    call_id: str | None = None,
+    status: str = "completed",
+    output: str | None = "ok",
+    error: str | None = None,
+    compacted: int | None = None,
+    timestamp: int | None = 1_760_000_000_000,
+) -> dict:
+    time_obj: dict[str, object] = {}
+    if start_ms is not None:
+        time_obj["start"] = start_ms
+    if end_ms is not None:
+        time_obj["end"] = end_ms
+    if compacted is not None:
+        time_obj["compacted"] = compacted
+    state: dict[str, object] = {"status": status, "input": {}, "time": time_obj}
+    if output is not None:
+        state["output"] = output
+    if error is not None:
+        state["error"] = error
+    part: dict[str, object] = {"type": "tool", "tool": tool, "state": state}
+    if part_id is not None:
+        part["id"] = part_id
+    if call_id is not None:
+        part["callID"] = call_id
+    ev: dict[str, object] = {"type": "tool_use", "part": part}
+    if timestamp is not None:
+        ev["timestamp"] = timestamp
+    return ev
+
+
+def test_opencode_extracts_sequential_and_parallel_native_tool_time(
+    monkeypatch, tmp_path
+) -> None:
+    base_ms = 1_760_000_000_000
+    seq_events = [
+        _tool_event("read", part_id="prt_1", start_ms=base_ms, end_ms=base_ms + 1250),
+        _tool_event(
+            "bash", part_id="prt_2", start_ms=base_ms + 3000, end_ms=base_ms + 3750
+        ),
+        {"type": "text", "timestamp": base_ms + 4000, "part": {"text": "done"}},
+    ]
+    _, seq_res = _spawned(monkeypatch, tmp_path, stdout=_stdout(seq_events))
+    seq_turns = [t for t in seq_res.transcript if t.role == "tool_use"]
+    assert [t.duration_seconds for t in seq_turns] == [
+        pytest.approx(1.25),
+        pytest.approx(0.75),
+    ]
+    assert seq_res.tool_seconds == pytest.approx(2.0)
+
+    # Overlapping tool spans union on wall clock rather than double-counting.
+    par_events = [
+        _tool_event("bash", part_id="prt_a", start_ms=base_ms, end_ms=base_ms + 2000),
+        _tool_event(
+            "read", part_id="prt_b", start_ms=base_ms + 1000, end_ms=base_ms + 3500
+        ),
+        {"type": "text", "timestamp": base_ms + 4000, "part": {"text": "done"}},
+    ]
+    _, par_res = _spawned(monkeypatch, tmp_path, stdout=_stdout(par_events))
+    par_turns = [t for t in par_res.transcript if t.role == "tool_use"]
+    assert [t.duration_seconds for t in par_turns] == [
+        pytest.approx(2.0),
+        pytest.approx(2.5),
+    ]
+    assert par_res.tool_seconds == pytest.approx(3.5)
+
+
+def test_opencode_times_errored_tool_calls_and_zero_duration_tools(
+    monkeypatch, tmp_path
+) -> None:
+    base_ms = 1_760_000_000_000
+    events = [
+        _tool_event(
+            "bash",
+            part_id="prt_err",
+            start_ms=base_ms,
+            end_ms=base_ms + 850,
+            status="error",
+            output=None,
+            error="exit code 1",
+        ),
+        {"type": "text", "timestamp": base_ms + 1000, "part": {"text": "failed"}},
+    ]
+    _, res = _spawned(monkeypatch, tmp_path, stdout=_stdout(events))
+    tool_use, tool_result = res.transcript[0], res.transcript[1]
+    assert tool_use.tool_name == "bash"
+    assert tool_use.duration_seconds == pytest.approx(0.85)
+    assert tool_result.tool_output == "exit code 1"
+    assert res.tool_seconds == pytest.approx(0.85)
+
+    # A 0ms timed tool records 0.0 rather than None.
+    zero_events = [
+        _tool_event("read", start_ms=base_ms, end_ms=base_ms),
+    ]
+    _, zero_res = _spawned(monkeypatch, tmp_path, stdout=_stdout(zero_events))
+    assert zero_res.transcript[0].duration_seconds == 0.0
+    assert zero_res.tool_seconds == 0.0
+
+
+def test_opencode_dedupes_compaction_pruned_tool_parts(monkeypatch, tmp_path) -> None:
+    base_ms = 1_760_000_000_000
+    events = [
+        _tool_event(
+            "bash",
+            part_id="prt_1",
+            call_id="call_1",
+            start_ms=base_ms,
+            end_ms=base_ms + 1500,
+        ),
+        # SessionCompaction.prune re-emits the same part with state.time.compacted.
+        _tool_event(
+            "bash",
+            part_id="prt_1",
+            call_id="call_1",
+            start_ms=base_ms + 5000,
+            end_ms=base_ms + 7000,
+            compacted=base_ms + 9000,
+        ),
+        # Also verify callID fallback when part.id is absent.
+        _tool_event(
+            "read",
+            call_id="call_2",
+            start_ms=base_ms + 10000,
+            end_ms=base_ms + 10500,
+        ),
+        _tool_event(
+            "read",
+            call_id="call_2",
+            start_ms=base_ms + 12000,
+            end_ms=base_ms + 13000,
+            compacted=base_ms + 14000,
+        ),
+        {"type": "text", "timestamp": base_ms + 15000, "part": {"text": "done"}},
+    ]
+
+    _, res = _spawned(monkeypatch, tmp_path, stdout=_stdout(events))
+
+    tool_uses = [t for t in res.transcript if t.role == "tool_use"]
+    assert [t.duration_seconds for t in tool_uses] == [
+        pytest.approx(1.5),
+        None,
+        pytest.approx(0.5),
+        None,
+    ]
+    assert res.tool_seconds == pytest.approx(2.0)
+
+
+def test_opencode_distinguishes_zero_tool_runs_from_untimed_streams(
+    monkeypatch, tmp_path
+) -> None:
+    # Real zero-tool stream with event timestamps reports 0.0.
+    timed_zero = [
+        {"type": "step_start", "timestamp": 1_760_000_000_000, "part": {}},
+        {
+            "type": "text",
+            "timestamp": 1_760_000_000_500,
+            "part": {"type": "text", "text": "No tools needed."},
+        },
+    ]
+    _, zero_res = _spawned(monkeypatch, tmp_path, stdout=_stdout(timed_zero))
+    assert zero_res.tool_seconds == 0.0
+
+    # Live subprocess (stdout_lines populated) without event timestamps also reports 0.0.
+    live_line = json.dumps({"type": "text", "part": {"type": "text", "text": "Hi"}})
+    live_proc = ProcessResult(
+        stdout=live_line,
+        stderr="",
+        returncode=0,
+        timed_out=False,
+        stdout_lines=[(1.0, live_line)],
+    )
+    assert OpenCodeHarness()._read(live_proc).tool_seconds == 0.0
+
+    # Untimed synthetic stream omitting state.time stays None.
+    _, untimed_tool = _spawned(monkeypatch, tmp_path, stdout=_stdout(_STREAM))
+    assert untimed_tool.tool_seconds is None
+    assert untimed_tool.transcript[0].duration_seconds is None
+
+    # Untimed text-only synthetic stream (no timestamp, no stdout_lines) stays None.
+    bare_text = [{"type": "text", "part": {"type": "text", "text": "OK"}}]
+    _, bare_res = _spawned(monkeypatch, tmp_path, stdout=_stdout(bare_text))
+    assert bare_res.tool_seconds is None
+
+    # Error-only stream with timestamp but no transcript stays None.
+    err_only = [
+        {
+            "type": "error",
+            "timestamp": 1_760_000_000_000,
+            "error": {
+                "name": "APIError",
+                "data": {"message": "boom", "statusCode": 500},
+            },
+        }
+    ]
+    err_proc = ProcessResult(_stdout(err_only), "", 1, False)
+    assert OpenCodeHarness()._read(err_proc).tool_seconds is None
+
+    # Malformed timestamps (bool / inverted / missing) stay None rather than 0.0.
+    bad_tools = [
+        _tool_event("read", start_ms=True, end_ms=2000),
+        _tool_event("read", start_ms=3000, end_ms=2000),
+        _tool_event("read", start_ms=1000, end_ms=None),
+    ]
+    _, bad_res = _spawned(monkeypatch, tmp_path, stdout=_stdout(bad_tools))
+    assert bad_res.tool_seconds is None
+    assert all(
+        t.duration_seconds is None for t in bad_res.transcript if t.role == "tool_use"
+    )
+
+    # Salvaged raw stdout on a live subprocess must stay None, not 0.0.
+    monkeypatch.setattr("caliper.harness.base.shutil.which", lambda _n, **_: "opencode")
+    monkeypatch.setattr(
+        OpenCodeHarness,
+        "_execute",
+        lambda self, *a, **kw: ProcessResult(
+            stdout="plain unparsed text",
+            stderr="",
+            returncode=0,
+            timed_out=False,
+            stdout_lines=[(1.0, "plain unparsed text")],
+        ),
+    )
+    salvaged_res = OpenCodeHarness().run(
+        run_context(
+            isolated_home=str(tmp_path / "salvage-home"),
+            workdir=str(tmp_path),
+        )
+    )
+    assert salvaged_res.salvaged is True
+    assert salvaged_res.tool_seconds is None

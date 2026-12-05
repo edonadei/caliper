@@ -13,7 +13,11 @@ from conftest import patch_cli_calls, run_context
 from caliper.backends import mcp_server_of, normalize_backend
 from caliper.harness import get_harness
 from caliper.harness.antigravity import AntigravityHarness
-from caliper.harness.base import HarnessConfigurationError, LoginRequired
+from caliper.harness.base import (
+    HarnessConfigurationError,
+    LoginRequired,
+    ProcessResult,
+)
 from caliper.schema.spec import McpServer
 from caliper.skills import resolve_skills
 
@@ -582,3 +586,301 @@ def test_antigravity_loads_direct_symlink_to_a_nested_pack_skill(
     result = _run(attempt_home, user_customizations=True)
 
     assert result.loaded_user_customizations == ["skill:pdf"]
+
+
+# --- tool time ---------------------------------------------------------------
+
+
+def _agy_step(
+    index: int,
+    state: str,
+    step_type: str,
+    *,
+    duration_seconds: object = None,
+    tool_name: str | None = None,
+    tool_info: dict | None = None,
+    text_delta: str | None = None,
+) -> dict:
+    step: dict[str, object] = {
+        "step_index": index,
+        "state": state,
+        "step_type": step_type,
+    }
+    if duration_seconds is not None:
+        step["duration_seconds"] = duration_seconds
+    if tool_name is not None:
+        step["tool_name"] = tool_name
+    if tool_info is not None:
+        step["tool_info"] = tool_info
+    if text_delta is not None:
+        step["text_delta"] = text_delta
+    return {"event": "step_update", "step_update": step}
+
+
+def _live_proc(
+    timed_events: list[tuple[float, dict]],
+    *,
+    timed_out: bool = False,
+    end_monotonic: float | None = None,
+) -> ProcessResult:
+    lines = [(ts, json.dumps(ev)) for ts, ev in timed_events]
+    return ProcessResult(
+        stdout="\n".join(line for _, line in lines),
+        stderr="",
+        returncode=124 if timed_out else 0,
+        timed_out=timed_out,
+        stdout_lines=lines,
+        end_monotonic=end_monotonic,
+    )
+
+
+def test_antigravity_fixture_extracts_native_tool_durations(
+    monkeypatch, tmp_path
+) -> None:
+    _fake_agy(monkeypatch, stdout=_SKILL_AND_SHELL.read_text())
+
+    result = _run(tmp_path)
+
+    tool_uses = [t for t in result.transcript if t.role == "tool_use"]
+    assert [t.duration_seconds for t in tool_uses] == [
+        pytest.approx(0.219723),
+        pytest.approx(1.841621),
+    ]
+    assert result.tool_seconds == pytest.approx(0.219723 + 1.841621)
+
+
+def test_antigravity_merges_live_parallel_tool_intervals_and_handles_fast_tools() -> (
+    None
+):
+    # Tool 2: [10.0, 12.0], Tool 3: [11.0, 12.5] -> union 2.5s (not 3.5s).
+    # Tool 4: <25ms fast tool that skipped ACTIVE -> [14.985, 15.0] (+0.015s).
+    # Tool 5: DONE omits duration_seconds -> falls back to [16.0, 17.4] (+1.4s).
+    events = [
+        (10.0, _agy_step(2, "ACTIVE", "tool", tool_name="bash")),
+        (11.0, _agy_step(3, "ACTIVE", "tool", tool_name="read_file")),
+        (
+            12.0,
+            _agy_step(
+                2,
+                "DONE",
+                "tool",
+                duration_seconds=2.0,
+                tool_info={"name": "bash", "parameters": {}, "output": "ok"},
+            ),
+        ),
+        (
+            12.5,
+            _agy_step(
+                3,
+                "DONE",
+                "tool",
+                duration_seconds=1.5,
+                tool_info={"name": "read_file", "parameters": {}, "output": "ok"},
+            ),
+        ),
+        # Duplicate terminal update for step 3 must not double-count or duplicate turn.
+        (
+            13.0,
+            _agy_step(
+                3,
+                "DONE",
+                "tool",
+                duration_seconds=1.5,
+                tool_info={"name": "read_file", "parameters": {}, "output": "ok"},
+            ),
+        ),
+        (
+            15.0,
+            _agy_step(
+                4,
+                "DONE",
+                "tool",
+                duration_seconds=0.015,
+                tool_info={"name": "stat", "parameters": {}, "output": "ok"},
+            ),
+        ),
+        (16.0, _agy_step(5, "ACTIVE", "tool", tool_name="grep")),
+        (
+            17.4,
+            _agy_step(
+                5,
+                "DONE",
+                "tool",
+                tool_info={"name": "grep", "parameters": {}, "output": "hit"},
+            ),
+        ),
+    ]
+
+    report = AntigravityHarness()._read(_live_proc(events))
+
+    tool_uses = [t for t in report.transcript if t.role == "tool_use"]
+    assert [t.tool_name for t in tool_uses] == ["bash", "read_file", "stat", "grep"]
+    assert [t.duration_seconds for t in tool_uses] == [
+        pytest.approx(2.0),
+        pytest.approx(1.5),
+        pytest.approx(0.015),
+        None,
+    ]
+    assert report.tool_seconds == pytest.approx(2.5 + 0.015 + 1.4)
+
+
+def test_antigravity_times_errored_tool_steps(monkeypatch, tmp_path) -> None:
+    events = [
+        _agy_step(1, "PENDING", "tool", tool_name="run_command"),
+        _agy_step(1, "ACTIVE", "tool", tool_name="run_command"),
+        _agy_step(
+            1,
+            "ERROR",
+            "tool",
+            duration_seconds=0.85,
+            tool_name="run_command",
+            tool_info={
+                "name": "run_command",
+                "parameters": {"CommandLine": "false"},
+                "error": {"message": "command failed"},
+            },
+        ),
+        # Duplicate ERROR update for the same step_index is ignored.
+        _agy_step(
+            1,
+            "ERROR",
+            "tool",
+            duration_seconds=0.85,
+            tool_name="run_command",
+        ),
+        # An errored tool step without tool_info/tool_name still contributes timing.
+        _agy_step(2, "ERROR", "tool", duration_seconds=0.4),
+    ]
+    _fake_agy(monkeypatch, stdout="\n".join(json.dumps(e) for e in events))
+
+    result = _run(tmp_path)
+
+    tool_uses = [t for t in result.transcript if t.role == "tool_use"]
+    tool_results = [t for t in result.transcript if t.role == "tool_result"]
+    assert len(tool_uses) == 1
+    assert tool_uses[0].tool_name == "run_command"
+    assert tool_uses[0].duration_seconds == pytest.approx(0.85)
+    assert tool_results[0].tool_output == "command failed"
+    assert result.tool_seconds == pytest.approx(1.25)
+
+
+def test_antigravity_closes_hung_active_tool_on_timeout() -> None:
+    events = [
+        (1.0, _agy_step(1, "ACTIVE", "tool", tool_name="read_file")),
+        (
+            2.5,
+            _agy_step(
+                1,
+                "DONE",
+                "tool",
+                duration_seconds=1.5,
+                tool_info={"name": "read_file", "parameters": {}, "output": "ok"},
+            ),
+        ),
+        (4.0, _agy_step(2, "ACTIVE", "tool", tool_name="run_command")),
+        # Active subagent on timeout must NOT be counted as tool time.
+        (5.0, _agy_step(3, "ACTIVE", "subagent")),
+    ]
+
+    report = AntigravityHarness()._read(
+        _live_proc(events, timed_out=True, end_monotonic=10.0)
+    )
+
+    assert report.tool_seconds == pytest.approx(1.5 + 6.0)
+
+    # A single hung tool with no completed tools still reports its active span.
+    only_hung = AntigravityHarness()._read(
+        _live_proc(
+            [(3.0, _agy_step(1, "ACTIVE", "tool", tool_name="run_command"))],
+            timed_out=True,
+            end_monotonic=8.0,
+        )
+    )
+    assert only_hung.tool_seconds == pytest.approx(5.0)
+
+
+def test_antigravity_excludes_subagent_steps_from_tool_time(
+    monkeypatch, tmp_path
+) -> None:
+    events = [
+        _agy_step(1, "ACTIVE", "subagent"),
+        _agy_step(1, "DONE", "subagent", duration_seconds=14.0),
+        _agy_step(
+            2,
+            "DONE",
+            "tool",
+            duration_seconds=1.2,
+            tool_info={"name": "read_file", "parameters": {}, "output": "ok"},
+        ),
+        {
+            "event": "result",
+            "result": {
+                "status": "SUCCESS",
+                "response": "Done",
+                "duration_seconds": 16.0,
+            },
+        },
+    ]
+    _fake_agy(monkeypatch, stdout="\n".join(json.dumps(e) for e in events))
+
+    result = _run(tmp_path)
+    assert result.tool_seconds == pytest.approx(1.2)
+
+    # Subagent-only run with no direct tool steps reports 0.0 tool_seconds.
+    subagent_only = [
+        _agy_step(1, "DONE", "subagent", duration_seconds=9.5),
+        {
+            "event": "result",
+            "result": {
+                "status": "SUCCESS",
+                "response": "Delegated",
+                "duration_seconds": 10.0,
+            },
+        },
+    ]
+    _fake_agy(monkeypatch, stdout="\n".join(json.dumps(e) for e in subagent_only))
+    sub_res = _run(tmp_path / "sub")
+    assert sub_res.tool_seconds == 0.0
+
+
+def test_antigravity_zero_tool_run_vs_untimed_stream(monkeypatch, tmp_path) -> None:
+    # Offline zero-tool run with result.duration_seconds reports 0.0.
+    zero_offline = [
+        _agy_step(1, "DONE", "agent_response", text_delta="Hello"),
+        {
+            "event": "result",
+            "result": {
+                "status": "SUCCESS",
+                "response": "Hello",
+                "duration_seconds": 2.4,
+            },
+        },
+    ]
+    _fake_agy(monkeypatch, stdout="\n".join(json.dumps(e) for e in zero_offline))
+    assert _run(tmp_path / "zero").tool_seconds == 0.0
+
+    # Live zero-tool run (stdout_lines populated) reports 0.0 even without result event.
+    live_zero = AntigravityHarness()._read(
+        _live_proc([(1.0, _agy_step(1, "DONE", "agent_response", text_delta="Hi"))])
+    )
+    assert live_zero.tool_seconds == 0.0
+
+    # Offline minimal stream without result.duration_seconds stays None.
+    minimal = [_agy_step(1, "DONE", "agent_response", text_delta="Hi")]
+    _fake_agy(monkeypatch, stdout="\n".join(json.dumps(e) for e in minimal))
+    assert _run(tmp_path / "minimal").tool_seconds is None
+
+    # Failed result with no output/transcript stays None even if duration_seconds present.
+    failed = [
+        {
+            "event": "result",
+            "result": {
+                "status": "ERROR",
+                "response": "",
+                "error": "oops",
+                "duration_seconds": 0.5,
+            },
+        }
+    ]
+    failed_proc = ProcessResult(json.dumps(failed[0]), "", 1, False)
+    assert AntigravityHarness()._read(failed_proc).tool_seconds is None

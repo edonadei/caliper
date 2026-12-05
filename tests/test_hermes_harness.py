@@ -1262,3 +1262,413 @@ def test_hermes_keeps_malformed_tool_call_as_tool_call(
     tool_uses = [t for t in result.transcript if t.role == "tool_use"]
     assert len(tool_uses) == 1
     assert tool_uses[0].tool_name == "tool_call"
+
+
+# --- tool time ---------------------------------------------------------------
+
+
+_TIMINGS = {"source": "message_timestamps", "available": True}
+
+
+def test_hermes_modern_sequential_rounds_populate_turn_and_total_tool_time(
+    monkeypatch, tmp_path
+) -> None:
+    export = {
+        "source": "oneshot",
+        "timings": _TIMINGS,
+        "messages": [
+            {"role": "user", "content": "Run two steps.", "timestamp": 1000.0},
+            {
+                "role": "assistant",
+                "content": "",
+                "timestamp": 1002.0,
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "function": {
+                            "name": "terminal",
+                            "arguments": '{"command": "ls"}',
+                        },
+                    }
+                ],
+            },
+            {
+                "role": "tool",
+                "tool_name": "terminal",
+                "tool_call_id": "call_1",
+                "content": "a.txt",
+                "timestamp": 1003.25,
+            },
+            {
+                "role": "assistant",
+                "content": "",
+                "timestamp": 1006.0,
+                "tool_calls": [
+                    {
+                        "id": "call_2",
+                        "function": {
+                            "name": "read_file",
+                            "arguments": '{"path": "a.txt"}',
+                        },
+                    }
+                ],
+            },
+            {
+                "role": "tool",
+                "tool_name": "read_file",
+                "tool_call_id": "call_2",
+                "content": "hello",
+                "timestamp": 1006.5,
+            },
+            {"role": "assistant", "content": "Done.", "timestamp": 1008.0},
+        ],
+    }
+
+    result = _run_hermes_export(monkeypatch, tmp_path, export)
+
+    tool_uses = [t for t in result.transcript if t.role == "tool_use"]
+    assert [t.duration_seconds for t in tool_uses] == [
+        pytest.approx(1.25),
+        pytest.approx(0.5),
+    ]
+    assert result.tool_seconds == pytest.approx(1.75)
+
+
+def test_hermes_parallel_round_merges_span_without_per_turn_durations(
+    monkeypatch, tmp_path
+) -> None:
+    export = {
+        "source": "oneshot",
+        "timings": _TIMINGS,
+        "messages": [
+            {"role": "user", "content": "Check both.", "timestamp": 2000.0},
+            {
+                "role": "assistant",
+                "content": "",
+                "timestamp": 2001.0,
+                "tool_calls": [
+                    {
+                        "id": "call_a",
+                        "function": {
+                            "name": "terminal",
+                            "arguments": '{"command": "a"}',
+                        },
+                    },
+                    {
+                        "id": "call_b",
+                        "function": {
+                            "name": "terminal",
+                            "arguments": '{"command": "b"}',
+                        },
+                    },
+                ],
+            },
+            {
+                "role": "tool",
+                "tool_name": "terminal",
+                "tool_call_id": "call_a",
+                "content": "A",
+                "timestamp": 2002.2,
+            },
+            {
+                "role": "tool",
+                "tool_name": "terminal",
+                "tool_call_id": "call_b",
+                "content": "B",
+                "timestamp": 2004.5,
+            },
+            {"role": "assistant", "content": "Both done.", "timestamp": 2006.0},
+        ],
+    }
+
+    result = _run_hermes_export(monkeypatch, tmp_path, export)
+
+    tool_uses = [t for t in result.transcript if t.role == "tool_use"]
+    assert len(tool_uses) == 2
+    assert [t.duration_seconds for t in tool_uses] == [None, None]
+    assert result.tool_seconds == pytest.approx(3.5)
+
+
+def test_hermes_times_single_and_multi_entry_deferred_tool_call_wrappers(
+    monkeypatch, tmp_path
+) -> None:
+    export = {
+        "source": "oneshot",
+        "timings": _TIMINGS,
+        "messages": [
+            {"role": "user", "content": "Call MCP tools.", "timestamp": 3000.0},
+            {
+                "role": "assistant",
+                "content": "",
+                "timestamp": 3001.0,
+                "tool_calls": [
+                    {
+                        "function": {
+                            "name": "tool_call",
+                            "arguments": json.dumps(
+                                {
+                                    "calls": [
+                                        {
+                                            "name": "mcp__echo__one",
+                                            "arguments": {},
+                                        }
+                                    ]
+                                }
+                            ),
+                        }
+                    }
+                ],
+            },
+            {
+                "role": "tool",
+                "tool_name": "mcp__echo__one",
+                "content": "1",
+                "timestamp": 3002.2,
+            },
+            {
+                "role": "assistant",
+                "content": "",
+                "timestamp": 3005.0,
+                "tool_calls": [
+                    {
+                        "function": {
+                            "name": "tool_call",
+                            "arguments": json.dumps(
+                                {
+                                    "calls": [
+                                        {"name": "mcp__echo__two", "arguments": {}},
+                                        {"name": "mcp__echo__three", "arguments": {}},
+                                    ]
+                                }
+                            ),
+                        }
+                    }
+                ],
+            },
+            {
+                "role": "tool",
+                "tool_name": "mcp__echo__two",
+                "content": "2",
+                "timestamp": 3006.0,
+            },
+            {
+                "role": "tool",
+                "tool_name": "mcp__echo__three",
+                "content": "3",
+                "timestamp": 3007.5,
+            },
+            # Also exercises closing an open round at end-of-messages.
+        ],
+    }
+
+    result = _run_hermes_export(monkeypatch, tmp_path, export)
+
+    tool_uses = [t for t in result.transcript if t.role == "tool_use"]
+    assert [t.tool_name for t in tool_uses] == [
+        "mcp__echo__one",
+        "mcp__echo__two",
+        "mcp__echo__three",
+    ]
+    assert [t.duration_seconds for t in tool_uses] == [
+        pytest.approx(1.2),
+        None,
+        None,
+    ]
+    assert result.tool_seconds == pytest.approx(1.2 + 2.5)
+
+
+def test_hermes_modern_zero_tool_run_and_edge_cases(monkeypatch, tmp_path) -> None:
+    zero_export = {
+        "source": "oneshot",
+        "timings": _TIMINGS,
+        "messages": [
+            {"role": "user", "content": "Hi", "timestamp": 4000.0},
+            {"role": "assistant", "content": "Hello!", "timestamp": 4001.0},
+        ],
+    }
+    assert (
+        _run_hermes_export(monkeypatch, tmp_path / "zero", zero_export).tool_seconds
+        == 0.0
+    )
+
+    # Zero-duration timed tool call records 0.0 rather than None.
+    instant_export = {
+        "source": "oneshot",
+        "timings": _TIMINGS,
+        "messages": [
+            {
+                "role": "assistant",
+                "content": "",
+                "timestamp": 4010.0,
+                "tool_calls": [{"function": {"name": "terminal", "arguments": "{}"}}],
+            },
+            {
+                "role": "tool",
+                "tool_name": "terminal",
+                "content": "ok",
+                "timestamp": 4010.0,
+            },
+        ],
+    }
+    instant_res = _run_hermes_export(monkeypatch, tmp_path / "instant", instant_export)
+    assert instant_res.tool_seconds == 0.0
+    assert instant_res.transcript[0].duration_seconds == 0.0
+
+    # Tool calls without valid timestamps stay None (never falsely 0.0).
+    missing_ts_export = {
+        "source": "oneshot",
+        "timings": _TIMINGS,
+        "messages": [
+            {
+                "role": "assistant",
+                "content": "",
+                "timestamp": True,
+                "tool_calls": [{"function": {"name": "terminal", "arguments": "{}"}}],
+            },
+            {
+                "role": "tool",
+                "tool_name": "terminal",
+                "content": "ok",
+                "timestamp": 4020.0,
+            },
+        ],
+    }
+    missing_res = _run_hermes_export(monkeypatch, tmp_path / "badts", missing_ts_export)
+    assert missing_res.tool_seconds is None
+    assert missing_res.transcript[0].duration_seconds is None
+
+    # Inverted timestamps (clock went backwards) are ignored rather than negative.
+    inverted_export = {
+        "source": "oneshot",
+        "timings": _TIMINGS,
+        "messages": [
+            {
+                "role": "assistant",
+                "content": "",
+                "timestamp": 4050.0,
+                "tool_calls": [{"function": {"name": "terminal", "arguments": "{}"}}],
+            },
+            {
+                "role": "tool",
+                "tool_name": "terminal",
+                "content": "ok",
+                "timestamp": 4049.0,
+            },
+        ],
+    }
+    inverted_res = _run_hermes_export(
+        monkeypatch, tmp_path / "inverted", inverted_export
+    )
+    assert inverted_res.tool_seconds is None
+    assert inverted_res.transcript[0].duration_seconds is None
+
+
+@pytest.mark.parametrize(
+    "timings_field",
+    [
+        pytest.param(None, id="missing-timings"),
+        pytest.param(
+            {"source": "message_timestamps", "available": False}, id="unavailable"
+        ),
+        pytest.param({"available": 1}, id="non-bool-true"),
+    ],
+)
+def test_hermes_legacy_export_leaves_tool_seconds_none_despite_timestamps(
+    monkeypatch, tmp_path, timings_field
+) -> None:
+    # Legacy Hermes batch-flushed messages milliseconds apart at turn end, so
+    # timestamps must be ignored unless timings.available is literally True.
+    export: dict[str, object] = {
+        "source": "oneshot",
+        "messages": [
+            {"role": "user", "content": "Run ls.", "timestamp": 5000.0},
+            {
+                "role": "assistant",
+                "content": "",
+                "timestamp": 5001.0,
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "function": {
+                            "name": "terminal",
+                            "arguments": '{"command": "ls"}',
+                        },
+                    }
+                ],
+            },
+            {
+                "role": "tool",
+                "tool_name": "terminal",
+                "tool_call_id": "call_1",
+                "content": "a.txt",
+                "timestamp": 5001.005,
+            },
+            {"role": "assistant", "content": "a.txt", "timestamp": 5001.01},
+        ],
+    }
+    if timings_field is not None:
+        export["timings"] = timings_field
+
+    result = _run_hermes_export(monkeypatch, tmp_path, export)
+
+    assert result.tool_seconds is None
+    assert all(t.duration_seconds is None for t in result.transcript)
+
+
+def test_hermes_timeout_recovery_keeps_completed_tool_rounds_when_timings_available(
+    monkeypatch, tmp_path
+) -> None:
+    home = _fake_home(tmp_path)
+    iso = tmp_path / "iso"
+    iso.mkdir()
+    _install(monkeypatch, home, lambda cmd, **_kw: _version(cmd))
+    recovered = {
+        "timings": _TIMINGS,
+        "messages": [
+            {"role": "user", "content": "Run then hang.", "timestamp": 6000.0},
+            {
+                "role": "assistant",
+                "content": "",
+                "timestamp": 6001.0,
+                "tool_calls": [
+                    {"function": {"name": "terminal", "arguments": '{"command": "ok"}'}}
+                ],
+            },
+            {
+                "role": "tool",
+                "tool_name": "terminal",
+                "content": "ok",
+                "timestamp": 6002.4,
+            },
+            # Second tool call hung before any role=="tool" result persisted.
+            {
+                "role": "assistant",
+                "content": "",
+                "timestamp": 6003.0,
+                "tool_calls": [
+                    {
+                        "function": {
+                            "name": "terminal",
+                            "arguments": '{"command": "sleep 999"}',
+                        }
+                    }
+                ],
+            },
+        ],
+    }
+
+    def fake_execute(self, cmd, *, env, cwd, timeout, stdin):
+        if cmd[0] == "/bin/sh":
+            return ProcessResult("", "", 124, timed_out=True)
+        return ProcessResult(json.dumps(recovered), "", 0, timed_out=False)
+
+    monkeypatch.setattr(HermesHarness, "_execute", fake_execute)
+
+    result = HermesHarness().run(
+        run_context(prompt="Run then hang.", timeout=30, isolated_home=str(iso))
+    )
+
+    assert result.timed_out is True
+    tool_uses = [t for t in result.transcript if t.role == "tool_use"]
+    assert [t.duration_seconds for t in tool_uses] == [pytest.approx(1.4), None]
+    assert result.tool_seconds == pytest.approx(1.4)

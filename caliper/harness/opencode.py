@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import os
 import re
 import secrets
@@ -267,7 +268,18 @@ class OpenCodeHarness(CliHarness):
         srvs = sorted(servers, key=len, reverse=True)
         ordered = [(s, re.sub(r"[^a-zA-Z0-9_-]", "_", s) + "_") for s in srvs]
         session_id: str | None = None
-        for ev in stream_events(proc.stdout):
+        seen_parts: set[str] = set()
+        intervals: list[tuple[float, float]] = []
+        seen_tool = False
+        saw_ts = proc.stdout_lines is not None
+        events = (
+            base.timed_stream_events(proc)
+            if proc.stdout_lines is not None
+            else ((None, ev) for ev in stream_events(proc.stdout))
+        )
+        for _, ev in events:
+            if _finite_num(ev.get("timestamp")) is not None:
+                saw_ts = True
             etype = ev.get("type")
             part = raw if isinstance(raw := ev.get("part"), dict) else {}
             if (
@@ -285,6 +297,7 @@ class OpenCodeHarness(CliHarness):
                 if text := t.strip():
                     report.say(text)
             elif etype == "tool_use":
+                seen_tool = True
                 tool = part.get("tool")
                 if isinstance(tool, str):
                     for srv, pfx in ordered:
@@ -294,9 +307,31 @@ class OpenCodeHarness(CliHarness):
                 st = raw_s if isinstance(raw_s := part.get("state"), dict) else {}
                 raw_out = st.get("output")
                 out = raw_out if isinstance(raw_out, str) else st.get("error")
-                report.tool(tool, st.get("input"), out)
+                # SessionCompaction.prune re-emits completed parts; dedupe intervals.
+                key = _part_key(part)
+                duplicate = key is not None and key in seen_parts
+                dur: float | None = None
+                if isinstance(tm := st.get("time"), dict):
+                    start_ms = _finite_num(tm.get("start"))
+                    end_ms = _finite_num(tm.get("end"))
+                    if (
+                        start_ms is not None
+                        and end_ms is not None
+                        and end_ms >= start_ms
+                    ):
+                        span_dur = base.valid_seconds((end_ms - start_ms) / 1000.0)
+                        if not duplicate and span_dur is not None:
+                            dur = span_dur
+                            intervals.append((start_ms / 1000.0, end_ms / 1000.0))
+                            if key is not None:
+                                seen_parts.add(key)
+                report.tool(tool, st.get("input"), out, duration_seconds=dur)
             elif etype == "step_finish" and isinstance(tok := part.get("tokens"), dict):
                 usages.append(tok)
+        if intervals:
+            report.read_tool_seconds = partial(base.merge_intervals, intervals)
+        elif not seen_tool and saw_ts and bool(report.transcript):
+            report.read_tool_seconds = lambda: 0.0
         if usages:
             # input is non-cached; fold reasoning back into output_tokens.
             keys = ("input", ("output", "reasoning"))
@@ -315,6 +350,23 @@ class OpenCodeHarness(CliHarness):
         return report
 
     _read_prompt = _read
+
+
+def _finite_num(val: object) -> float | None:
+    if (
+        isinstance(val, (int, float))
+        and not isinstance(val, bool)
+        and math.isfinite(val)
+    ):
+        return float(val)
+    return None
+
+
+def _part_key(part: dict) -> str | None:
+    for key in ("id", "callID"):
+        if isinstance(val := part.get(key), str) and val:
+            return val
+    return None
 
 
 def _db_model(db: Path, *, session_id: str | None = None) -> str | None:

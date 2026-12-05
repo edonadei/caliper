@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import os
 import re
 import shutil
@@ -293,18 +294,65 @@ def _normalize_mcp_name(name: str, prefixes: list[tuple[str, str]]) -> str:
     return name
 
 
+def _epoch(msg: dict) -> float | None:
+    ts = msg.get("timestamp")
+    if isinstance(ts, (int, float)) and not isinstance(ts, bool) and math.isfinite(ts):
+        return float(ts)
+    return None
+
+
 def _read_turns(
     record: dict, report: base.AgentReport, servers: Iterable[str] = ()
 ) -> bool:
     prefixes = _mcp_name_prefixes(servers)
+    # Gate on modern incremental persistence; legacy exports batch-flush timestamps.
+    timings_available = (
+        isinstance(timings := record.get("timings"), dict)
+        and timings.get("available") is True
+    )
+    intervals: list[tuple[float, float]] = []
+    seen_tool = False
+    round_start: float | None = None
+    round_turns: list[ConversationTurn] = []
+    round_ends: list[float] = []
+
+    def close_round() -> None:
+        nonlocal round_start
+        if round_start is not None and round_ends:
+            hi = max(round_ends)
+            if hi >= round_start:
+                span_dur = base.valid_seconds(hi - round_start)
+                if span_dur is not None:
+                    intervals.append((round_start, hi))
+                    if len(round_turns) == 1 and len(round_ends) == 1:
+                        round_turns[0].duration_seconds = span_dur
+        round_start = None
+        round_turns.clear()
+        round_ends.clear()
+
     for msg in record.get("messages", []):
         if not isinstance(msg, dict):
             continue
         role = msg.get("role")
         text = msg["content"] if isinstance(msg.get("content"), str) else ""
+        if role == "tool":
+            tname = msg.get("tool_name")
+            if isinstance(tname, str):
+                tname = _normalize_mcp_name(tname, prefixes)
+            report.tool_result(text, tname)
+            if (
+                timings_available
+                and round_turns
+                and (end_ts := _epoch(msg)) is not None
+            ):
+                round_ends.append(end_ts)
+            continue
+        if timings_available:
+            close_round()
         if role == "assistant":
             if text.strip():
                 report.say(text)
+            turns: list[ConversationTurn] = []
             for call in msg.get("tool_calls") or ():
                 if not isinstance(call, dict) or not isinstance(
                     fn := call.get("function"), dict
@@ -316,14 +364,22 @@ def _read_turns(
                 # Unwrap Hermes' deferred `tool_call` bridge (cf. docs/adr/0043).
                 unwrapped = _unwrap_tool_call(args) if name == "tool_call" else []
                 for tool_name, tool_args in unwrapped or [(name, args)]:
-                    report.tool(_normalize_mcp_name(tool_name, prefixes), tool_args)
-        elif role == "tool":
-            tname = msg.get("tool_name")
-            if isinstance(tname, str):
-                tname = _normalize_mcp_name(tname, prefixes)
-            report.tool_result(text, tname)
+                    turns.append(
+                        report.tool(_normalize_mcp_name(tool_name, prefixes), tool_args)
+                    )
+            if turns:
+                seen_tool = True
+                if timings_available:
+                    round_start = _epoch(msg)
+                    round_turns.extend(turns)
         elif role == "user" and text.strip():
             report.transcript.append(ConversationTurn("user", text))
+    if timings_available:
+        close_round()
+        if intervals:
+            report.read_tool_seconds = partial(base.merge_intervals, intervals)
+        elif not seen_tool and bool(report.transcript):
+            report.read_tool_seconds = lambda: 0.0
     return bool(report.transcript)
 
 
