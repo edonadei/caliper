@@ -1,7 +1,5 @@
 """Engine resolution from ``--model`` / ``--judge-model`` (docs/adr/0004, docs/adr/0034)."""
 
-from __future__ import annotations
-
 from dataclasses import dataclass
 
 from caliper.backends import BACKENDS, DEFAULT_BACKEND, VALID_BACKENDS
@@ -33,92 +31,51 @@ class Engine:
 
 def resolve_engine(model: str | None, judge_model: str | None) -> Engine:
     """Parse ``--model`` and ``--judge-model``, rejecting unknown backends or efforts."""
-    backend, model_name, effort = parse_target(model) if model else (None, None, None)
+    backend, m_name, effort = parse_target(model) if model else (None, None, None)
     backend = backend or DEFAULT_BACKEND
     if judge_model:
-        j_backend, j_model, j_effort = parse_target(judge_model)
-        j_backend = j_backend or DEFAULT_BACKEND
+        j_back, j_mod, j_eff = parse_target(judge_model)
+        j_back = j_back or DEFAULT_BACKEND
     else:
-        j_backend, j_model, j_effort = backend, None, None
-    for flag, chosen, chosen_model, chosen_effort in (
-        ("--model", backend, model_name, effort),
-        ("--judge-model", j_backend, j_model, j_effort),
+        j_back, j_mod, j_eff = backend, None, None
+    for flag, chosen, chosen_m, chosen_e in (
+        ("--model", backend, m_name, effort),
+        ("--judge-model", j_back, j_mod, j_eff),
     ):
         if chosen not in VALID_BACKENDS:
             known = ", ".join(sorted(VALID_BACKENDS))
-            msg = (
-                f"Unknown backend {chosen!r} in {flag}.\n\nKnown backends: {known}.\n"
-                f"Pass {flag} <backend>[:<model>], e.g. {flag} codex:gpt-5-codex, "
-                f"or a bare model name for the default {DEFAULT_BACKEND} backend."
-            )
+            msg = f"Unknown backend {chosen!r} in {flag}.\n\nKnown backends: {known}.\nPass {flag} <backend>[:<model>], e.g. {flag} codex:gpt-5-codex, or a bare model name for the default {DEFAULT_BACKEND} backend."
             raise CannotRun(msg, title="Unknown backend")
-        _check_effort(flag, chosen, chosen_model, chosen_effort)
-    return Engine(
-        backend,
-        model_name,
-        j_backend,
-        j_model,
-        judge_model is not None,
-        effort,
-        j_effort,
-    )
-
-
-def _check_effort(
-    flag: str, backend: str, model: str | None, effort: str | None
-) -> None:
-    """Validate effort levels and reject pi's unrecorded ``<model>:<level>`` suffix."""
-    levels = BACKENDS[backend].effort_levels
-    if levels is None:
-        return
-    if effort is not None and effort not in levels:
-        ordered = ", ".join(
-            sorted(
-                levels,
-                key=lambda level: (
-                    _EFFORTS.index(level) if level in _EFFORTS else 99,
-                    level,
-                ),
-            )
-        )
-        msg = (
-            f"{backend} has no effort level {effort!r} (in {flag}).\n\n"
-            f"{backend} accepts: {ordered}.\n"
-            f"Pass {flag} {backend}[:<model>]@<level>, or leave @<level> off for the CLI's default."
-        )
-        raise CannotRun(msg, title="Unknown effort")
-    if backend == "pi" and model:
-        head, _, suffix = model.rpartition(":")
-        if head and suffix in levels:
-            msg = (
-                f"{flag} pi:{model} names pi's thinking level as a model suffix, "
-                f"which the run would not record.\n\nPass {flag} pi:{head}@{suffix} instead."
-            )
-            raise CannotRun(msg, title="Effort as a model suffix")
+        if (levels := BACKENDS[chosen].effort_levels) is None:
+            continue
+        if chosen_e is not None and chosen_e not in levels:
+            rank = {lv: i for i, lv in enumerate(_EFFORTS)}
+            ordered = ", ".join(sorted(levels, key=lambda lv: (rank.get(lv, 99), lv)))
+            msg = f"{chosen} has no effort level {chosen_e!r} (in {flag}).\n\n{chosen} accepts: {ordered}.\nPass {flag} {chosen}[:<model>]@<level>, or leave @<level> off for the CLI's default."
+            raise CannotRun(msg, title="Unknown effort")
+        if chosen == "pi" and chosen_m:
+            head, _, suffix = chosen_m.rpartition(":")
+            if head and suffix in levels:
+                msg = f"{flag} pi:{chosen_m} names pi's thinking level as a model suffix, which the run would not record.\n\nPass {flag} pi:{head}@{suffix} instead."
+                raise CannotRun(msg, title="Effort as a model suffix")
+    named = judge_model is not None
+    return Engine(backend, m_name, j_back, j_mod, named, effort, j_eff)
 
 
 def check_judge_cli(engine: Engine, spec: EvalSpec) -> None:
     """Refuse an ``expect:`` spec before any attempt when its judge CLI is missing."""
-    if not any(task.expect for task in spec.tasks):
+    if not any(t.expect for t in spec.tasks):
         return
     if not get_harness(engine.judge_backend, engine.judge_model).prompt_cli_missing():
         return
-    judge = engine.judge_backend
+    j = engine.judge_backend
     if not engine.judge_named:
-        head = (
-            f"The {judge} CLI isn't installed. It would run the agent (--model) and, "
-            "with no --judge-model, grade the `expect:` checks too."
-        )
+        head = f"The {j} CLI isn't installed. It would run the agent (--model) and, with no --judge-model, grade the `expect:` checks too."
         way = "pick an installed one with --model"
     else:
-        head = (
-            f"--judge-model {judge} asks {judge} to grade the `expect:` checks, "
-            f"but the {judge} CLI isn't installed."
-        )
-        way = (
-            "point --judge-model at an installed backend"
-            if judge == engine.backend
-            else f"remove --judge-model and {engine.backend} (your --model) will grade too"
-        )
-    msg = f"{head}\n\nInstall and sign in to the {judge} CLI, or {way}."
+        head = f"--judge-model {j} asks {j} to grade the `expect:` checks, but the {j} CLI isn't installed."
+        way = f"remove --judge-model and {engine.backend} (your --model) will grade too"
+        if j == engine.backend:
+            way = "point --judge-model at an installed backend"
+    msg = f"{head}\n\nInstall and sign in to the {j} CLI, or {way}."
     raise CannotRun(msg, title="No judge")

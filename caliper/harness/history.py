@@ -24,10 +24,9 @@ class Session:
     cwd: str
     config_dir: Path
     now: datetime
-
-    @property
-    def timestamp(self) -> str:
-        return self.now.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+    timestamp: str
+    stamp: str
+    millis: int
 
 
 @dataclass(frozen=True)
@@ -57,52 +56,43 @@ class SessionFormat(ABC):
     call_prefix: str = "call_planted"
 
     @abstractmethod
-    def path(self, session: Session) -> Path: ...
+    def path(self, sess: Session) -> Path: ...
+    @abstractmethod
+    def user(self, text: str) -> list[dict]: ...
+    @abstractmethod
+    def skill(self, skill: PlantedSkill) -> list[dict]: ...
+    @abstractmethod
+    def assistant(
+        self, text: str | None, calls: list[tuple[str, PlantedShellCall]]
+    ) -> list[dict]: ...
+    @abstractmethod
+    def envelope(self, msg: dict, prev: dict | None, sess: Session) -> dict: ...
 
     def session_id(self, now: datetime) -> str:
         return str(uuid.uuid4())
 
-    def header(self, session: Session) -> dict | None:
+    def header(self, sess: Session) -> dict | None:
         return None
 
     def render(self, lines: list[dict]) -> str:
         return "".join(json.dumps(line) + "\n" for line in lines)
 
-    @abstractmethod
-    def user(self, text: str) -> list[dict]: ...
-
-    @abstractmethod
-    def skill(self, skill: PlantedSkill) -> list[dict]: ...
-
-    @abstractmethod
-    def assistant(
-        self, text: str | None, calls: list[tuple[str, PlantedShellCall]]
-    ) -> list[dict]: ...
-
-    @abstractmethod
-    def envelope(
-        self, message: dict, previous: dict | None, session: Session
-    ) -> dict: ...
-
     def plant(
         self, ctx: RunContext, config_home: Path, skills_root: Path
     ) -> PlantedSession:
-        now = datetime.now(timezone.utc)
-        sess = Session(
-            self.session_id(now), os.path.realpath(ctx.workdir), config_home, now
-        )
+        now, cwd = datetime.now(timezone.utc), os.path.realpath(ctx.workdir)
+        ts = now.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+        stamp, ms = now.strftime("%Y-%m-%dT%H-%M-%S"), int(now.timestamp() * 1000)
+        sess = Session(self.session_id(now), cwd, config_home, now, ts, stamp, ms)
         msgs: list[dict] = []
-        for idx, turn in enumerate(ctx.history or []):
+        for idx, turn in enumerate(ctx.history or ()):
             if turn.user is None:
-                calls = [
-                    (f"{self.call_prefix}_{idx}_{i}", c)
-                    for i, c in enumerate(turn.shell)
-                ]
+                pfx = f"{self.call_prefix}_{idx}"
+                calls = [(f"{pfx}_{i}", c) for i, c in enumerate(turn.shell)]
                 msgs += self.assistant(turn.assistant, calls)
             elif cmd := declared_slash_command(turn, ctx.skill_refs):
-                msgs += self.skill(
-                    PlantedSkill(cmd[0], cmd[1], skills_root / cmd[0] / "SKILL.md")
-                )
+                md = skills_root / cmd[0] / "SKILL.md"
+                msgs += self.skill(PlantedSkill(cmd[0], cmd[1], md))
             else:
                 msgs += self.user(turn.user)
         lines: list[dict] = []

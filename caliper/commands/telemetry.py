@@ -5,10 +5,8 @@ import typer
 from caliper import telemetry
 from caliper.commands.diagnosis import CannotRun, fail
 
-app = typer.Typer(
-    help="Control anonymous CLI usage metrics (on by default; opt out here).",
-    no_args_is_help=True,
-)
+_HELP = "Control anonymous CLI usage metrics (on by default; opt out here)."
+app = typer.Typer(help=_HELP, no_args_is_help=True)
 
 
 @app.command()
@@ -21,13 +19,10 @@ def status() -> None:
         msg = "Collection disabled by CALIPER_TELEMETRY_DISABLED or DO_NOT_TRACK."
     elif pref is False:
         msg = "Collection disabled. Re-enable with: caliper telemetry enable"
-    elif pref is None and telemetry.in_ci():
-        msg = "Collection disabled in CI unless enabled explicitly."
     elif pref is None:
-        msg = (
-            "Collection starts after the next command, which shows a one-time "
-            "notice. Opt out with: caliper telemetry disable"
-        )
+        ci = "Collection disabled in CI unless enabled explicitly."
+        nxt = "Collection starts after the next command, which shows a one-time notice. Opt out with: caliper telemetry disable"
+        msg = ci if telemetry.in_ci() else nxt
     elif target is None:
         msg = "Collection inactive: no valid PostHog project is configured."
     else:
@@ -35,31 +30,24 @@ def status() -> None:
     typer.echo(msg)
 
 
-def _save(enabled: bool) -> None:
+def _set(enabled: bool, msg: str) -> None:
     try:
         telemetry.set_enabled(enabled)
     except (OSError, RuntimeError):
-        msg = (
-            "Cannot save telemetry preference in Caliper's config directory. "
-            "Set CALIPER_TELEMETRY_DISABLED=1 or DO_NOT_TRACK=1 to disable collection."
-        )
-        fail(CannotRun(msg))
+        err = "Cannot save telemetry preference in Caliper's config directory. Set CALIPER_TELEMETRY_DISABLED=1 or DO_NOT_TRACK=1 to disable collection."
+        fail(CannotRun(err))
+    typer.echo(msg)
 
 
 @app.command()
 def enable() -> None:
     """Share command, version, OS, backend, outcome and duration buckets."""
-    _save(True)
-    typer.echo(
-        "Enabled anonymous CLI usage metrics sent to PostHog.\n"
-        "Only command, Caliper version, OS family, backend, outcome and duration bucket are sent.\n"
-        "No prompts, outputs, paths, arguments, error text or installation ID are sent."
-    )
+    msg = "Enabled anonymous CLI usage metrics sent to PostHog.\nOnly command, Caliper version, OS family, backend, outcome and duration bucket are sent.\nNo prompts, outputs, paths, arguments, error text or installation ID are sent."
+    _set(True, msg)
     status()
 
 
 @app.command()
 def disable() -> None:
     """Opt out. No telemetry requests are made while disabled."""
-    _save(False)
-    typer.echo("Telemetry disabled.")
+    _set(False, "Telemetry disabled.")

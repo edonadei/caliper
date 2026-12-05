@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Literal
 
-from caliper import skillfetch, skills, workdir
+from caliper import skillfetch, skills
 from caliper.harness.base import HarnessBackend, HarnessConfigurationError, RunContext
 from caliper.harness.mcp import resolve_declared_paths
 from caliper.schema import spec as sp
+from caliper.workdir import AttemptWorkdir
 
 
 @dataclass(frozen=True)
@@ -39,36 +40,23 @@ def choose_user_customizations(
 
 @dataclass(frozen=True)
 class RunEnvironment:
-    skill_refs: list[skills.SkillRef]
+    base: RunContext
     ablated: list[str]
-    ablated_skills: list[str]
-    mcp_servers: dict[str, sp.McpServer] | None
-    user_customizations: bool
-    spec_skill_names: frozenset[str]
-    spec_mcp_names: frozenset[str]
-    extra_path: list[str]
-    forbidden_files: list[str]
-    timeout: int
+    ablated_skills: bool
     histories: dict[str, list[sp.PlantedTurn]]
 
-    def context(
-        self, task: sp.TaskSpec, attempt: int, workdir: workdir.AttemptWorkdir
-    ) -> RunContext:
-        return RunContext(
+    @property
+    def user_customizations(self) -> bool:
+        return self.base.user_customizations
+
+    def context(self, task: sp.TaskSpec, attempt: int, wd: AttemptWorkdir):
+        return replace(
+            self.base,
             task_id=task.id,
             attempt=attempt,
             prompt=task.prompt,
-            skill_refs=self.skill_refs,
-            model=None,
-            timeout=self.timeout,
-            isolated_home=workdir.home,
-            workdir=workdir.path,
-            extra_path=self.extra_path,
-            mcp_servers=self.mcp_servers,
-            user_customizations=self.user_customizations,
-            spec_mcp_names=self.spec_mcp_names,
-            spec_skill_names=self.spec_skill_names,
-            forbidden_files=self.forbidden_files,
+            isolated_home=wd.home,
+            workdir=wd.path,
             history=self.histories.get(task.id),
         )
 
@@ -87,30 +75,23 @@ def resolve_environment(
     fetcher: skillfetch.SkillFetcher | None = None,
     on_warning: Callable[[str], None] | None = None,
 ) -> RunEnvironment:
-    spec_dir, tasks = spec_path.resolve().parent, spec.tasks
+    sdir, forbid = spec_path.resolve().parent, spec.sandbox.forbidden_files
     refs = skills.resolve_skills(
-        list(spec.skills),
-        spec_path.parent,
-        fetcher=fetcher,
-        forbidden_files=spec.sandbox.forbidden_files,
+        spec.skills, spec_path.parent, fetcher=fetcher, forbidden_files=forbid
     )
-    skills.validate_activates(tasks, refs)
-    histories = {
-        t.id: h for t in tasks if (h := t.planted_history(spec_dir)) is not None
-    }
+    skills.validate_activates(spec.tasks, refs)
+    raw_hist = {t.id: t.planted_history(sdir) for t in spec.tasks}
+    histories = {k: v for k, v in raw_hist.items() if v is not None}
     if on_warning and histories:
-        planted = {t.name: histories[t.id] for t in tasks if t.id in histories}
+        planted = {t.name: histories[t.id] for t in spec.tasks if t.id in histories}
         for msg in skills.undeclared_slash_commands(planted, refs):
             on_warning(msg)
 
-    ablation = skills.apply_ablation(refs, list(ablate), mcp_servers=spec.mcp)
-    if ablation.mcp_servers and not harness.supports_mcp:
-        if hint := harness.mcp_unsupported_hint:
-            msg = f"does not support MCP.\n\n{hint}"
-        else:
-            msg = "does not support MCP yet (only 'claude-code' in this release)."
-        raise HarnessConfigurationError(f"Spec declares mcp:, '{harness.name}' {msg}")
-
+    kept, mcp_kept, ablated, cut_skills = skills.apply_ablation(refs, ablate, spec.mcp)
+    if mcp_kept and not harness.supports_mcp:
+        hint = harness.mcp_unsupported_hint
+        why = f".\n\n{hint}" if hint else " yet (only 'claude-code' in this release)."
+        raise HarnessConfigurationError(f"'{harness.name}' does not support MCP{why}")
     if histories and not harness.supports_history:
         hint = harness.history_unsupported_hint or (
             "Use 'claude-code', 'codex', 'pi', or 'opencode' "
@@ -123,17 +104,21 @@ def resolve_environment(
         on_warning(f"User customizations have no effect on '{harness.name}'.")
 
     has_mcp = "mcp" in spec.model_fields_set
-    mcp = resolve_declared_paths(ablation.mcp_servers, spec_dir) if has_mcp else None
-    return RunEnvironment(
-        ablation.skill_refs,
-        ablation.names,
-        ablation.skill_names,
-        mcp,
-        custom.load,
-        frozenset(ref.name for ref in refs),
-        frozenset(spec.mcp),
-        [str((spec_dir / p).resolve()) for p in spec.sandbox.extra_path],
-        list(spec.sandbox.forbidden_files),
-        timeout,
-        histories,
+    mcp = resolve_declared_paths(mcp_kept, sdir) if has_mcp else None
+    base = RunContext(
+        task_id="",
+        attempt=0,
+        prompt="",
+        skill_refs=kept,
+        model=None,
+        timeout=timeout,
+        isolated_home="",
+        workdir="",
+        extra_path=[str((sdir / p).resolve()) for p in spec.sandbox.extra_path],
+        forbidden_files=forbid,
+        mcp_servers=mcp,
+        user_customizations=custom.load,
+        spec_mcp_names=frozenset(spec.mcp),
+        spec_skill_names=frozenset(ref.name for ref in refs),
     )
+    return RunEnvironment(base, ablated, cut_skills, histories)

@@ -7,11 +7,11 @@ import shutil
 import subprocess
 import sys
 import uuid
+from functools import partial
 from pathlib import Path
 
 from caliper.harness import base, history, refusal
-from caliper.harness.base import CliHarness, ConversationTurn, stream_events
-from caliper.schema.results import TokenUsage
+from caliper.harness.base import CliHarness, stream_events
 from caliper.schema.spec import PlantedShellCall
 
 _PROVIDER_DIAGNOSIS = (
@@ -21,15 +21,62 @@ _PROVIDER_DIAGNOSIS = (
     "pi defaults to `google`; pass `--model pi:<model>` for an authenticated provider "
     "or configure pi's default provider directly, then rerun caliper."
 )
+_ENV_TOKEN = re.compile(r"\$(?:([$!])|\{([^}]*)\}|([A-Za-z_][A-Za-z0-9_]*))")
+_NO_USAGE = {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 0}
+_PI_BASE = {"role": "assistant", "api": "caliper", "provider": "caliper"}
+
+
+class _PiSession(history.SessionFormat):
+    """Pi JSONL session format (v3) for planted history resume."""
+
+    def path(self, sess: history.Session) -> Path:
+        return sess.config_dir / "sessions" / f"{sess.stamp}_{sess.id}.jsonl"
+
+    def header(self, sess: history.Session) -> dict:
+        meta = {"type": "session", "version": 3, "id": sess.id}
+        return {**meta, "timestamp": sess.timestamp, "cwd": sess.cwd}
+
+    def user(self, text: str) -> list[dict]:
+        return [{"role": "user", "content": [{"type": "text", "text": text}]}]
+
+    def skill(self, skill: history.PlantedSkill) -> list[dict]:
+        block = (
+            f'<skill name="{skill.name}" location="{skill.skill_md}">\n'
+            f"References are relative to {skill.skill_md.parent}.\n\n{skill.body}\n</skill>"
+        )
+        return self.user(f"{block}\n\n{skill.args}" if skill.args else block)
+
+    def assistant(
+        self, text: str | None, calls: list[tuple[str, PlantedShellCall]]
+    ) -> list[dict]:
+        content: list[dict] = [{"type": "text", "text": text}] if text else []
+        results: list[dict] = []
+        for cid, call in calls:
+            cmd = {"command": call.run}
+            content.append(
+                {"type": "toolCall", "id": cid, "name": "bash", "arguments": cmd}
+            )
+            out = [{"type": "text", "text": call.output}]
+            res = {"role": "toolResult", "toolCallId": cid, "toolName": "bash"}
+            results.append({**res, "content": out, "isError": False})
+        stop = "toolUse" if calls else "stop"
+        meta = {**_PI_BASE, "model": "planted", "usage": _NO_USAGE}
+        return [{**meta, "content": content, "stopReason": stop}, *results]
+
+    def envelope(self, msg: dict, prev: dict | None, sess: history.Session) -> dict:
+        parent = prev["id"] if prev else None
+        head = {"type": "message", "id": uuid.uuid4().hex[:8], "parentId": parent}
+        body = {**msg, "timestamp": sess.millis}
+        return {**head, "timestamp": sess.timestamp, "message": body}
+
+
+PI_SESSION = _PiSession()
 
 
 class PiHarness(CliHarness):
     """CLI-subprocess backend for the `pi` coding agent (docs/adr/0013)."""
 
-    def __init__(self, model: str | None = None, effort: str | None = None) -> None:
-        self._model = model
-        self._effort = effort
-
+    name = "pi"
     # Permanent by design (docs/adr/0010); supports_mcp stays False.
     mcp_unsupported_hint = (
         "The pi agent has no MCP support, and this is by design. Wrap the capability "
@@ -40,79 +87,23 @@ class PiHarness(CliHarness):
     cli_path_env_var = "PI_CLI_PATH"
     config_home_env = "PI_CODING_AGENT_DIR"
     config_home = ".pi/agent"
+    # Copied verbatim; models.json credentials resolve on host in _prepare (docs/adr/0040).
+    seed_names = ("auth.json", "settings.json", "models.json")
+    session_format = PI_SESSION
     cli_unavailable_message = (
         "pi CLI is not available for the `pi` backend.\n\n"
         "Install `@earendil-works/pi-coding-agent` (`npm install -g "
         "@earendil-works/pi-coding-agent`) and authenticate, or set `PI_CLI_PATH`, "
         "then rerun caliper."
     )
-
-    @property
-    def name(self) -> str:
-        return "pi"
-
-    def seed_files(self, ctx: base.RunContext) -> list[Path]:
-        # Copied verbatim; models.json credentials resolve on host in _prepare (docs/adr/0040).
-        home = self.attempt_config_home(ctx)
-        return [home / name for name in ("auth.json", "settings.json", "models.json")]
-
-    @property
-    def session_format(self) -> history.SessionFormat:
-        return PI_SESSION
-
-    def _argv(
-        self, cli: str, prompt: str, model: str | None, session: list[str]
-    ) -> list[str]:
-        cmd = [cli, "--print", "--mode", "json", *session, "--approve"]
-        if model:
-            cmd += ["--model", model]
-        if self._effort:
-            cmd += ["--thinking", self._effort]
-        return [*cmd, "--", prompt]
-
-    def _command(
-        self, ctx: base.RunContext, planted: history.PlantedSession | None
-    ) -> tuple[list[str], str | None, None]:
-        session = ["--session", str(planted.path)] if planted else ["--no-session"]
-        cmd = self._argv(self.cli_path() or "pi", ctx.prompt, ctx.model, session)
-        return cmd, None, None
-
-    def _prepare(self, ctx: base.RunContext) -> None:
-        _resolve_credentials(self.attempt_config_home(ctx) / "models.json")
-
-    def _environment(self, ctx: base.RunContext) -> dict[str, str]:
-        return self._isolated_env(ctx)
-
-    def _read(self, proc: base.ProcessResult, ctx: base.RunContext) -> base.AgentReport:
-        return _read_stream(proc.stdout)
-
-    def _prompt_command(self, prompt: str, model: str | None) -> base.PromptCall:
-        if not (pi := self.cli_path()):
-            raise base.HarnessConfigurationError("pi CLI not found")
-        return base.PromptCall(self._argv(pi, prompt, model, ["--no-session"]))
-
-    def _read_prompt(self, proc: base.ProcessResult) -> base.AgentReport:
-        return _read_stream(proc.stdout)
-
     config_signals = (
         refusal.ConfigSignal(
-            (
-                "no api key",
-                "no credentials",
-                "missing api key",
-                "set an api key",
-                "no provider",
-                "unknown provider",
-            ),
+            r"(?:no|missing|set an) api key|no credentials|(?:no|unknown) provider"
+            r"|provider.*api key|api key.*provider",
             _PROVIDER_DIAGNOSIS,
         ),
         refusal.ConfigSignal(
-            (
-                *refusal.AUTH_MARKERS,
-                "oauth refresh failed",
-                "invalid_grant",
-                "refresh token",
-            ),
+            rf"{refusal.AUTH_MARKERS}|oauth refresh failed|invalid_grant|refresh token",
             "pi cannot run with the current authentication configuration.\n\n"
             "Caliper reuses credentials from `$PI_CODING_AGENT_DIR` (else `~/.pi/agent`). "
             "The pi CLI returned:\n  {text}\n\nAuthenticate pi (`pi` then `/login`, or "
@@ -120,82 +111,73 @@ class PiHarness(CliHarness):
             login=True,
         ),
     )
+    model_error = (
+        r"^Error: Model [^\n]*not found[^\n]*",
+        "pi cannot run the requested model.",
+        "Run `pi --list-models` and pass `--model pi:<model>`, then retry.",
+    )
 
-    def _diagnose(
-        self, proc: base.ProcessResult, report: base.AgentReport, cli_text: str
-    ) -> str | None:
-        lowered = cli_text.lower()
-        if "provider" in lowered and "api key" in lowered:
-            return _PROVIDER_DIAGNOSIS.replace("{text}", cli_text)
-        if proc.returncode == 0:
-            return None
-        for line in cli_text.splitlines():
-            if line.startswith("Error: Model ") and "not found" in line:
-                return (
-                    "pi cannot run the requested model.\n\n"
-                    f"Caliper ran {{cli}}, which returned:\n  {line.strip()}\n\n"
-                    "Run `pi --list-models` and pass `--model pi:<model>`, then retry."
+    def _argv(
+        self, cli: str, prompt: str, model: str | None, sess: list[str]
+    ) -> list[str]:
+        head = [cli, "--print", "--mode", "json", *sess, "--approve"]
+        return [*head, *self._model_flags(model, "--thinking"), "--", prompt]
+
+    def _command(
+        self, ctx: base.RunContext, planted: history.PlantedSession | None
+    ) -> base.CommandSpec:
+        session = ["--session", str(planted.path)] if planted else ["--no-session"]
+        return self._argv(self._cli(), ctx.prompt, ctx.model, session), None, None
+
+    def _prepare(self, ctx: base.RunContext) -> None:
+        _resolve_credentials(self.attempt_config_home(ctx) / "models.json")
+
+    def _prompt_command(self, prompt: str, model: str | None) -> base.PromptCall:
+        argv = self._argv(self._cli(required=True), prompt, model, ["--no-session"])
+        return base.PromptCall(argv)
+
+    def _read(
+        self, proc: base.ProcessResult, ctx: base.RunContext | None = None
+    ) -> base.AgentReport:
+        report, usages = base.AgentReport(), []
+        for ev in stream_events(proc.stdout):
+            etype = ev.get("type")
+            if etype == "tool_execution_start":
+                report.tool(ev.get("toolName"), ev.get("args"))
+            elif etype == "tool_execution_end":
+                res = ev.get("result")
+                out = (
+                    _flatten_text(res.get("content")) if isinstance(res, dict) else res
                 )
-        return None
+                report.tool_result(out)
+            elif etype == "message_end" and isinstance(msg := ev.get("message"), dict):
+                if msg.get("role") != "assistant":
+                    continue
+                if isinstance(usage := msg.get("usage"), dict):
+                    usages.append(usage)
+                if isinstance(lvl := msg.get("thinkingLevel"), str) and lvl:
+                    report.resolved_effort = lvl
+                err = msg.get("errorMessage")
+                if msg.get("stopReason") == "error" and isinstance(err, str):
+                    report.cli_errors.append(err.split("; stack=", 1)[0].strip())
+                if text := _flatten_text(msg.get("content")):
+                    report.say(text)
+        if usages:
+            # pi's input is non-cached; cacheRead/cacheWrite are disjoint.
+            keys, cache = ("input", "output"), ("cacheRead", "cacheWrite")
+            report.read_usage = partial(base.sum_usage, usages, keys, cache)
+        return report
+
+    _read_prompt = _read
 
 
 def _flatten_text(content: object) -> str:
     if isinstance(content, str):
         return content
-    if isinstance(content, list):
-        parts = [
-            blk.get("text", "")
-            for blk in content
-            if isinstance(blk, dict) and blk.get("type") == "text"
-        ]
-        return "".join(parts).strip()
-    return ""
-
-
-def _read_stream(stdout: str) -> base.AgentReport:
-    report = base.AgentReport()
-    transcript = report.transcript
-    usages: list[dict] = []
-    for event in stream_events(stdout):
-        etype = event.get("type")
-        if etype == "tool_execution_start":
-            name, args = event.get("toolName"), event.get("args")
-            tool_in = args if isinstance(args, dict) else None
-            transcript.append(
-                ConversationTurn("tool_use", f"[tool: {name}]", name, tool_in)
-            )
-        elif etype == "tool_execution_end":
-            res = event.get("result")
-            out = res if isinstance(res, str) else ""
-            if isinstance(res, dict):
-                out = _flatten_text(res.get("content"))
-            transcript.append(ConversationTurn("tool_result", out, tool_output=out))
-        elif etype == "message_end" and isinstance(msg := event.get("message"), dict):
-            if msg.get("role") != "assistant":
-                continue
-            if isinstance(usage := msg.get("usage"), dict):
-                usages.append(usage)
-            if isinstance(level := msg.get("thinkingLevel"), str) and level:
-                report.resolved_effort = level
-            if msg.get("stopReason") == "error" and isinstance(
-                err := msg.get("errorMessage"), str
-            ):
-                report.cli_errors.append(err.split("; stack=", 1)[0].strip())
-            if text := _flatten_text(msg.get("content")):
-                transcript.append(ConversationTurn("assistant", text))
-                report.final_output = text
-    if usages:
-        # pi's input is non-cached; cacheRead/cacheWrite are disjoint.
-        def add(key: str) -> int:
-            return sum(item[key] for item in usages if isinstance(item.get(key), int))
-
-        report.read_usage = lambda: TokenUsage(
-            input_tokens=add("input"),
-            output_tokens=add("output"),
-            cache_read_tokens=add("cacheRead"),
-            cache_creation_tokens=add("cacheWrite"),
-        )
-    return report
+    if not isinstance(content, list):
+        return ""
+    blocks = (b for b in content if isinstance(b, dict) and b.get("type") == "text")
+    return "".join(b.get("text", "") for b in blocks).strip()
 
 
 def _dicts(table: object, key: str) -> list[dict]:
@@ -203,14 +185,12 @@ def _dicts(table: object, key: str) -> list[dict]:
     seq = (
         val.values() if isinstance(val, dict) else val if isinstance(val, list) else ()
     )
-    return [item for item in seq if isinstance(item, dict)]
+    return [x for x in seq if isinstance(x, dict)]
 
 
 def _resolve_credentials(models_json: Path) -> None:
     """Resolve host `!command` and `$NAME` values in seeded models.json (docs/adr/0040)."""
-    try:
-        models = json.loads(models_json.read_text(encoding="utf-8-sig"))
-    except (OSError, ValueError):
+    if not (models := base.json_dict(models_json)):
         return
     changed = False
     for prov in _dicts(models, "providers"):
@@ -221,22 +201,14 @@ def _resolve_credentials(models_json: Path) -> None:
         for tbl, key in targets:
             if not isinstance(val := tbl.get(key), str):
                 continue
-            res = (
-                _run_credential_command(val[1:])
-                if val.startswith("!")
-                else _interpolate(val)
-            )
+            res = _run_cred_cmd(val[1:]) if val.startswith("!") else _interpolate(val)
             if res is None:
                 continue
             esc = res.replace("$", "$$")
             tbl[key] = "$" + esc if esc.startswith("!") else esc
             changed = True
     if changed:
-        models_json.write_text(json.dumps(models, indent=2), encoding="utf-8")
-        models_json.chmod(0o600)
-
-
-_ENV_TOKEN = re.compile(r"\$(?:([$!])|\{([^}]*)\}|([A-Za-z_][A-Za-z0-9_]*))")
+        base.write_private(models_json, json.dumps(models, indent=2))
 
 
 def _interpolate(value: str) -> str | None:
@@ -259,16 +231,16 @@ def _interpolate(value: str) -> str | None:
     return result if referenced and not missing else None
 
 
-def _run_credential_command(command: str) -> str | None:
+def _run_cred_cmd(command: str) -> str | None:
     attempts: list[tuple[str | list[str], str | None, int | None, bool]] = []
     if sys.platform == "win32" and (bash := _windows_bash()):
         wsl = re.fullmatch(
             r"[a-z]:\\windows\\(system32|sysnative)\\bash\.exe", bash.lower()
         )
-        if wsl:
-            attempts.append(([bash, "-s"], command, None, False))
-        else:
-            attempts.append(([bash, "-c", command], None, subprocess.DEVNULL, False))
+        item = ([bash, "-s"], command, None, False)
+        if not wsl:
+            item = ([bash, "-c", command], None, subprocess.DEVNULL, False)
+        attempts.append(item)
     attempts.append((command, None, subprocess.DEVNULL, True))
     for cmd, inp, stdin, shell in attempts:
         try:
@@ -292,86 +264,8 @@ def _run_credential_command(command: str) -> str | None:
 
 
 def _windows_bash() -> str | None:
-    for root in (os.environ.get("PROGRAMFILES"), os.environ.get("PROGRAMFILES(X86)")):
-        if root and (candidate := Path(root, "Git/bin/bash.exe")).is_file():
-            return str(candidate)
+    for var in ("PROGRAMFILES", "PROGRAMFILES(X86)"):
+        root = os.environ.get(var)
+        if root and (p := Path(root, "Git/bin/bash.exe")).is_file():
+            return str(p)
     return shutil.which("bash.exe")
-
-
-_NO_USAGE = {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 0}
-
-
-class _PiSession(history.SessionFormat):
-    """Pi JSONL session format (v3) for planted history resume."""
-
-    def path(self, session: history.Session) -> Path:
-        stamp = session.now.strftime("%Y-%m-%dT%H-%M-%S")
-        return session.config_dir / "sessions" / f"{stamp}_{session.id}.jsonl"
-
-    def header(self, session: history.Session) -> dict:
-        return {
-            "type": "session",
-            "version": 3,
-            "id": session.id,
-            "timestamp": session.timestamp,
-            "cwd": session.cwd,
-        }
-
-    def user(self, text: str) -> list[dict]:
-        return [{"role": "user", "content": [{"type": "text", "text": text}]}]
-
-    def skill(self, skill: history.PlantedSkill) -> list[dict]:
-        block = (
-            f'<skill name="{skill.name}" location="{skill.skill_md}">\n'
-            f"References are relative to {skill.skill_md.parent}.\n\n{skill.body}\n</skill>"
-        )
-        return self.user(f"{block}\n\n{skill.args}" if skill.args else block)
-
-    def assistant(
-        self, text: str | None, calls: list[tuple[str, PlantedShellCall]]
-    ) -> list[dict]:
-        content: list[dict] = [{"type": "text", "text": text}] if text else []
-        results: list[dict] = []
-        for cid, call in calls:
-            content.append(
-                {
-                    "type": "toolCall",
-                    "id": cid,
-                    "name": "bash",
-                    "arguments": {"command": call.run},
-                }
-            )
-            results.append(
-                {
-                    "role": "toolResult",
-                    "toolCallId": cid,
-                    "toolName": "bash",
-                    "content": [{"type": "text", "text": call.output}],
-                    "isError": False,
-                }
-            )
-        said = {
-            "role": "assistant",
-            "content": content,
-            "api": "caliper",
-            "provider": "caliper",
-            "model": "planted",
-            "usage": _NO_USAGE,
-            "stopReason": "toolUse" if calls else "stop",
-        }
-        return [said, *results]
-
-    def envelope(
-        self, message: dict, previous: dict | None, session: history.Session
-    ) -> dict:
-        ts = int(session.now.timestamp() * 1000)
-        return {
-            "type": "message",
-            "id": uuid.uuid4().hex[:8],
-            "parentId": previous["id"] if previous else None,
-            "timestamp": session.timestamp,
-            "message": {**message, "timestamp": ts},
-        }
-
-
-PI_SESSION = _PiSession()

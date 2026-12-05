@@ -8,31 +8,22 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from enum import Enum
 
-# Retryable transient signals (docs/adr/0019).
+_IC = re.IGNORECASE
 _THROTTLE_SIGNALS = re.compile(
     r"rate.?limit|\b429\b|overloaded|too many requests|service unavailable|\b503\b|\b529\b",
-    re.IGNORECASE,
+    _IC,
 )
-# Non-retryable account budget signals (includes ChatGPT ``usage_limit``).
 _CAP_SIGNALS = re.compile(
-    r"spending cap|quota (?:exceeded|reached)|usage[ _]limit", re.IGNORECASE
+    r"spending cap|quota (?:exceeded|reached)|usage[ _]limit", _IC
 )
 AUTH_MARKERS = (
-    "401",
-    "unauthorized",
-    "not logged in",
-    "please login",
-    "please run /login",
-    "authentication",
-    "invalid api key",
-    "subscription",
+    r"401|unauthorized|not logged in|please (?:login|run /login)"
+    r"|authentication|invalid api key|subscription"
 )
 
 
 class RefusalKind(Enum):
-    SPENDING_CAP = "spending_cap"
-    THROTTLE = "throttle"
-    CONFIG = "config"
+    SPENDING_CAP, THROTTLE, CONFIG = "spending_cap", "throttle", "config"
 
 
 @dataclass(frozen=True)
@@ -44,7 +35,7 @@ class CliRefusal:
 
 @dataclass(frozen=True)
 class ConfigSignal:
-    markers: tuple[str, ...]
+    markers: str | tuple[str, ...]
     diagnosis: str
     login: bool = False
 
@@ -52,21 +43,12 @@ class ConfigSignal:
 def _strings(val: object) -> list[str]:
     if isinstance(val, str):
         return [val]
-    if isinstance(val, dict):
-        return [s for item in val.values() for s in _strings(item)]
-    if isinstance(val, list):
-        return [s for item in val for s in _strings(item)]
-    return []
-
-
-def _cap_line(text: str) -> str:
-    lines = text.strip().splitlines()
-    line = next((ln for ln in lines if _CAP_SIGNALS.search(ln)), lines[0])
-    try:
-        event = json.loads(line)
-    except ValueError:
-        return line
-    return next((s for s in _strings(event) if _CAP_SIGNALS.search(s)), line)
+    seq = (
+        val.values()
+        if isinstance(val, dict)
+        else (val if isinstance(val, list) else ())
+    )
+    return [s for item in seq for s in _strings(item)]
 
 
 def classify(
@@ -78,14 +60,26 @@ def classify(
     if not (text := cli_text.strip()):
         return None
     if _CAP_SIGNALS.search(text):
-        return CliRefusal(RefusalKind.SPENDING_CAP, _cap_line(text))
+        lines = text.splitlines()
+        line = next((ln for ln in lines if _CAP_SIGNALS.search(ln)), lines[0])
+        try:
+            vals = _strings(json.loads(line))
+            line = next((s for s in vals if _CAP_SIGNALS.search(s)), line)
+        except ValueError:
+            pass
+        return CliRefusal(RefusalKind.SPENDING_CAP, line)
     if _THROTTLE_SIGNALS.search(text):
         return CliRefusal(RefusalKind.THROTTLE, text[:1000])
     if diagnose and (diagnosis := diagnose(text)):
         return CliRefusal(RefusalKind.CONFIG, diagnosis)
-    lowered = text.lower()
+    low = text.lower()
     for sig in config_signals:
-        if any(m in lowered for m in sig.markers):
+        m = sig.markers
+        if (
+            re.search(m, low, re.DOTALL)
+            if isinstance(m, str)
+            else any(p in low for p in m)
+        ):
             diag = sig.diagnosis.replace("{text}", text[:1000])
             return CliRefusal(RefusalKind.CONFIG, diag, sig.login)
     return None

@@ -1,17 +1,12 @@
-from __future__ import annotations
-
 from enum import Enum
 from pathlib import Path
 from typing import Annotated
 
 import typer
-from rich.console import Console
 
-from caliper.commands.diagnosis import BadInput, fail, fail_on
+from caliper.commands.diagnosis import BadInput, console, fail, fail_on
 from caliper.reporter import print_results
 from caliper.runstore import RunStore, UnreadableRun, UnusableResultsRoot
-
-console = Console()
 
 
 class OutputFormat(str, Enum):
@@ -19,17 +14,15 @@ class OutputFormat(str, Enum):
     JSON = "json"
 
 
-FormatOpt = Annotated[
-    OutputFormat, typer.Option("--format", "-f", help="Output format")
-]
+FormatOpt = Annotated[OutputFormat, typer.Option("--format", "-f", help="table/json")]
 
 
 def resolve_run(
-    store: RunStore, ref: str, run: str | None = None, *, check_on_miss: bool = False
+    store: RunStore, ref: str, run: str | None = None, check: bool = False
 ) -> Path:
-    if (path := store.resolve(ref, run)) is not None:
+    if path := store.resolve(ref, run):
         return path
-    if check_on_miss:
+    if check:
         with fail_on(UnusableResultsRoot):
             store.check()
     fail(BadInput(store.no_results(ref)))
@@ -42,13 +35,13 @@ def report_cmd(
     verbose: bool = typer.Option(False, "--verbose", "-v"),
 ) -> None:
     store = RunStore.discover()
-    path = resolve_run(store, spec_or_file, run, check_on_miss=True)
+    path = resolve_run(store, spec_or_file, run, check=True)
     with fail_on(UnreadableRun):
-        results = store.load(path)
+        res = store.load(path)
     if fmt is OutputFormat.JSON:
         # Derive usage totals on the fly (docs/CONTEXT.md → Run usage totals).
-        data = results.model_dump(mode="json")
-        data["usage_totals"] = results.usage.model_dump(mode="json")
+        data = res.model_dump(mode="json")
+        data["usage_totals"] = res.usage.model_dump(mode="json")
         console.print_json(data=data)
     else:
-        print_results(results, verbose=verbose)
+        print_results(res, verbose=verbose)

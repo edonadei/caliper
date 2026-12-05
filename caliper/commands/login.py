@@ -1,16 +1,11 @@
-from __future__ import annotations
-
 import webbrowser
 from enum import Enum
 from typing import Annotated
 
 import typer
-from rich.console import Console
 
 from caliper.chatgpt import ChatGPTLoginError, chatgpt_account
-from caliper.commands.diagnosis import CannotRun, fail
-
-console = Console()
+from caliper.commands.diagnosis import CannotRun, console, fail
 
 
 class Provider(str, Enum):
@@ -44,13 +39,8 @@ def logout_cmd(provider: ProviderArgument) -> None:
     if not account.signed_in:
         console.print("Not signed in to ChatGPT.")
     elif account.sign_out():
-        console.print(
-            "Signed out of ChatGPT. Codex runs use your Codex CLI login again."
-        )
+        msg = "Signed out of ChatGPT. Codex runs use your Codex CLI login again."
+        console.print(msg)
     else:
-        console.print(
-            "Signed out here, but OpenAI did not confirm it revoked the session. "
-            "Disconnect Caliper in your ChatGPT settings to be sure. Codex runs use "
-            "your Codex CLI login again.",
-            soft_wrap=True,
-        )
+        msg = "Signed out here, but OpenAI did not confirm it revoked the session. Disconnect Caliper in your ChatGPT settings to be sure. Codex runs use your Codex CLI login again."
+        console.print(msg, soft_wrap=True)

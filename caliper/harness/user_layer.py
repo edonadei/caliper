@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from caliper.harness.base import HarnessConfigurationError
-from caliper.skills import SkillRef, install_skills
+from caliper.skills import SkillRef, frontmatter_name, install_skills
 
 if TYPE_CHECKING:
     from caliper.harness.base import AgentReport, CliHarness, RunContext
@@ -32,12 +32,8 @@ class StagedUserLayer:
         return sorted({*self.skills, *self.plugin_skill_paths})
 
     def synced(self, report: AgentReport) -> set[str]:
-        prefix = self.synced_skill_prefix
-        return {
-            name
-            for name in report.exposed_skills or ()
-            if prefix and name.startswith(prefix)
-        }
+        pfx = self.synced_skill_prefix
+        return {n for n in report.exposed_skills or () if pfx and n.startswith(pfx)}
 
     def user_skill_names(self, report: AgentReport) -> list[str]:
         extra = self.synced(report) if self.loads_user_layer else ()
@@ -47,11 +43,8 @@ class StagedUserLayer:
         if not self.loads_user_layer:
             return None
         staged = {*self.files, *(f"skill:{n}" for n in self.user_skill_names(report))}
-        mcps = (
-            {UNLISTED_MCP}
-            if report.mcp_servers is None
-            else {f"mcp:{n}" for n in set(report.mcp_servers) - self.spec_mcp_names}
-        )
+        srv, spec = report.mcp_servers, self.spec_mcp_names
+        mcps = {UNLISTED_MCP} if srv is None else {f"mcp:{n}" for n in set(srv) - spec}
         return sorted(staged | mcps)
 
     def builtin(self, report: AgentReport) -> list[str] | None:
@@ -63,65 +56,57 @@ class StagedUserLayer:
 
 def stage(harness: CliHarness, ctx: RunContext) -> StagedUserLayer:
     """Copy the user layer into the attempt's isolated home before the agent runs."""
-    layer = StagedUserLayer(
-        spec_skill_names=ctx.spec_skill_names,
-        spec_mcp_names=ctx.spec_mcp_names,
-        synced_skill_prefix=harness.synced_skill_prefix,
-    )
+    pfx = harness.synced_skill_prefix
+    layer = StagedUserLayer(False, ctx.spec_skill_names, ctx.spec_mcp_names)
+    layer.synced_skill_prefix = pfx
     if not (ctx.user_customizations and harness.supports_mcp):
         return layer
     target = harness.attempt_config_home(ctx)
     source = harness.user_path(target, ctx)
-    rules: list[str] = []
+    files: list[str] = []
     for name in harness.user_rules:
         if (source / name).is_file():
             (target / name).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(source / name, target / name)
-            rules.append(f"rules:{name}")
-    settings = harness.user_settings_files or (
-        (harness.user_settings_file,) if harness.user_settings_file else ()
-    )
-    rules += [f"settings:{s}" for s in settings if (source / s).is_file()]
-    plugin_files, layer.plugin_skill_paths = harness.stage_plugins(ctx)
-    layer.loads_user_layer = True
-    layer.files = (*rules, *plugin_files)
-    layer.skills = tuple(_install_skills(harness, ctx))
-    return layer
-
-
-def _install_skills(harness: CliHarness, ctx: RunContext) -> list[str]:
-    refs: list[SkillRef] = []
-    seen: set[str] = set()
-    visited: set[Path] = set()
-    rec = harness.recursive_user_skills
-    for source in harness.user_skill_sources(ctx):
-        if not source.is_dir():
+            files.append(f"rules:{name}")
+    sfiles = harness.user_settings_files
+    files += [f"settings:{s}" for s in sfiles if (source / s).is_file()]
+    plugins, layer.plugin_skill_paths = harness.stage_plugins(ctx)
+    layer.loads_user_layer, layer.files = True, (*files, *plugins)
+    refs, seen, visited = [], set(), set()
+    rec, manifest = harness.recursive_user_skills, harness.bundled_manifest
+    from_dir = harness.skill_name_from_dir
+    for src in harness.user_skill_sources(ctx):
+        if not src.is_dir():
             continue
-        bundled = harness.bundled_skill_names(source)
-        for root, dirs, files in os.walk(source, followlinks=True):
+        bundled = set()
+        if manifest and (mf := src / manifest).is_file():
+            lines = mf.read_text().splitlines()
+            bundled = {ln.split(":", 1)[0].strip() for ln in lines if ln.strip()}
+        skip = ctx.spec_skill_names | bundled
+        for root, dirs, names in os.walk(src, followlinks=True):
             cur = Path(root)
-            is_root, resolved = cur == source, cur.resolve()
+            is_root, resolved = cur == src, cur.resolve()
             if resolved in visited:
                 dirs.clear()
                 continue
             visited.add(resolved)
-            dirs[:] = (
-                sorted(d for d in dirs if not d.startswith("."))
-                if is_root or rec
-                else []
-            )
-            if "SKILL.md" not in files or (is_root and not rec):
+            keep = sorted(d for d in dirs if not d.startswith("."))
+            dirs[:] = keep if is_root or rec else []
+            if "SKILL.md" not in names or (is_root and not rec):
                 continue
             dirs.clear()
-            name = harness.user_skill_name(cur / "SKILL.md")
-            if not name or name in ctx.spec_skill_names | bundled | seen:
+            md = cur / "SKILL.md"
+            name = cur.name if from_dir else frontmatter_name(md.read_text())
+            if not name or name in skip | seen:
                 continue
             if name in {".", ".."} or "/" in name or "\\" in name:
                 raise HarnessConfigurationError(f"Invalid user skill name: {name!r}")
             seen.add(name)
-            refs.append(SkillRef(name, cur / "SKILL.md"))
+            refs.append(SkillRef(name, md))
     install_skills(refs, harness.skills_root(ctx), ctx.forbidden_files)
-    return sorted(seen)
+    layer.skills = tuple(sorted(seen))
+    return layer
 
 
 def copy_user_tree(source: Path, copy: Path) -> None:
@@ -129,12 +114,11 @@ def copy_user_tree(source: Path, copy: Path) -> None:
     shutil.copytree(source, copy, symlinks=True, dirs_exist_ok=True)
     for directory, dirnames, filenames in os.walk(copy):
         for name in (*dirnames, *filenames):
-            link = Path(directory) / name
+            link = Path(directory, name)
             if not link.is_symlink() or (target := link.readlink()).is_absolute():
                 continue
-            resolved = Path(
-                os.path.normpath(source / link.parent.relative_to(copy) / target)
-            )
+            rel = link.parent.relative_to(copy)
+            resolved = Path(os.path.normpath(source / rel / target))
             if not resolved.is_relative_to(source):
                 link.unlink()
                 link.symlink_to(resolved)

@@ -4,13 +4,14 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Callable, Iterable
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from operator import attrgetter
 from pathlib import Path
 
-from caliper import activation, cancel, environment, retry, sandbox, skillfetch
+from caliper import activation, cancel, environment, retry, sandbox, skillfetch, workdir
 from caliper.attempt import AssembledAttempt, SetupFailed, assemble_attempt
 from caliper.harness.base import HarnessBackend, HarnessConfigurationError
 from caliper.harness.mcp import McpPreflightInterrupted
@@ -18,10 +19,8 @@ from caliper.judge.base import Judge
 from caliper.schema import results as rs
 from caliper.schema import spec as sp
 from caliper.skillsnapshot import snapshot_skill
-from caliper.workdir import AttemptWorkdir, StepCancelled
 
 _FAIL_FAST_OUTCOMES = {rs.Outcome.INFRA_ERROR, rs.Outcome.TIMEOUT}
-_EFFORT_ORDER: tuple[rs.EffortSource, ...] = ("reported", "named", "config")
 
 
 class RunAborted(RuntimeError):
@@ -72,55 +71,51 @@ def run(
     if before_attempts is not None:
         before_attempts()
 
-    skill_names = [r.name for r in env.skill_refs]
+    refs = env.base.skill_refs
+    skill_names = [r.name for r in refs]
     judged = any(t.expect for t in spec.tasks)
-    cli_version = harness.cli_version()
-    judge_cli_version = judge.cli_version() if judged else None
-    snapshots = [snapshot_skill(r, env.forbidden_files) for r in env.skill_refs]
+    snapshots = [snapshot_skill(r, env.base.forbidden_files) for r in refs]
     box = sandbox.SpecSandbox.from_spec(spec, spec_path)
     detector = activation.ActivationDetector(skill_names, harness.activation_tool_names)
-    spec_dir = spec_path.resolve().parent
     fatal, hooks = list[Exception](), list[rs.HookFailure]()
 
-    def run_attempt(task: sp.TaskSpec, num: int) -> AssembledAttempt | None:
+    def run_one(task: sp.TaskSpec, num: int) -> AssembledAttempt | None:
         if cancel.requested():
             return None
         failures: list[rs.HookFailure] = []
 
-        def run_hook(workdir: AttemptWorkdir, phase: rs.HookPhase) -> str | None:
-            cmd = task.setup if phase == "setup" else task.cleanup
-            if not cmd or (step := workdir.run_shell(phase, cmd)).ok:
+        def run_hook(wd: workdir.AttemptWorkdir, phase: rs.HookPhase) -> str | None:
+            cmd: str | None = getattr(task, phase)
+            if not cmd or (step := wd.run_shell(phase, cmd)).ok:
                 return None
-            failures.append(
-                rs.HookFailure(
-                    task_id=task.id,
-                    attempt=num,
-                    phase=phase,
-                    exit_code=step.exit_code,
-                    output=step.output[-4000:],
-                )
+            fail = rs.HookFailure(
+                task_id=task.id,
+                attempt=num,
+                phase=phase,
+                exit_code=step.exit_code,
+                output=step.output[-4000:],
             )
+            failures.append(fail)
             if (secs := step.timed_out_after) is not None:
                 return f"{phase} timed out after {secs}s"
             return f"{phase} exited {step.exit_code}"
 
         try:
-            with AttemptWorkdir(spec_dir) as workdir:
+            with workdir.AttemptWorkdir(spec_path.parent) as wd:
                 try:
-                    if reason := run_hook(workdir, "setup"):
+                    if reason := run_hook(wd, "setup"):
                         ended, retries = SetupFailed(reason), 0
                     elif cancel.requested():
                         return None
                     else:
-                        inv = retry.invoke_with_retry(
-                            lambda: harness.run(env.context(task, num, workdir))
-                        )
+                        ctx = env.context(task, num, wd)
+                        inv = retry.invoke_with_retry(lambda: harness.run(ctx))
                         ended, retries = inv.result, inv.retries
                     assembled = assemble_attempt(
                         ended,
                         attempt=num,
                         task=task,
-                        workdir=workdir,
+                        workdir=wd,
                         expected_activation=env.expected_activation(task),
                         activation=detector,
                         sandbox=box,
@@ -129,10 +124,10 @@ def run(
                         history=env.histories.get(task.id),
                     )
                 finally:
-                    with suppress(StepCancelled):
-                        run_hook(workdir, "cleanup")
+                    with suppress(workdir.StepCancelled):
+                        run_hook(wd, "cleanup")
                     hooks.extend(failures)
-        except (McpPreflightInterrupted, StepCancelled):
+        except (McpPreflightInterrupted, workdir.StepCancelled):
             return None
         except (HarnessConfigurationError, retry.SpendingCapReached) as exc:
             fatal.append(exc)
@@ -145,79 +140,82 @@ def run(
         return assembled
 
     def run_attempts(task: sp.TaskSpec, nums: Iterable[int]) -> list[AssembledAttempt]:
-        items: list[AssembledAttempt] = []
-        streak = 0
+        items, streak = list[AssembledAttempt](), 0
         for num in nums:
-            if (item := run_attempt(task, num)) is None:
+            if (item := run_one(task, num)) is None:
                 break
             items.append(item)
             out = item.record.outcome
-            if out in _FAIL_FAST_OUTCOMES:
-                streak += 1
-            elif not out.is_execution_noise:
-                streak = 0
+            if out in _FAIL_FAST_OUTCOMES or not out.is_execution_noise:
+                streak = streak + 1 if out in _FAIL_FAST_OUTCOMES else 0
             if fail_fast_unusable and streak >= fail_fast_unusable:
                 break
         return items
 
+    def pick(req: str | None, vals, what: str = "model", pfx: str = "") -> str | None:
+        counts = Counter(v for v in vals if v)
+        if not counts:
+            return req
+        ranked = sorted(counts, key=lambda val: (-counts[val], val))
+        actual = ranked[0]
+        if on_warning and len(ranked) > 1:
+            mixed = ", ".join(f"{val!r} ×{counts[val]}" for val in ranked)
+            on_warning(f"{pfx}Different {what}s ({mixed}); recording {actual!r}.")
+        elif on_warning and req and actual != req:
+            on_warning(f"{pfx}Requested {what} {req!r}, ran {actual!r}.")
+        return actual
+
     collected: dict[str, list[AssembledAttempt]] = {t.id: [] for t in spec.tasks}
-    jobs = (
-        [(t, range(1, k + 1)) for t in spec.tasks]
-        if fail_fast_unusable > 0
-        else [(t, (n,)) for n in range(1, k + 1) for t in spec.tasks]
-    )
+    ks = range(1, k + 1)
+    batches = [ks] if fail_fast_unusable > 0 else [(n,) for n in ks]
+    jobs = [(t, ns) for ns in batches for t in spec.tasks]
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        futs = {pool.submit(run_attempts, t, nums): t.id for t, nums in jobs}
-        for fut in as_completed(futs):
-            collected[futs[fut]].extend(fut.result())
+        for tid, fut in [(t.id, pool.submit(run_attempts, t, ns)) for t, ns in jobs]:
+            collected[tid].extend(fut.result())
 
     task_results: list[rs.TaskResult] = []
-    for task in sorted(spec.tasks, key=lambda t: t.id):
-        records = sorted(
-            (a.record for a in collected[task.id]), key=lambda r: r.attempt
-        )
+    for task in sorted(spec.tasks, key=attrgetter("id")):
+        recs = sorted((a.record for a in collected[task.id]), key=attrgetter("attempt"))
         res = rs.TaskResult(
             task_id=task.id,
             task_name=task.name,
-            attempts=records,
+            attempts=recs,
             activation_expected=env.expected_activation(task),
             expect=task.expect,
             prompt=task.prompt,
         )
-        if on_task_done and len(records) < k:
+        if on_task_done and len(recs) < k:
             on_task_done(res)
         task_results.append(res)
 
     ran = [a for group in collected.values() for a in group]
     efforts = [(a.effort, a.effort_source) for a in ran if a.effort and a.effort_source]
-    effort = _pick(harness.effort, (lvl for lvl, _ in efforts), on_warning, "effort")
-    effort_src = (
-        min((src for lvl, src in efforts if lvl == effort), key=_EFFORT_ORDER.index)
-        if efforts
-        else ("named" if harness.effort else None)
-    )
-    customs = [c for a in ran if (c := a.loaded_user_customizations) is not None]
-    loaded = sorted({n for ns in customs for n in ns}) if customs else None
-    judge_warn = (lambda msg: on_warning(f"Judge: {msg}")) if on_warning else None
-    hooks.sort(key=lambda f: (f.task_id, f.attempt, f.phase != "setup"))
+    effort = pick(harness.effort, (lvl for lvl, _ in efforts), "effort")
+    effort_src: rs.EffortSource | None = "named" if harness.effort else None
+    if efforts:
+        srcs = (src for lvl, src in efforts if lvl == effort)
+        effort_src = min(srcs, key=("reported", "named", "config").index)
+    customs = [cust for a in ran if (cust := a.loaded_user_customizations) is not None]
+    loaded = sorted({name for ns in customs for name in ns}) if customs else None
+    hooks.sort(key=lambda fail: (fail.task_id, fail.attempt, fail.phase != "setup"))
     meta = rs.RunMeta(
         spec=sp.spec_name(spec_path),
         timestamp=datetime.now(tz=timezone.utc),
         k=k,
         backend=harness.name,
-        model=_pick(harness.model, (a.resolved_model for a in ran), on_warning),
+        model=pick(harness.model, (a.resolved_model for a in ran)),
         effort=effort,
         effort_source=effort_src,
         judge_backend=judge.backend,
         judge_effort=judge.effort,
-        judge_model=_pick(judge.model, (a.judge_model for a in ran), judge_warn),
+        judge_model=pick(judge.model, (a.judge_model for a in ran), pfx="Judge: "),
         judge_prompt_version=judge.prompt_version if judged else None,
-        cli_version=cli_version,
-        judge_cli_version=judge_cli_version,
+        cli_version=harness.cli_version(),
+        judge_cli_version=judge.cli_version() if judged else None,
         era=rs.ERA_INSTALL_AND_DISCOVER,
         ablated=env.ablated,
-        mcp_servers=sorted(env.mcp_servers or {}),
-        user_customizations=env.user_customizations,
+        mcp_servers=sorted(env.base.mcp_servers or {}),
+        user_customizations=env.base.user_customizations,
         loaded_user_customizations=loaded,
         interrupted=cancel.requested(),
         hook_failures=hooks,
@@ -229,23 +227,3 @@ def run(
     if fatal:
         raise RunAborted(fatal[0], results)
     return results
-
-
-def _pick(
-    requested: str | None,
-    resolved: Iterable[str | None],
-    on_warning: Callable[[str], None] | None,
-    what: str = "model",
-) -> str | None:
-    counts = Counter(v for v in resolved if v)
-    if not counts:
-        return requested
-    ranked = sorted(counts, key=lambda m: (-counts[m], m))
-    actual = ranked[0]
-    if on_warning:
-        if len(ranked) > 1:
-            mixed = ", ".join(f"{m!r} ×{counts[m]}" for m in ranked)
-            on_warning(f"Different {what}s ({mixed}); recording {actual!r}.")
-        elif requested and actual != requested:
-            on_warning(f"Requested {what} {requested!r}, ran {actual!r}.")
-    return actual

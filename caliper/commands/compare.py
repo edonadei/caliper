@@ -1,15 +1,10 @@
-from __future__ import annotations
-
 import typer
-from rich.console import Console
 
-from caliper.commands.diagnosis import BadInput, fail, fail_on
+from caliper.commands.diagnosis import BadInput, console, fail, fail_on
 from caliper.commands.report import FormatOpt, OutputFormat, resolve_run
 from caliper.compare import IncomparableRunsError, diff_runs
 from caliper.reporter import comparison_to_json, print_comparison
 from caliper.runstore import RunStore, UnreadableRun
-
-console = Console()
 
 
 def compare_cmd(
@@ -22,18 +17,12 @@ def compare_cmd(
     a_path, b_path = resolve_run(store, a), resolve_run(store, b)
     if a_path.resolve() == b_path.resolve():
         # Hard stop on self-diff (docs/adr/0014).
-        example = store.spec_dir("<spec>") / "<timestamp>.json"
-        msg = (
-            f"{a!r} and {b!r} are the same run ({a_path.stem}).\n\n"
-            "A bare spec name always resolves to that spec's latest run, so naming one "
-            "twice diffs a run against itself — every delta zero, nothing flagged. "
-            f"Name two distinct runs; address the older side by its path:\n"
-            f"  caliper compare {example} {b}"
-        )
+        ex = store.spec_dir("<spec>") / "<timestamp>.json"
+        msg = f"{a!r} and {b!r} are the same run ({a_path.stem}).\n\nA bare spec name always resolves to that spec's latest run, so naming one twice diffs a run against itself — every delta zero, nothing flagged. Name two distinct runs; address the older side by its path:\n  caliper compare {ex} {b}"
         fail(BadInput(msg, title="Refusing to compare"))
     with fail_on(UnreadableRun, IncomparableRunsError):
-        comparison = diff_runs(store.load(a_path), store.load(b_path))
+        comp = diff_runs(store.load(a_path), store.load(b_path))
     if fmt is OutputFormat.JSON:
-        console.print_json(comparison_to_json(comparison))
+        console.print_json(comparison_to_json(comp))
     else:
-        print_comparison(comparison, verbose=verbose)
+        print_comparison(comp, verbose=verbose)

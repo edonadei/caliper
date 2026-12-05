@@ -11,6 +11,7 @@ from ctypes import wintypes as wt
 import psutil
 
 CREATE_SUSPENDED = 0x00000004
+_Q_ARGS = (wt.HANDLE, ctypes.c_int, wt.LPVOID, wt.DWORD, wt.LPDWORD)
 
 if sys.platform == "win32":
     _k32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -21,11 +22,7 @@ if sys.platform == "win32":
         ("OpenThread", (wt.DWORD, wt.BOOL, wt.DWORD), wt.HANDLE),
         ("ResumeThread", (wt.HANDLE,), wt.DWORD),
         ("CloseHandle", (wt.HANDLE,), wt.BOOL),
-        (
-            "QueryInformationJobObject",
-            (wt.HANDLE, ctypes.c_int, wt.LPVOID, wt.DWORD, wt.LPDWORD),
-            wt.BOOL,
-        ),
+        ("QueryInformationJobObject", _Q_ARGS, wt.BOOL),
     ):
         _fn = getattr(_k32, _name)
         _fn.argtypes, _fn.restype = _args, _res
@@ -33,11 +30,8 @@ if sys.platform == "win32":
 
 class _BasicAccounting(ctypes.Structure):
     _fields_ = [
-        *((f"time_{i}", wt.LARGE_INTEGER) for i in range(4)),
-        *(
-            (n, wt.DWORD)
-            for n in ("PageFaults", "Total", "ActiveProcesses", "Terminated")
-        ),
+        *((f"t{i}", wt.LARGE_INTEGER) for i in range(4)),
+        *((n, wt.DWORD) for n in ("PageFaults", "Total", "ActiveProcesses", "Term")),
     ]
 
 
@@ -55,8 +49,7 @@ def assign_and_resume(process: subprocess.Popen) -> int:
     try:
         handle = int(getattr(process, "_handle"))  # noqa: B009 - Windows-only CPython attribute
         _check(_k32.AssignProcessToJobObject(job, handle))
-        threads = psutil.Process(process.pid).threads()
-        if not threads:
+        if not (threads := psutil.Process(process.pid).threads()):
             raise OSError("suspended MCP launcher has no thread to resume")
         thread = _check(_k32.OpenThread(0x0002, False, threads[0].id))
         try:
@@ -76,13 +69,11 @@ def close(job: int, timeout: float = 2.0) -> None:
     try:
         _check(_k32.TerminateJobObject(job, 1))
         deadline, info = time.monotonic() + timeout, _BasicAccounting()
-        while (
-            time.monotonic() < deadline
-            and _k32.QueryInformationJobObject(
-                job, 1, ctypes.byref(info), ctypes.sizeof(info), None
-            )
-            and info.ActiveProcesses
-        ):
+        ref, size = ctypes.byref(info), ctypes.sizeof(info)
+        query = _k32.QueryInformationJobObject
+        while time.monotonic() < deadline and query(job, 1, ref, size, None):
+            if not info.ActiveProcesses:
+                break
             time.sleep(0.01)
     finally:
         _k32.CloseHandle(job)
