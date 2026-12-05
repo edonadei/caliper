@@ -69,6 +69,7 @@ def assemble_attempt(
         attempt=attempt,
         output=ended.final_output,
         duration_seconds=ended.duration_seconds,
+        tool_seconds=ended.tool_seconds,
         outcome=Outcome.NOT_CHECKED,
         usage=ended.usage,
         transcript=[TranscriptTurn(**asdict(turn)) for turn in turns],
