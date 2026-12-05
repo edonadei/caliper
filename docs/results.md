@@ -232,10 +232,12 @@ How to read the diff:
   **regression**.
 - **Unusable attempts can't fake a loss.** A side with no usable attempts (rate
   limit, timeout, judge error) shows `—` and never counts as a regression.
-- **Token and wall-clock deltas are secondary** and relative (`-30%`), never a
-  regression: a drop is green (cheaper), a rise red (a trade-off to weigh). Each
-  side also shows the cost of one attempt. Only the score feeds
-  `has_regression`.
+- **Token, wall-clock, and tool-time deltas are secondary** and relative
+  (`-30%`), never a regression: a drop is green (cheaper or faster), a rise red
+  (a trade-off to weigh). Each side also shows the cost of one attempt. When
+  both runs report tool time, a `Tools` footer row appears below `Wall`
+  (`tool_delta` in JSON, `null` when either side lacks tool timing). Only the
+  score feeds `has_regression`.
 - **Activation is its own table**, shown when a task's activation moved, and a
   single line when nothing did. `--verbose` adds a table of pass@k and pass^k.
 - **A different tool environment warns.** Two runs configured with different
@@ -294,11 +296,19 @@ about as often as on a real change. Gating a pipeline belongs on a bar you set
 ## Token and time usage
 
 The success rate tells you *whether* a skill works; usage tells you what it
-**costs**. Two runs can score the same while one burns twice the tokens. Caliper
-records **token volume** and **wall-clock time** per attempt and rolls them up
-per run. Judge latency is recorded separately as `judge_seconds` and summarized
-in its own `judge time` note. It isn't part of wall time, which stays the
-agent's own time, and it only appears when a judge ran.
+**costs**. Two runs can score the same while one burns twice the tokens or
+spends most of its wall time inside slow tools. Caliper records **token
+volume**, **wall-clock time**, and **tool time** (`tool_seconds`) per attempt
+and rolls them up per run.
+
+Tool time is the **wall-clock union** of top-level tool execution intervals
+during an attempt — a slice of wall-clock time (`part of wall`), never added on
+top of it, so parallel tool calls count once over their overlap and nested or
+subagent calls are not double-counted
+([ADR 0050](adr/0050-tool-time-is-the-wall-clock-union-of-tool-calls.md)). Judge
+latency is recorded separately as `judge_seconds` and summarized in its own
+`judge time` note; unlike tool time, it isn't part of wall time (`not in wall`),
+which stays the agent's own time, and it only appears when a judge ran.
 
 The footer of the results table, then the notes under it:
 
@@ -309,6 +319,7 @@ The footer of the results table, then the notes under it:
  ⊘ 2 unusable
   2 timeout  excluded from the score · spent 180K tokens, 42s
  · tokens  1.2M in / 340K out
+ · tool time  2m 48s · 5.6s per attempt · 44% of wall  part of wall
  · judge time  1m 2s · 3.1s per graded attempt  not in wall
 ```
 
@@ -319,17 +330,30 @@ The footer of the results table, then the notes under it:
   output**. The **unusable** slice (timeout, infra error, judge error) is broken
   out separately, so wasted spend stays visible without distorting the
   per-attempt average.
+- In the `tool time` note, total tool time is followed by the per-attempt
+  average (over timed usable attempts) and the percentage of timed wall time.
+  In task panels, each attempt with recorded tool time shows `(Xs tools)` beside
+  its duration.
+- **Per-tool and MCP breakdowns:** when transcripts carry per-call tool
+  durations, the `MCP servers` table adds a `time` column showing each server's
+  cumulative tool time, and `--verbose` adds a `Tools` table (`Tool`, `calls`,
+  `total`, `avg`, slowest first, subtitled `per-call sums, from transcripts`).
+  Because parallel tool calls overlap, these per-call sums can exceed an
+  attempt's wall-clock union `tool_seconds`.
 - **Support:** `claude-code`, `codex`, `pi`, `hermes`, `antigravity` and
-  `opencode` all report usage. A
-  backend that can't leaves the fields `null` and renders `—`. `codex` includes
-  cache in its `input_tokens`, so it's normalized to the non-cached contract
-  below.
+  `opencode` all report token usage, and all six report tool time (on `hermes`,
+  modern builds that expose `timings.available` do; legacy batch-flushed builds
+  leave `tool_seconds` as `null` — see
+  [Tool time by backend](backends.md#tool-time-by-backend)). A backend or saved
+  run that can't report tokens or tool time leaves the fields `null` and omits
+  the note (or renders `—`). `codex` includes cache in its `input_tokens`, so
+  it's normalized to the non-cached contract below.
 - **Dollar cost is deliberately not tracked**, because it's inconsistent across
   backends. Tokens are the volume signal; derive a dollar figure downstream if
   you need one.
 - **An ablated run is an ordinary saved run**, so the ablated-vs-full view is
   `caliper compare` like any other diff: same table, attempt marks, and
-  token/wall deltas.
+  token/wall/tool deltas.
 
 ## Results JSON
 
@@ -343,8 +367,8 @@ Saved runs serialize `RunResults`:
 - Each `AttemptRecord` records `attempt`, `output`, `duration_seconds`,
   `outcome` (with derived `passed` and `cheated`), `cheat_evidence`,
   `assert_passed`/`assert_evidence`, and
-  `autorater_passed`/`autorater_reasoning`, alongside `judge_seconds` and
-  `retries`.
+  `autorater_passed`/`autorater_reasoning`, alongside `tool_seconds`,
+  `judge_seconds`, and `retries`.
 - `AggregateScore` records `avg_score`, `scored_tasks`, and `per_task`
   (`TaskScore` entries of `task_id`, `task_name`, `k`, `successes`, `score`),
   alongside the activation fields below.
@@ -364,10 +388,19 @@ than rendered.
 
   The four are **disjoint**, so the computed `total_tokens` never double-counts.
   Wall-clock time comes from `duration_seconds`.
+- Each `AttemptRecord` has an optional `tool_seconds`: the wall-clock union of
+  top-level tool execution intervals during the attempt (a slice of
+  `duration_seconds`, never added on top of it). `null` means unmeasured (a
+  legacy saved run, older batch-flushed Hermes, or an attempt that failed before
+  parsing a stream); `0.0` means measured on a supporting run where zero tools
+  ran. In-flight tools on `timeout` close at the timeout, and throttled retries
+  sum `tool_seconds` across spawns (staying `null` when none reported it).
 - Each `AttemptRecord` also has an optional `transcript` array of ordered turns
-  (`role`, `content`, and `tool_name`/`tool_input`/`tool_output` when present).
-  It preserves the full tool-call trace for later inspection. Older JSON without
-  the field still loads (`transcript` is `null`).
+  (`role`, `content`, `tool_name`/`tool_input`/`tool_output` when present, and
+  per-call `duration_seconds` on `role: "tool_use"` turns when the backend
+  exposes individual call durations — `null` on non-tool turns, parallel Hermes
+  batches, or legacy runs). It preserves the full tool-call trace for later
+  inspection. Older JSON without the field still loads (`transcript` is `null`).
 - Each `SkillSnapshot` records `source_kind` (`"path"` or `"git"`) alongside
   `git_repo`/`git_sha`, so a saved run says how each member of the neighbourhood
   was obtained and, for a git source, the exact commit. Older JSON without the
@@ -436,13 +469,27 @@ recorded. Only the version is saved, never the binary's path.
 ### Derived totals
 
 - `report --format json` adds a derived `usage_totals` block. The saved JSON
-  keeps the raw per-attempt `usage`; totals are always derived, never persisted.
+  keeps the raw per-attempt `usage` and `tool_seconds`; totals are always
+  derived, never persisted.
 - `usage_totals`, and `compare`'s `a_usage` / `b_usage`, carry the per-attempt
   cost the tables print: `tokens_per_attempt` and `wall_per_attempt`, over the
-  usable attempts only (unusable spend is its own line), and
-  `judge_per_attempt`, over the attempts a judge graded. Each is `null` when
-  there is nothing to divide by: no usable attempt, no tokens reported by a
-  usable attempt (`usable_tokens_reported` is `false`), or no judge.
+  usable attempts only (unusable spend is its own line), `tool_per_attempt`
+  (over timed usable attempts), and `judge_per_attempt`, over the attempts a
+  judge graded. Each is `null` when there is nothing to divide by: no usable
+  attempt, no tokens reported by a usable attempt (`usable_tokens_reported` is
+  `false`), no timed usable attempt, or no judge.
+- For tool time, `UsageTotals` exposes `tool_seconds` (sum across all timed
+  attempts), `unusable_tool_seconds` (the execution-noise slice),
+  `tool_timed_attempts` (attempts with `tool_seconds` present),
+  `usable_tool_timed_attempts` (usable timed attempts), and
+  `tool_timed_wall_seconds` (wall time of those timed attempts), plus computed
+  `usable_tool_seconds` (`tool_seconds - unusable_tool_seconds`),
+  `tool_per_attempt` (`usable_tool_seconds / usable_tool_timed_attempts`, or
+  `null`), and `tool_share` (`min(1.0, tool_seconds / tool_timed_wall_seconds)`,
+  or `null` when there are no timed attempts or timed wall time is `0`).
+- `RunComparison` adds `tool_delta` (`b_usage.tool_seconds - a_usage.tool_seconds`
+  when both sides have timed attempts, else `null`) alongside `token_delta` and
+  `wall_delta`. None of the three ever feeds `has_regression`.
 
 ### Activation fields
 

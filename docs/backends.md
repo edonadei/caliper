@@ -2,8 +2,8 @@
 
 Caliper runs every skill through a real CLI agent, so every backend can load and
 run a skill the way a user would. This page covers setup for each one, how
-`--model` and `--judge-model` pick an engine, and which backends support `mcp:`
-and `history:`.
+`--model` and `--judge-model` pick an engine, and how each backend supports
+`mcp:`, `history:`, and tool-time measurement.
 
 For the short version, see [Choosing an engine](../README.md#choosing-an-engine)
 in the README.
@@ -493,6 +493,56 @@ backend that can't resume from it, with a message naming the backend.
 
 See [Planted history](spec-reference.md#planted-history-history) for the spec
 format.
+
+## Tool time by backend
+
+| Backend | Attempt tool time (`tool_seconds`) | Per-call duration | Source |
+|---|---|---|---|
+| `claude-code` | ✅ wall-clock union | ✅ | Live `stream-json` line-arrival pairing (`tool_use` → `tool_result`), session JSONL ISO timestamp fallback |
+| `codex` | ✅ wall-clock union | ✅ | Root rollout `item_completed` timestamps (`started_at_ms`..`completed_at_ms` / `item.duration`) and live `item.started` → `item.completed` pairing |
+| `pi` | ✅ wall-clock union | ✅ | Live `tool_execution_start` → `tool_execution_end` pairing; native `durationMs` (`pi >= 1.1.0`) for per-call durations and offline fallback |
+| `opencode` | ✅ wall-clock union | ✅ | Native stdout `part.state.time.{start, end}` (deduplicated by `part.id`) |
+| `antigravity` | ✅ wall-clock union | ✅ | Native `step_update.duration_seconds` (`DONE` and `ERROR`, deduplicated by `step_index`) combined with live arrival time for parallel union |
+| `hermes` | ✅ modern builds (`timings.available`) | ✅ single-call rounds only | `sessions export` incremental `messages[].timestamp` round spans (`null` on legacy batch-flushed Hermes) |
+
+All six backends measure top-level tool calls only so nested or subagent work is
+not double-counted, close in-flight tools at timeout when streaming, and record
+`0.0` (rather than `null`) when a clean timed run executes zero tools
+([ADR 0050](adr/0050-tool-time-is-the-wall-clock-union-of-tool-calls.md)).
+
+- **`claude-code`** pairs top-level `tool_use` and `tool_result` events using
+  live line-arrival timestamps (skipping subagent events carrying
+  `parent_tool_use_id`), falling back to the persisted session JSONL's ISO
+  timestamps when live stream timestamps aren't present.
+- **`codex`** reads root rollout `item_completed` intervals
+  (`started_at_ms`..`completed_at_ms`, falling back to `item.duration` and
+  skipping subagent rollouts) and live `item.started` → `item.completed`
+  pairing for tool item types (`command_execution`, `mcp_tool_call`,
+  `file_change`, `web_search`, `collab_tool_call`), excluding non-tool items
+  such as `agent_message`, `reasoning`, and `todo_list`.
+- **`pi`** pairs top-level `tool_execution_start` → `tool_execution_end` events
+  on the live stream for the wall-clock union (skipping nested events carrying
+  `parentToolCallId`, such as `codemode` MCP sub-calls, in `tool_seconds`),
+  while preferring `pi >= 1.1.0`'s native `durationMs` for per-call
+  `TranscriptTurn.duration_seconds` (including nested calls) and as an offline
+  fallback.
+- **`opencode`** reads native millisecond `part.state.time.{start, end}` from
+  stdout `tool_use` events (`completed` and `error`), deduplicating by `part.id`
+  / `callID` so compaction pruning (`state.time.compacted`) never double-counts
+  completed calls.
+- **`antigravity`** reads native `step_update.duration_seconds` on terminal
+  tool steps (`DONE` and `ERROR`, deduplicated by `step_index`) and anchors
+  each to its live arrival timestamp (`[t_recv - d, t_recv]`) to compute the
+  wall-clock union across parallel tools, closing in-flight `ACTIVE` steps on
+  timeout and excluding `subagent` steps.
+- **`hermes`** computes round spans from `sessions export`'s
+  `messages[].timestamp` only when `timings.available` is `true`. Legacy Hermes
+  builds that batch-flushed messages at turn end leave `tool_seconds` as `null`.
+  Per-call `TranscriptTurn.duration_seconds` is set on single-call rounds only
+  and stays `null` on parallel batches.
+
+See [Token and time usage](results.md#token-and-time-usage) for how tool time
+appears in reports, comparisons, and results JSON.
 
 ## Loading your user customizations
 

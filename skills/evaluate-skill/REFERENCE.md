@@ -12,7 +12,7 @@ caliper run spec.eval.yaml --k 3                  # attempts per task (default 3
 caliper run spec.eval.yaml --k 3 --ablate my-skill   # the control: that skill removed
 caliper run spec.eval.yaml --ablate a --ablate mcp:srv --no-user-customizations  # every skill and server, isolated: the bare agent
 caliper run spec.eval.yaml --no-user-customizations  # isolated: only the spec's mcp: servers
-caliper run spec.eval.yaml --verbose              # expect, judge reasoning and script, pass@k, pass^k
+caliper run spec.eval.yaml --verbose              # expect, judge reasoning and script, pass@k, pass^k, Tools table
 
 caliper list                                      # every spec with its latest score
 caliper list my-skill                             # one spec's runs, ablated ones marked
@@ -299,8 +299,9 @@ shown.
 
 **`compare`** matches tasks by name. `Δ = b − a`; any drop is flagged as a
 regression, and a side with no usable attempts shows `—` (unmeasured, never a
-regression). Token and wall-clock deltas are shown beside the score, green when
-cheaper, and are never a regression. `compare` also warns when:
+regression). Token, wall-clock, and (when both sides report it) tool-time deltas
+are shown beside the score, green when cheaper or faster, and are never a
+regression. `compare` also warns when:
 
 - a side was interrupted or stopped early (a shallower sample);
 - the declared skills or `mcp:` servers differ outside an ablation pair;
@@ -328,10 +329,15 @@ repo, so `caliper report <spec-name>` finds a run from anywhere in the project.
 Each run records every file each declared skill installed, the engine used
 for the skill and the judge (effort level included, in `effort`,
 `effort_source` and `judge_effort`) and each one's CLI version, what was ablated, and per attempt the outcome, token
-usage, wall time, judge time, and the transcript. It also keeps the judge's input
+usage, wall time, tool time (`tool_seconds` — wall-clock union of top-level tool
+calls, a slice of wall time, `null` on legacy runs or older Hermes), judge time,
+and the transcript (with per-call `duration_seconds` on `tool_use` turns when
+available). It also keeps the judge's input
 for debugging a verdict: each task's `expect` and `prompt`, the judge prompt version, and any
 assertion script the judge wrote (`autorater_script`). `caliper report --verbose`
-shows the `expect` and the script; the default report does not.
+shows the `expect`, any judge script, and a `Tools` table of per-call timing
+sums; the default report shows the `tool time` note, `(Xs tools)` on attempt
+rows, and a `time` column on `MCP servers` when timed calls are present.
 
 ## Designing evals
 
