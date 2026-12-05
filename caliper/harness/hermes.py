@@ -3,15 +3,17 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
 import time
-from collections.abc import Generator
+from collections.abc import Generator, Iterable
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
 
+from caliper.backends import mcp_tool_name
 from caliper.harness import base, history, refusal
 from caliper.harness.base import CliHarness, ConversationTurn, stream_events
 from caliper.harness.cli_config import YAML, CliConfig
@@ -203,7 +205,7 @@ class HermesHarness(CliHarness):
 
     def _prompt_command(self, prompt: str, model: str | None) -> base.PromptCall:
         flags = self._model_flags(model, "--reasoning")
-        cmd = [self._cli(required=True), "-z", *flags, prompt, "--ignore-rules"]
+        cmd = [self._cli(required=True), "-z", prompt, *flags, "--ignore-rules"]
         return base.PromptCall(cmd)
 
     def _read(self, proc: base.ProcessResult, ctx: base.RunContext) -> base.AgentReport:
@@ -211,7 +213,7 @@ class HermesHarness(CliHarness):
         report = base.AgentReport(read_mcp_servers=lambda: HERMES_CONFIG.servers(home))
         if (rec := _load_export(proc.stdout)) is None:
             return report
-        _read_turns(rec, report)
+        _read_turns(rec, report, report.mcp_servers or ())
         cache = ("cache_read_tokens", "cache_write_tokens")
         report.read_usage = partial(base.sum_usage, [rec], cache=cache)
         if isinstance(model := rec.get("model"), str) and model:
@@ -238,7 +240,63 @@ def _load_export(stdout: str) -> dict | None:
     )
 
 
-def _read_turns(record: dict, report: base.AgentReport) -> bool:
+def _parse_tool_args(raw: object) -> dict | None:
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str) and raw.strip():
+        parsed = base.json_dict(raw)
+        return parsed if parsed is not None else {"raw": raw}
+    return None
+
+
+def _unwrap_tool_call(args: dict | None) -> list[tuple[str, dict | None]]:
+    """Expand Hermes' deferred `tool_call` bridge into its inner calls."""
+    if not isinstance(args, dict):
+        return []
+    raw_calls = args.get("calls")
+    if raw_calls is None:
+        if isinstance(inner := args.get("name"), str) and inner.strip():
+            return [(inner.strip(), _parse_tool_args(args.get("arguments")))]
+        return []
+    if isinstance(raw_calls, str):
+        with contextlib.suppress(ValueError):
+            raw_calls = json.loads(raw_calls)
+    if isinstance(raw_calls, dict):
+        raw_calls = [raw_calls]
+    if not isinstance(raw_calls, list) or not raw_calls:
+        return []
+    calls: list[tuple[str, dict | None]] = []
+    for entry in raw_calls:
+        if not isinstance(entry, dict):
+            return []
+        inner = entry.get("name")
+        if not isinstance(inner, str) or not inner.strip():
+            return []
+        calls.append((inner.strip(), _parse_tool_args(entry.get("arguments"))))
+    return calls
+
+
+def _mcp_name_prefixes(servers: Iterable[str]) -> list[tuple[str, str]]:
+    """Longest-first `(wire_prefix, declared_server)` pairs for sanitized names."""
+    ordered = sorted(
+        set(servers),
+        key=lambda srv: (-len(srv), re.sub(r"[^A-Za-z0-9_]", "_", srv) != srv),
+    )
+    pairs = [(f"mcp__{re.sub(r'[^A-Za-z0-9_]', '_', srv)}__", srv) for srv in ordered]
+    return pairs if any(pfx != f"mcp__{srv}__" for pfx, srv in pairs) else []
+
+
+def _normalize_mcp_name(name: str, prefixes: list[tuple[str, str]]) -> str:
+    for pfx, srv in prefixes:
+        if name.startswith(pfx):
+            return mcp_tool_name("hermes", srv, name[len(pfx) :])
+    return name
+
+
+def _read_turns(
+    record: dict, report: base.AgentReport, servers: Iterable[str] = ()
+) -> bool:
+    prefixes = _mcp_name_prefixes(servers)
     for msg in record.get("messages", []):
         if not isinstance(msg, dict):
             continue
@@ -252,14 +310,18 @@ def _read_turns(record: dict, report: base.AgentReport) -> bool:
                     fn := call.get("function"), dict
                 ):
                     continue
-                raw = fn.get("arguments")
-                args = raw if isinstance(raw, dict) else None
-                if isinstance(raw, str) and raw.strip():
-                    parsed = base.json_dict(raw)
-                    args = parsed if parsed is not None else {"raw": raw}
-                report.tool(fn.get("name") or "tool", args)
+                raw_name = fn.get("name")
+                name = raw_name if isinstance(raw_name, str) and raw_name else "tool"
+                args = _parse_tool_args(fn.get("arguments"))
+                # Unwrap Hermes' deferred `tool_call` bridge (cf. docs/adr/0043).
+                unwrapped = _unwrap_tool_call(args) if name == "tool_call" else []
+                for tool_name, tool_args in unwrapped or [(name, args)]:
+                    report.tool(_normalize_mcp_name(tool_name, prefixes), tool_args)
         elif role == "tool":
-            report.tool_result(text, msg.get("tool_name"))
+            tname = msg.get("tool_name")
+            if isinstance(tname, str):
+                tname = _normalize_mcp_name(tname, prefixes)
+            report.tool_result(text, tname)
         elif role == "user" and text.strip():
             report.transcript.append(ConversationTurn("user", text))
     return bool(report.transcript)

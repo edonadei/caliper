@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
+import pytest
 from conftest import (
     ScriptedHarness,
     ScriptedJudge,
@@ -310,6 +311,7 @@ def test_list_renders_an_unmeasured_run_as_skipped_not_zero(
     assert "2026-07-03T10-00-00Z" in listed.stdout
     assert "0.0%" not in listed.stdout
     assert "no execution checks" in listed.stdout
+    assert "no usable attempts" not in listed.stdout
 
 
 def test_list_still_prints_a_measured_score() -> None:
@@ -336,3 +338,111 @@ def test_an_interrupted_unmeasured_run_keeps_its_marker() -> None:
 
     assert RULE_GLYPH in cell
     assert UNUSABLE_GLYPH in cell
+
+
+def _unusable_run(
+    *outcomes: Outcome,
+    spec: str = "broken",
+    extra_tasks: tuple[TaskResult, ...] = (),
+) -> RunResults:
+    task = TaskResult(
+        task_id="task-001",
+        task_name="Execution task",
+        attempts=[
+            AttemptRecord(attempt=n, output="", duration_seconds=1.0, outcome=o)
+            for n, o in enumerate(outcomes, start=1)
+        ],
+    )
+    tasks = [*extra_tasks, task]
+    return RunResults(
+        run=RunMeta(
+            spec=spec,
+            timestamp=datetime(2026, 7, 3, tzinfo=timezone.utc),
+            k=max(len(outcomes), 1),
+            backend="claude-code",
+            era="install-and-discover",
+        ),
+        skill_snapshots=[],
+        task_results=tasks,
+        aggregate=AggregateScore.from_task_results(tasks, k=max(len(outcomes), 1)),
+    )
+
+
+def _save_run(root, results: RunResults, stem: str = "2026-07-03T10-00-00Z") -> None:
+    out = root / ".caliper" / "results" / results.run.spec
+    out.mkdir(parents=True, exist_ok=True)
+    (out / f"{stem}.json").write_text(results.model_dump_json())
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [Outcome.TIMEOUT, Outcome.INFRA_ERROR, Outcome.JUDGE_ERROR],
+)
+def test_list_labels_all_unusable_execution_runs_as_no_usable_attempts(
+    monkeypatch, tmp_path, outcome: Outcome
+) -> None:
+    _save_run(tmp_path, _unusable_run(outcome, outcome))
+    monkeypatch.chdir(tmp_path)
+
+    for argv in (["list", "broken"], ["list"]):
+        listed = CliRunner().invoke(app, argv)
+        assert listed.exit_code == 0, listed.stdout
+        assert "0.0%" not in listed.stdout
+        assert "no usable attempts" in listed.stdout
+        assert "no execution checks" not in listed.stdout
+
+
+def test_list_labels_mixed_spec_with_unusable_execution_task_as_no_usable_attempts(
+    monkeypatch, tmp_path
+) -> None:
+    _save_run(
+        tmp_path,
+        _unusable_run(
+            Outcome.INFRA_ERROR, spec="mixed", extra_tasks=(_trigger_task(),)
+        ),
+    )
+    monkeypatch.chdir(tmp_path)
+
+    listed = CliRunner().invoke(app, ["list", "mixed"])
+
+    assert listed.exit_code == 0, listed.stdout
+    assert "no usable attempts" in listed.stdout
+    assert "no execution checks" not in listed.stdout
+
+
+def test_list_explains_both_reasons_when_table_has_probes_and_unusable_runs(
+    monkeypatch, tmp_path
+) -> None:
+    _save_run(tmp_path, _trigger_only_run(), "2026-07-03T10-00-00Z")
+    _save_run(tmp_path, _unusable_run(Outcome.TIMEOUT), "2026-07-03T11-00-00Z")
+    monkeypatch.chdir(tmp_path)
+
+    listed = CliRunner().invoke(app, ["list"])
+
+    assert listed.exit_code == 0, listed.stdout
+    assert "no execution checks or no usable attempts" in listed.stdout
+
+
+def test_list_handles_zero_task_run_without_claiming_no_execution_checks(
+    monkeypatch, tmp_path
+) -> None:
+    empty = RunResults(
+        run=RunMeta(
+            spec="empty",
+            timestamp=datetime(2026, 7, 3, tzinfo=timezone.utc),
+            k=1,
+            backend="claude-code",
+            era="install-and-discover",
+        ),
+        skill_snapshots=[],
+        task_results=[],
+        aggregate=AggregateScore.from_task_results([], k=1),
+    )
+    _save_run(tmp_path, empty)
+    monkeypatch.chdir(tmp_path)
+
+    listed = CliRunner().invoke(app, ["list", "empty"])
+
+    assert listed.exit_code == 0, listed.stdout
+    assert "no usable attempts" in listed.stdout
+    assert "no execution checks" not in listed.stdout

@@ -637,7 +637,7 @@ def test_hermes_backend_is_a_valid_judge(
     assert result.autorater_passed is True
     cmd, _ = calls[0]
     assert cmd[0] == "/usr/bin/hermes"
-    assert "-z" in cmd
+    assert "says ok" in cmd[cmd.index("-z") + 1]
     assert "--ignore-rules" in cmd
     assert cmd[cmd.index("--model") + 1] == "anthropic/claude-sonnet-4.6"
 
