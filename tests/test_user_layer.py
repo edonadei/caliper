@@ -12,7 +12,7 @@ from conftest import patch_cli_calls, run_context
 
 from caliper.harness import user_layer
 from caliper.harness.antigravity import AntigravityHarness
-from caliper.harness.base import AgentReport
+from caliper.harness.base import AgentReport, CliHarness
 from caliper.harness.claude_code import ClaudeCodeHarness
 from caliper.harness.codex import CodexHarness
 from caliper.harness.hermes import HermesHarness
@@ -35,6 +35,7 @@ def _posix_layout(monkeypatch):
         (ClaudeCodeHarness, ".claude"),
         (CodexHarness, ".codex"),
         (HermesHarness, ".hermes"),
+        (PiHarness, ".pi/agent"),
     ],
 )
 @pytest.mark.parametrize("loads", [True, False])
@@ -336,6 +337,7 @@ def test_claude_user_skills_keep_the_directory_command_name(
     [
         (CodexHarness, ".codex"),
         (HermesHarness, ".hermes"),
+        (PiHarness, ".pi/agent"),
     ],
 )
 def test_cli_shipped_skills_are_not_user_skills(monkeypatch, tmp_path, backend, folder):
@@ -503,6 +505,7 @@ def _personal_skill(home: Path, folder: str) -> None:
         (ClaudeCodeHarness, ".claude", "CLAUDE.md"),
         (CodexHarness, ".codex", "AGENTS.md"),
         (HermesHarness, ".hermes", None),
+        (PiHarness, ".pi/agent", "AGENTS.md"),
     ],
 )
 def test_staging_copies_the_user_layer_into_the_attempt_home(
@@ -532,6 +535,7 @@ def test_staging_copies_the_user_layer_into_the_attempt_home(
         (ClaudeCodeHarness, "CLAUDE_CONFIG_DIR", ".claude", "CLAUDE.md"),
         (CodexHarness, "CODEX_HOME", ".codex", "AGENTS.md"),
         (HermesHarness, "HERMES_HOME", ".hermes", None),
+        (PiHarness, "PI_CODING_AGENT_DIR", ".pi/agent", "AGENTS.md"),
     ],
 )
 def test_staging_reads_the_config_home_the_operator_selected(
@@ -571,16 +575,27 @@ def test_an_isolated_attempt_stages_and_records_nothing(monkeypatch, tmp_path):
 
 def test_a_backend_without_mcp_stages_nothing_even_when_asked(monkeypatch, tmp_path):
     """The run seam already turns the choice off here; staging agrees on its own."""
+
+    class NoMcpHarness(CliHarness):
+        name = "no-mcp"
+        config_home = ".no-mcp"
+
+        def _command(self, ctx, planted):  # pragma: no cover
+            raise NotImplementedError
+
+        def _read(self, proc, ctx):  # pragma: no cover
+            raise NotImplementedError
+
     home = tmp_path / "real"
-    _personal_skill(home, ".pi/agent")
+    _personal_skill(home, ".no-mcp")
     monkeypatch.setenv("HOME", str(home))
     iso = tmp_path / "iso"
     ctx = run_context(isolated_home=str(iso), user_customizations=True)
 
-    staged = user_layer.stage(PiHarness(), ctx)
+    staged = user_layer.stage(NoMcpHarness(), ctx)
 
     assert staged.skill_names == []
-    assert not (iso / ".pi/agent/skills/personal").exists()
+    assert not (iso / ".no-mcp/skills/personal").exists()
 
 
 def test_built_in_skills_are_what_is_neither_declared_nor_the_users(

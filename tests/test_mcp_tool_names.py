@@ -13,6 +13,7 @@ from caliper.backends import mcp_server_of, mcp_tool_name, mcp_tool_separator
         ("claude-code", "mcp__mail__read"),
         ("codex", "mcp__mail__read"),
         ("hermes", "mcp__mail__read"),
+        ("pi", "mcp__mail__read"),
         ("antigravity", "mcp_mail_read"),
         ("opencode", "mcp__mail__read"),
     ],

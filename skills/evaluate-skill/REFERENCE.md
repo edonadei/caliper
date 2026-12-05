@@ -174,7 +174,7 @@ the level your config pins when user customizations are on.
 |---|---|---|
 | `claude-code` (default) | Claude Code CLI | stdio and remote HTTP/SSE |
 | `codex` | Codex CLI | stdio and remote with header auth |
-| `pi` | pi CLI, authenticated | none by design: expose the capability as a CLI tool or pi extension |
+| `pi` | pi CLI, authenticated | stdio and remote with header auth (pi 0.99.0+) |
 | `hermes` | Hermes Agent CLI, authenticated | stdio and remote with header auth |
 | `antigravity` (alias `agy`) | Antigravity CLI, signed in once with `agy` | stdio and remote with header auth |
 | `opencode` | opencode CLI, then `opencode auth login` | stdio and remote with header auth |
@@ -182,7 +182,7 @@ the level your config pins when user customizations are on.
 Every backend is a CLI agent using its own auth; for API billing, configure the
 CLI with an API key. To run `codex` on a ChatGPT plan, run `caliper login
 chatgpt` once: attempts and the judge then get a short-lived token instead of a
-copy of `~/.codex/auth.json`, which parallel attempts can break by refreshing. Remote OAuth MCP isn't supported on `codex`, `hermes`, `antigravity` or `opencode`. An
+copy of `~/.codex/auth.json`, which parallel attempts can break by refreshing. Remote OAuth MCP isn't supported for declared `mcp:` servers on `codex`, `pi`, `hermes`, `antigravity` or `opencode`. An
 `mcp:` spec on a backend that can't honour it is a hard error.
 
 `hermes` is stateful, so Caliper strips it to a neutral agent per attempt:
@@ -201,7 +201,7 @@ retry their usage limit until the attempt times out, so use a provider you're
 logged in to.
 
 An MCP tool call appears in the transcript as `mcp__<server>__<tool>` on
-`claude-code`, `codex`, `hermes` and `opencode`, and `mcp_<server>_<tool>` on `antigravity`. If the spec
+`claude-code`, `codex`, `hermes`, `pi` and `opencode`, and `mcp_<server>_<tool>` on `antigravity`. If the spec
 runs on more than one engine, word `expect:` around the behaviour rather than
 one backend's spelling.
 
@@ -231,7 +231,7 @@ itself, merged with what the spec declares:
 | `claude-code` | `~/.claude/skills`, `CLAUDE.md`, `settings.json`, enabled user-scope plugins, `~/.claude.json` MCP servers, claude.ai connectors, and skills and plugins synced from claude.ai |
 | `codex` | `~/.codex/skills`, `AGENTS.md` / `AGENTS.override.md`, plugins, settings, `~/.codex/config.toml` MCP servers and ChatGPT apps (its top-level model pin is stripped) |
 | `hermes` | `~/.hermes/skills`, settings, `~/.hermes/config.yaml` MCP servers (`%LOCALAPPDATA%\hermes` on Windows; still `--ignore-rules`, no persona or memory) |
-| `pi` | nothing |
+| `pi` | `~/.pi/agent/skills`, `AGENTS.override.md` / `AGENTS.md` / `CLAUDE.md` / `SYSTEM.md` / `APPEND_SYSTEM.md`, `settings.json`, enabled `~/.pi/agent/mcp.json` MCP servers (with `mcp-auth.json`) |
 | `antigravity` | immediate child skills in `~/.gemini/antigravity-cli/skills`, `~/.gemini/config/skills` and `~/.gemini/skills`, `AGENTS.md` / `GEMINI.md` rules in `~/.gemini` and `~/.gemini/config`, settings, `~/.gemini/config/mcp_config.json` MCP servers |
 | `opencode` | `~/.config/opencode/skills` and `skill`, `AGENTS.md`, merged `config.json`, `opencode.json` and `opencode.jsonc` settings and MCP servers, and its `agent(s)`, `command(s)`, `mode(s)`, `plugin(s)` and `tool(s)` directories |
 

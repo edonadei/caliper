@@ -45,11 +45,16 @@ def _loads_jsonc(text: str) -> object:
     return json.loads(text)
 
 
+def _loads_json(text: str) -> object:
+    text = text.removeprefix("\ufeff")
+    return json.loads(text) if text.strip() else {}
+
+
 _DJ = partial(json.dumps, indent=2)
 _DY = partial(yaml.safe_dump, sort_keys=False)
 _JE = json.JSONDecodeError
 TOML = Codec("TOML", tomllib.loads, tomli_w.dumps, tomllib.TOMLDecodeError)
-JSON = Codec("JSON", lambda s: json.loads(s) if s.strip() else {}, _DJ, _JE)
+JSON = Codec("JSON", _loads_json, _DJ, _JE)
 JSONC = Codec("JSONC", _loads_jsonc, _DJ, _JE)
 YAML = Codec("YAML", yaml.safe_load, _DY, yaml.YAMLError)
 

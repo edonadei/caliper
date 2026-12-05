@@ -396,7 +396,7 @@ your shell runs, or set the backend's `*_CLI_PATH` to force one.
 | `claude-code` | ✅ | ✅ |
 | `codex` | ✅ | ✅ header auth only |
 | `hermes` | ✅ | ✅ header auth only |
-| `pi` | ❌ by design | ❌ by design |
+| `pi` | ✅ | ✅ header auth only |
 | `antigravity` | ✅ | ✅ header auth only |
 | `opencode` | ✅ | ✅ header auth only |
 
@@ -424,20 +424,25 @@ error, never a silent no-op.
   with `url` and a static `headers` map. opencode names an MCP tool
   `<server>_<tool>`, which Caliper records as `mcp__<server>__<tool>`, the
   name `claude-code`, `codex` and `hermes` use.
-- On all four, `${VAR}` values are resolved at the harness boundary. Your personal
+- **`pi`** writes the block as `mcpServers` in the attempt's `mcp.json`
+  (requires `pi` 0.99.0+): stdio as `command`/`args`/`env`, remote as `url` plus
+  `headers`. pi speaks only Streamable HTTP to a remote, so `http` and `sse`
+  collapse onto it, as on codex and antigravity. Resolved `env` and `headers`
+  values are escaped so pi reads them literally, and declared servers keep pi's
+  default `codemode` exposure; nested calls surface in the transcript as
+  `mcp__<server>__<tool>`
+  ([ADR 0049](adr/0049-pi-native-mcp-support.md)).
+- On all five, `${VAR}` values are resolved at the harness boundary. Your personal
   servers from the real config are kept alongside the declared set by default
   ([loaded](#loading-your-user-customizations)); an isolated run replaces them,
   so it sees only the declared set.
-- **Remote OAuth** isn't supported on `codex`, `hermes`, `antigravity` or
-  `opencode`: it needs an interactive browser flow the harness can't drive.
+- **Remote OAuth** isn't supported for declared `mcp:` servers on `codex`, `pi`,
+  `hermes`, `antigravity` or `opencode`: it needs an interactive browser flow
+  the harness can't drive.
 - **A stdio server that speaks only MCP 2026-07-28** works only on `claude-code`
-  2.1.292 or later. On `codex`, `hermes`, `antigravity` and `opencode`, the preflight stops the run with a
+  2.1.292 or later. On `codex`, `pi`, `hermes`, `antigravity` and `opencode`, the preflight stops the run with a
   configuration error
   ([ADR 0035](adr/0035-mcp-preflight-gates-modern-only-servers-on-the-backend.md)).
-- **`pi`** has no MCP by design
-  ([ADR 0010](adr/0010-pi-mcp-unsupported-by-design.md)). Expose the capability
-  as a CLI tool your skill drives, or as a pi extension, or run the eval on
-  another backend. Running an `mcp:` spec on `pi` fails with that guidance.
 
 See [MCP servers](spec-reference.md#mcp-servers-mcp) for the spec format.
 
@@ -505,7 +510,7 @@ hosted OAuth connector a spec can't declare. `--no-user-customizations`, or
 | `claude-code` | The `mcpServers` in your `~/.claude.json`, plus claude.ai connectors and the skills and plugins synced from claude.ai, the immediate child skill folders in `~/.claude/skills` (nested folders such as `synced/` are skipped, matching Claude Code's discovery), `CLAUDE.md`, `settings.json` (including hooks, permissions and env), and enabled user-scope plugins from the installed registry |
 | `codex` | The `[mcp_servers.*]` tables in your `~/.codex/config.toml`, your installed plugins (`~/.codex/plugins`, copied into the attempt), ChatGPT apps (`codex_apps`), `~/.codex/skills`, `AGENTS.md` / `AGENTS.override.md`, and `config.toml` settings (the top-level model pin is still stripped) |
 | `hermes` | `~/.hermes/skills` and `config.yaml` (`%LOCALAPPDATA%\hermes` on Windows), including `mcp_servers`; persona and memory remain excluded |
-| `pi` | Nothing: no MCP by design. The run records it as off, and warns only if a flag or the spec asked for it |
+| `pi` | Enabled `mcpServers` in your `~/.pi/agent/mcp.json` (resolving host `!command` and `$NAME` values, plus `mcp-auth.json` for OAuth tokens), `~/.pi/agent/skills`, the rules files `AGENTS.override.md` / `AGENTS.md` / `CLAUDE.md` / `SYSTEM.md` / `APPEND_SYSTEM.md`, and `settings.json`. Extensions (`~/.pi/agent/extensions`), prompt templates (`~/.pi/agent/prompts`), and `~/.agents/skills` are not loaded yet |
 | `antigravity` | The `mcpServers` in your `~/.gemini/config/mcp_config.json`, the immediate child skill folders in `~/.gemini/antigravity-cli/skills`, `~/.gemini/config/skills` and `~/.gemini/skills`, the rules files `AGENTS.md` / `GEMINI.md` in `~/.gemini` and `~/.gemini/config`, and `antigravity-cli/settings.json`. Nested skill folders are skipped, matching agy's discovery. Plugins and `config/rules/*.md` are not loaded yet |
 | `opencode` | The merged `config.json`, `opencode.json` and `opencode.jsonc` settings in `~/.config/opencode`, including `mcp` and plugins, `~/.config/opencode/skills` and `~/.config/opencode/skill`, `AGENTS.md`, and your `agent(s)`, `command(s)`, `mode(s)`, `plugin(s)` and `tool(s)` directories (copied into the attempt, preserving symlinks). A `wellknown` login can also load remote customizations; its MCP inventory is marked incomplete |
 
