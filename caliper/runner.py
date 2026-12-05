@@ -74,6 +74,9 @@ def run(
     refs = env.base.skill_refs
     skill_names = [r.name for r in refs]
     judged = any(t.expect for t in spec.tasks)
+    cli_version = harness.cli_version()
+    judge_cli_version = judge.cli_version() if judged else None
+    spec_dir = spec_path.resolve().parent
     snapshots = [snapshot_skill(r, env.base.forbidden_files) for r in refs]
     box = sandbox.SpecSandbox.from_spec(spec, spec_path)
     detector = activation.ActivationDetector(skill_names, harness.activation_tool_names)
@@ -101,7 +104,7 @@ def run(
             return f"{phase} exited {step.exit_code}"
 
         try:
-            with workdir.AttemptWorkdir(spec_path.parent) as wd:
+            with workdir.AttemptWorkdir(spec_dir) as wd:
                 try:
                     if reason := run_hook(wd, "setup"):
                         ended, retries = SetupFailed(reason), 0
@@ -211,8 +214,8 @@ def run(
         judge_effort=judge.effort,
         judge_model=pick(judge.model, (a.judge_model for a in ran), pfx="Judge: "),
         judge_prompt_version=judge.prompt_version if judged else None,
-        cli_version=harness.cli_version(),
-        judge_cli_version=judge.cli_version() if judged else None,
+        cli_version=cli_version,
+        judge_cli_version=judge_cli_version,
         era=rs.ERA_INSTALL_AND_DISCOVER,
         ablated=env.ablated,
         mcp_servers=sorted(env.base.mcp_servers or {}),

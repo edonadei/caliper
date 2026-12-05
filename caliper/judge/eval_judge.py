@@ -160,7 +160,7 @@ class EvalJudge(Judge):
             if path and not path.is_file():
                 ok, ev = False, f"assert script not found: {path}"
             else:
-                code = path.read_text() if path else script.strip()
+                code = path.read_text(encoding="utf-8") if path else script.strip()
                 ok, ev = _run_script(code, workdir, "assert")
             out.assert_passed, out.assert_evidence = ok, ev
         if task.expect and (harness := self._prompt_harness()) is None:

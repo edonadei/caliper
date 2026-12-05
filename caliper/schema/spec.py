@@ -120,19 +120,31 @@ class TaskSpec(_StrictModel):
     def planted_history(self, spec_dir: Path) -> list[PlantedTurn] | None:
         return load_history(spec_dir / self.history.strip()) if self.history else None
 
+    @pydantic.field_validator("expect", "assert_script", "history")
+    @classmethod
+    def _non_blank(cls, value: str | None, info: pydantic.ValidationInfo) -> str | None:
+        if value is not None and not value.strip():
+            key = (info.field_name or "").removesuffix("_script")
+            raise ValueError(f"`{key}:` is blank")
+        return value
+
+    @pydantic.field_validator("assert_script", "history")
+    @classmethod
+    def _check_file_refs(
+        cls, value: str | None, info: pydantic.ValidationInfo
+    ) -> str | None:
+        if value and (spec_dir := (info.context or {}).get("spec_dir")):
+            if info.field_name == "history":
+                load_history(spec_dir / value.strip())
+            elif (path := assert_script_path(value, spec_dir)) and not path.is_file():
+                raise ValueError(f"assert script not found: {path}")
+        return value
+
     @pydantic.model_validator(mode="after")
-    def validate_task(self, info: pydantic.ValidationInfo) -> TaskSpec:
-        for key in ("expect", "assert_script", "history"):
-            if (val := getattr(self, key)) is not None and not val.strip():
-                raise ValueError(f"`{key.removesuffix('_script')}:` is blank")
+    def _require_check(self) -> TaskSpec:
         if not self.expect and not self.assert_script and self.activates is None:
             msg = f"Task '{self.name}' must have at least one of: expect, assert, activates"
             raise ValueError(msg)
-        if spec_dir := (info.context or {}).get("spec_dir"):
-            path = assert_script_path(self.assert_script or "", spec_dir)
-            if path and not path.is_file():
-                raise ValueError(f"assert script not found: {path}")
-            self.planted_history(spec_dir)
         return self
 
 
@@ -208,23 +220,29 @@ class EvalSpec(_StrictModel):
     user_customizations: bool | None = None
     tasks: list[TaskSpec]
 
-    @pydantic.model_validator(mode="after")
-    def validate_spec(self) -> EvalSpec:
-        for name in self.mcp:
+    @pydantic.field_validator("mcp")
+    @classmethod
+    def validate_server_names(cls, value: dict[str, McpServer]) -> dict[str, McpServer]:
+        for name in value:
             if not re.fullmatch(r"[A-Za-z0-9_-]+", name):
                 msg = f"invalid MCP server name '{name}': must match [A-Za-z0-9_-]+"
                 raise ValueError(msg)
-        if not self.tasks:
+        return value
+
+    @pydantic.field_validator("tasks")
+    @classmethod
+    def validate_tasks(cls, value: list[TaskSpec]) -> list[TaskSpec]:
+        if not value:
             raise ValueError("a spec needs at least one task")
-        if dup := _first_duplicate(task.name for task in self.tasks):
+        if dup := _first_duplicate(task.name for task in value):
             raise ValueError(f"two tasks are named {dup!r}: task names must be unique")
-        self.tasks = [
+        value = [
             task if task.id else task.model_copy(update={"id": f"task-{index:03d}"})
-            for index, task in enumerate(self.tasks, 1)
+            for index, task in enumerate(value, 1)
         ]
-        if dup_id := _first_duplicate(task.id for task in self.tasks):
+        if dup_id := _first_duplicate(task.id for task in value):
             raise ValueError(f"two tasks have the id {dup_id!r}")
-        return self
+        return value
 
 
 # Spec file could not be read or parsed into a candidate spec.

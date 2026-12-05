@@ -20,7 +20,10 @@ _tags: dict[Popen, str] = {}
 
 PROCESS_TAG = "CALIPER_PROCESS_TAG"
 requested = _requested.is_set
-sleep_unless_stopped = _requested.wait
+
+
+def sleep_unless_stopped(seconds: float) -> bool:
+    return _requested.wait(timeout=seconds)
 
 
 def reset() -> None:
