@@ -1,58 +1,50 @@
-from __future__ import annotations
-
 from enum import Enum
+from pathlib import Path
 from typing import Annotated
 
 import typer
-from rich.console import Console
 
-from caliper.commands.diagnosis import BadInput, fail
+from caliper.commands.diagnosis import BadInput, console, fail, fail_on
 from caliper.reporter import print_results
 from caliper.runstore import RunStore, UnreadableRun, UnusableResultsRoot
 
-console = Console()
-
 
 class OutputFormat(str, Enum):
-    """What ``report``, ``compare`` and ``list`` can print. A typer choice, so an unknown
-    value is refused rather than silently rendered as a table."""
-
     TABLE = "table"
     JSON = "json"
 
 
+FormatOpt = Annotated[
+    OutputFormat,
+    typer.Option("--format", "-f", help="Output format: table or json"),
+]
+
+
+def resolve_run(
+    store: RunStore, ref: str, run: str | None = None, check: bool = False
+) -> Path:
+    if path := store.resolve(ref, run):
+        return path
+    if check:
+        with fail_on(UnusableResultsRoot):
+            store.check()
+    fail(BadInput(store.no_results(ref)))
+
+
 def report_cmd(
-    spec_or_file: Annotated[
-        str, typer.Argument(help="Spec name or path to results JSON")
-    ],
-    run: Annotated[
-        str | None, typer.Option("--run", help="Specific run timestamp")
-    ] = None,
-    fmt: Annotated[
-        OutputFormat, typer.Option("--format", "-f", help="Output format")
-    ] = OutputFormat.TABLE,
-    verbose: Annotated[bool, typer.Option("--verbose", "-v")] = False,
+    spec_or_file: str = typer.Argument(..., help="Spec name or path to results JSON"),
+    run: str | None = typer.Option(None, "--run", help="Specific run timestamp"),
+    fmt: FormatOpt = OutputFormat.TABLE,
+    verbose: bool = typer.Option(False, "--verbose", "-v"),
 ) -> None:
     store = RunStore.discover()
-    results_path = store.resolve(spec_or_file, run)
-    if results_path is None:
-        try:
-            store.check()
-        except UnusableResultsRoot as exc:
-            fail(exc)
-        fail(BadInput(store.no_results(spec_or_file)))
-
-    try:
-        results = store.load(results_path)
-    except UnreadableRun as exc:
-        fail(exc)
-
+    path = resolve_run(store, spec_or_file, run, check=True)
+    with fail_on(UnreadableRun):
+        res = store.load(path)
     if fmt is OutputFormat.JSON:
-        # Derive the run usage totals on the fly (never persisted on RunResults —
-        # see docs/CONTEXT.md → Run usage totals); the saved file keeps only the raw
-        # per-attempt usage.
-        data = results.model_dump(mode="json")
-        data["usage_totals"] = results.usage.model_dump(mode="json")
+        # Derive usage totals on the fly (docs/CONTEXT.md → Run usage totals).
+        data = res.model_dump(mode="json")
+        data["usage_totals"] = res.usage.model_dump(mode="json")
         console.print_json(data=data)
     else:
-        print_results(results, verbose=verbose)
+        print_results(res, verbose=verbose)

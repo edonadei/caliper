@@ -6,75 +6,56 @@ import ctypes
 import subprocess
 import sys
 import time
-from ctypes import wintypes
+from ctypes import wintypes as wt
 
 import psutil
 
 CREATE_SUSPENDED = 0x00000004
-_THREAD_SUSPEND_RESUME = 0x0002
-_INVALID_RESUME_COUNT = 0xFFFFFFFF
+_Q_ARGS = (wt.HANDLE, ctypes.c_int, wt.LPVOID, wt.DWORD, wt.LPDWORD)
 
 if sys.platform == "win32":
-    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    _kernel32.CreateJobObjectW.argtypes = (wintypes.LPVOID, wintypes.LPCWSTR)
-    _kernel32.CreateJobObjectW.restype = wintypes.HANDLE
-    _kernel32.AssignProcessToJobObject.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
-    _kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
-    _kernel32.TerminateJobObject.argtypes = (wintypes.HANDLE, wintypes.UINT)
-    _kernel32.TerminateJobObject.restype = wintypes.BOOL
-    _kernel32.OpenThread.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
-    _kernel32.OpenThread.restype = wintypes.HANDLE
-    _kernel32.ResumeThread.argtypes = (wintypes.HANDLE,)
-    _kernel32.ResumeThread.restype = wintypes.DWORD
-    _kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
-    _kernel32.CloseHandle.restype = wintypes.BOOL
-    _kernel32.QueryInformationJobObject.argtypes = (
-        wintypes.HANDLE,
-        ctypes.c_int,
-        wintypes.LPVOID,
-        wintypes.DWORD,
-        wintypes.LPDWORD,
-    )
-    _kernel32.QueryInformationJobObject.restype = wintypes.BOOL
-
-_JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION = 1
+    _k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    for _name, _args, _res in (
+        ("CreateJobObjectW", (wt.LPVOID, wt.LPCWSTR), wt.HANDLE),
+        ("AssignProcessToJobObject", (wt.HANDLE, wt.HANDLE), wt.BOOL),
+        ("TerminateJobObject", (wt.HANDLE, wt.UINT), wt.BOOL),
+        ("OpenThread", (wt.DWORD, wt.BOOL, wt.DWORD), wt.HANDLE),
+        ("ResumeThread", (wt.HANDLE,), wt.DWORD),
+        ("CloseHandle", (wt.HANDLE,), wt.BOOL),
+        ("QueryInformationJobObject", _Q_ARGS, wt.BOOL),
+    ):
+        _fn = getattr(_k32, _name)
+        _fn.argtypes, _fn.restype = _args, _res
 
 
 class _BasicAccounting(ctypes.Structure):
     _fields_ = [
-        ("TotalUserTime", wintypes.LARGE_INTEGER),
-        ("TotalKernelTime", wintypes.LARGE_INTEGER),
-        ("ThisPeriodTotalUserTime", wintypes.LARGE_INTEGER),
-        ("ThisPeriodTotalKernelTime", wintypes.LARGE_INTEGER),
-        ("TotalPageFaultCount", wintypes.DWORD),
-        ("TotalProcesses", wintypes.DWORD),
-        ("ActiveProcesses", wintypes.DWORD),
-        ("TotalTerminatedProcesses", wintypes.DWORD),
+        *((f"t{i}", wt.LARGE_INTEGER) for i in range(4)),
+        *((n, wt.DWORD) for n in ("PageFaults", "Total", "ActiveProcesses", "Term")),
     ]
+
+
+def _check(value: int, bad: int | None = None) -> int:
+    if sys.platform == "win32" and (value == bad if bad is not None else not value):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return value
 
 
 def assign_and_resume(process: subprocess.Popen) -> int:
     """Assign before the launcher can start children, then resume its thread."""
     if sys.platform != "win32":
         return 0
-    job = _kernel32.CreateJobObjectW(None, None)
-    if not job:
-        raise ctypes.WinError(ctypes.get_last_error())
+    job = _check(_k32.CreateJobObjectW(None, None))
     try:
         handle = int(getattr(process, "_handle"))  # noqa: B009 - Windows-only CPython attribute
-        if not _kernel32.AssignProcessToJobObject(job, handle):
-            raise ctypes.WinError(ctypes.get_last_error())
-        threads = psutil.Process(process.pid).threads()
-        if not threads:
+        _check(_k32.AssignProcessToJobObject(job, handle))
+        if not (threads := psutil.Process(process.pid).threads()):
             raise OSError("suspended MCP launcher has no thread to resume")
-        thread = _kernel32.OpenThread(_THREAD_SUSPEND_RESUME, False, threads[0].id)
-        if not thread:
-            raise ctypes.WinError(ctypes.get_last_error())
+        thread = _check(_k32.OpenThread(0x0002, False, threads[0].id))
         try:
-            if _kernel32.ResumeThread(thread) == _INVALID_RESUME_COUNT:
-                raise ctypes.WinError(ctypes.get_last_error())
+            _check(_k32.ResumeThread(thread), bad=0xFFFFFFFF)
         finally:
-            _kernel32.CloseHandle(thread)
+            _k32.CloseHandle(thread)
         return job
     except Exception:
         close(job)
@@ -82,34 +63,17 @@ def assign_and_resume(process: subprocess.Popen) -> int:
 
 
 def close(job: int, timeout: float = 2.0) -> None:
-    """End every process in the job, including children of an exited launcher.
-
-    ``TerminateJobObject`` only starts the termination, so wait (up to
-    ``timeout``) until the job reports no active process, as the POSIX branch
-    waits on its process group: a caller that returns must leave no survivor.
-    """
+    """End every process in the job and wait up to ``timeout`` for exit."""
     if sys.platform != "win32":
         return
     try:
-        if not _kernel32.TerminateJobObject(job, 1):
-            raise ctypes.WinError(ctypes.get_last_error())
-        deadline = time.monotonic() + timeout
-        while _active_processes(job) and time.monotonic() < deadline:
+        _check(_k32.TerminateJobObject(job, 1))
+        deadline, info = time.monotonic() + timeout, _BasicAccounting()
+        ref, size = ctypes.byref(info), ctypes.sizeof(info)
+        query = _k32.QueryInformationJobObject
+        while time.monotonic() < deadline and query(job, 1, ref, size, None):
+            if not info.ActiveProcesses:
+                break
             time.sleep(0.01)
     finally:
-        _kernel32.CloseHandle(job)
-
-
-def _active_processes(job: int) -> int:
-    if sys.platform != "win32":
-        return 0
-    info = _BasicAccounting()
-    if not _kernel32.QueryInformationJobObject(
-        job,
-        _JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION,
-        ctypes.byref(info),
-        ctypes.sizeof(info),
-        None,
-    ):
-        return 0  # Unqueryable: nothing more to wait on.
-    return info.ActiveProcesses
+        _k32.CloseHandle(job)

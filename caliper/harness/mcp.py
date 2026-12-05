@@ -1,28 +1,9 @@
-"""Shared MCP resolution used by every backend that materializes ``mcp:`` servers.
-
-This module owns the two rules every MCP-capable backend must agree on:
-
-- **The secret rule** (docs/adr/0009-mcp-secrets-interpolated-at-the-harness-boundary.md):
-  a declared server's secrets are referenced by host environment variable as
-  ``${VAR}`` and resolved at the harness boundary (never written into the
-  committed spec), so an unset var is a configuration error surfaced here
-  rather than an opaque connect-time failure.
-- **The shape rule**: which fields a resolved server carries per transport —
-  ``url``/``headers`` for a remote server, ``command``/``args``/``env`` for a
-  stdio one — and that ``${VAR}`` is honored in ``env`` values, ``headers``
-  values, and a remote ``url``, never in ``command``/``args``.
-
-``resolve_servers`` applies both rules once; a backend is left with only its
-config-key spelling (e.g. codex renames ``headers`` to ``http_headers``, see
-docs/adr/0011-codex-remote-mcp-uses-static-http-headers-not-env-indirection.md).
-"""
+"""Shared MCP secret interpolation, rendering, and stdio preflight (docs/adr/0009, 0011)."""
 
 from __future__ import annotations
 
-import contextlib
 import json
 import os
-import queue
 import re
 import shutil
 import signal
@@ -32,68 +13,59 @@ import tempfile
 import threading
 import time
 from collections.abc import Generator
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 
 import psutil
 
 from caliper import cancel
+from caliper.harness import windows_job
 from caliper.harness.base import HarnessConfigurationError, RunContext
 from caliper.schema.spec import McpServer
 
-# A ``${VAR}`` reference inside an MCP server field (stdio ``env`` values, remote
-# ``headers`` values, a remote ``url``). Only this exact form is honored.
 ENV_VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
-_PREFLIGHT_TIMEOUT = 15.0
-# A server may answer ``initialize`` with any revision it supports rather than
-# the one proposed; the agent's own MCP client does the real negotiation.
-_KNOWN_PROTOCOL_VERSIONS = frozenset(
-    {"2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"}
-)
-# 2026-07-28 drops the initialize handshake: every request carries the version
-# and client identity in ``params._meta`` instead (docs/adr/0035).
-_MODERN_PROTOCOL_VERSION = "2026-07-28"
+_KNOWN_VERSIONS = frozenset({"2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"})
+# MCP 2026-07-28 sends version and client identity in params._meta (docs/adr/0035).
+_MODERN = "2026-07-28"
+_CLIENT = {"name": "caliper-preflight", "version": "1"}
+_INIT = {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": _CLIENT}
 _MODERN_META = {
-    "io.modelcontextprotocol/protocolVersion": _MODERN_PROTOCOL_VERSION,
-    "io.modelcontextprotocol/clientInfo": {"name": "caliper-preflight", "version": "1"},
+    "io.modelcontextprotocol/protocolVersion": _MODERN,
+    "io.modelcontextprotocol/clientInfo": _CLIENT,
     "io.modelcontextprotocol/clientCapabilities": {},
 }
-_UNSUPPORTED_PROTOCOL_VERSION = -32022
-# Claude Code reads ``ttlMs`` as a JavaScript number, so 1.0 is a valid integer.
-_MAX_SAFE_INTEGER = 2**53 - 1
-# Claude Code gives up on ``server/discover`` after about 3 seconds.
-_DISCOVER_TIMEOUT = 3.0
+_METHOD_NOT_FOUND = {"error": {"code": -32601, "message": "Method not found"}}
 
 
 class McpPreflightInterrupted(Exception):
     """Cooperative cancellation while checking a declared MCP server."""
 
 
+def _shape(obj: object, **spec: type) -> dict | None:
+    if not isinstance(obj, dict):
+        return None
+    return obj if all(isinstance(obj.get(k), t) for k, t in spec.items()) else None
+
+
 def resolve_declared_paths(
     declared: dict[str, McpServer], spec_dir: Path
 ) -> dict[str, McpServer]:
-    """Anchor explicitly relative stdio paths to the spec, not the attempt cwd."""
+    """Anchor explicitly relative stdio paths to the spec directory."""
 
-    def anchored(value: str) -> str:
-        if value.startswith(("./", "../")):
-            return str((spec_dir / value).resolve())
-        return value
+    def fix(val: str) -> str:
+        return str((spec_dir / val).resolve()) if val.startswith(("./", "../")) else val
 
-    return {
-        name: (
-            server.model_copy(
-                update={
-                    "command": (
-                        anchored(server.command) if server.command is not None else None
-                    ),
-                    "args": [anchored(arg) for arg in server.args],
-                }
-            )
-            if not server.is_remote
-            else server
-        )
-        for name, server in declared.items()
-    }
+    out: dict[str, McpServer] = {}
+    for name, srv in declared.items():
+        if srv.is_remote:
+            out[name] = srv
+            continue
+        cmd = fix(srv.command) if srv.command is not None else None
+        upd = {"command": cmd, "args": [fix(a) for a in srv.args]}
+        out[name] = srv.model_copy(update=upd)
+    return out
 
 
 def preflight_stdio_servers(
@@ -102,511 +74,249 @@ def preflight_stdio_servers(
     extra_path: list[str] | None = None,
     env: dict[str, str] | None = None,
     cwd: str | None = None,
-    timeout: float = _PREFLIGHT_TIMEOUT,
+    timeout: float = 15.0,
     speaks_modern: bool = False,
 ) -> None:
-    """Verify each local server in its prepared attempt before the agent starts.
-
-    A successful process spawn is insufficient: a dead script can exit at once,
-    or a process can stay alive without speaking MCP. Bound the MCP exchange so
-    neither failure becomes a scored attempt or a hanging agent. ``timeout``
-    bounds the whole check across every server; an attempt passes its
-    ``--timeout`` so a server that starts slowly gets the same budget the agent
-    would. ``speaks_modern`` says the agent's own client speaks MCP 2026-07-28:
-    preflight then opens the way that client does, and a server that speaks
-    only 2026-07-28 passes only then (docs/adr/0035).
-    """
+    """Verify each local stdio server speaks MCP before the agent starts (docs/adr/0035)."""
     deadline = time.monotonic() + timeout
+
+    @contextmanager
+    def open_srv(
+        srv: ResolvedMcpServer, srv_name: str
+    ) -> Generator[_Session, None, None]:
+        with tempfile.TemporaryDirectory(prefix="caliper-mcp-preflight-") as tmp:
+            path = os.pathsep.join([*(extra_path or ()), os.environ.get("PATH", "")])
+            proc_env = {"HOME": tmp, "PATH": path} if env is None else dict(env)
+            if env is None and sys.platform == "win32" and "SystemRoot" in os.environ:
+                proc_env["SystemRoot"] = os.environ["SystemRoot"]  # noqa: SIM112 - Windows spells it so
+            proc_env.update(srv.env)
+            assert srv.command is not None
+            cmd = shutil.which(srv.command, path=proc_env.get("PATH")) or srv.command
+            pipe = subprocess.PIPE
+            flags = windows_job.CREATE_SUSPENDED if os.name == "nt" else 0
+            proc = subprocess.Popen(
+                [cmd, *srv.args],
+                stdin=pipe,
+                stdout=pipe,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                encoding="utf-8",
+                cwd=str(cwd or tmp),
+                env=proc_env,
+                start_new_session=os.name == "posix",
+                creationflags=flags,
+            )
+            job = 0
+            try:
+                job = windows_job.assign_and_resume(proc)
+                with cancel.track(proc):
+                    yield _Session(proc, srv_name, deadline, timeout)
+            finally:
+                _terminate(proc, job)
+
     for name, server in resolve_servers(declared).items():
         if cancel.requested():
             raise McpPreflightInterrupted
         if server.is_remote:
             continue
-
-        def spawn(server: ResolvedMcpServer = server):
-            return _spawned(server, extra_path=extra_path, env=env, cwd=cwd)
-
         try:
-            if speaks_modern:
-                _check_discover_first(spawn, name, deadline, timeout)
-            else:
-                _check_initialize_first(spawn, name, deadline, timeout)
+            with open_srv(server, name) as sess:
+                if speaks_modern:
+                    if (resp := sess.probe()) is not None:
+                        if (disc := sess.discovery(resp)) is not None:
+                            sess.check_tools(disc["capabilities"], _MODERN_META)
+                            sess.still_running("discovery")
+                        else:
+                            sess.legacy()
+                        continue
+                else:
+                    if "result" in (resp := sess.call("initialize", _INIT)):
+                        sess.legacy(resp)
+                        continue
+                    if (resp := sess.probe()) is None or sess.discovery(resp) is None:
+                        raise sess.fail("rejected initialize")
+                    msg = (
+                        f"speaks only MCP {_MODERN}, which this backend's agent cannot connect "
+                        f"to. Use a server that also answers initialize, or a backend that speaks {_MODERN}."
+                    )
+                    raise sess.fail(msg)
+            with open_srv(server, name) as sess:
+                sess.legacy()
         except (OSError, ValueError) as exc:
-            raise HarnessConfigurationError(
-                f"MCP server '{name}' failed to start: {exc}"
-            ) from exc
+            msg = f"MCP server '{name}' failed to start: {exc}"
+            raise HarnessConfigurationError(msg) from exc
 
 
-@contextlib.contextmanager
-def _spawned(
-    server: ResolvedMcpServer,
-    *,
-    extra_path: list[str] | None,
-    env: dict[str, str] | None,
-    cwd: str | None,
-) -> Generator[subprocess.Popen, None, None]:
-    """Start ``server``, and stop it and every process it started afterwards."""
-    if os.name == "nt":
-        from caliper.harness import windows_job
-    else:
-        windows_job = None
-    with tempfile.TemporaryDirectory(prefix="caliper-mcp-preflight-") as tmp_dir:
-        # Keep preflight as narrow as the attempt's environment, so a
-        # server cannot pass by relying on an ambient host variable.
-        process_env = (
-            dict(env)
-            if env is not None
-            else {
-                "HOME": tmp_dir,
-                "PATH": os.pathsep.join(
-                    [*(extra_path or []), os.environ.get("PATH", "")]
-                ),
-            }
-        )
-        if env is None and sys.platform == "win32" and "SystemRoot" in os.environ:
-            process_env["SystemRoot"] = os.environ["SystemRoot"]  # noqa: SIM112 - Windows spells it so
-        process_env.update(server.env)
-        assert server.command is not None
-        command = (
-            shutil.which(server.command, path=process_env.get("PATH")) or server.command
-        )
-        process = subprocess.Popen(
-            [command, *server.args],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            text=True,
-            encoding="utf-8",
-            cwd=str(cwd or tmp_dir),
-            env=process_env,
-            start_new_session=os.name == "posix",
-            creationflags=(
-                windows_job.CREATE_SUSPENDED if windows_job is not None else 0
-            ),
-        )
-        job = None
-        try:
-            if windows_job is not None:
-                job = windows_job.assign_and_resume(process)
-            with cancel.track(process):
-                yield process
-        finally:
-            if os.name == "posix":
-                # Capture children before terminating the launcher;
-                # reparenting would otherwise hide them from the walk.
-                descendants: set[psutil.Process] = set()
-                with contextlib.suppress(psutil.Error):
-                    descendants.update(
-                        psutil.Process(process.pid).children(recursive=True)
-                    )
-                with contextlib.suppress(OSError):
-                    os.killpg(process.pid, signal.SIGTERM)
-                with contextlib.suppress(subprocess.TimeoutExpired):
-                    process.wait(timeout=1)
-                # The launcher can exit before another group member.
-                with contextlib.suppress(OSError):
-                    os.killpg(process.pid, signal.SIGKILL)
-                for child in descendants:
-                    with contextlib.suppress(psutil.NoSuchProcess, psutil.AccessDenied):
-                        child.kill()
-                psutil.wait_procs(list(descendants), timeout=1)
-            elif job is not None:
-                windows_job.close(job)
-            elif process.poll() is None:
-                process.kill()
+def _terminate(proc: subprocess.Popen[str], job: int) -> None:
+    if os.name == "posix":
+        kids: list[psutil.Process] = []
+        with suppress(psutil.Error):
+            kids = psutil.Process(proc.pid).children(recursive=True)
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            with suppress(OSError, subprocess.TimeoutExpired):
+                os.killpg(proc.pid, sig)
+                if sig is signal.SIGTERM:
+                    proc.wait(timeout=1)
+        for kid in kids:
+            with suppress(psutil.Error):
+                kid.kill()
+        psutil.wait_procs(kids, timeout=1)
+    elif job:
+        windows_job.close(job)
+    elif proc.poll() is None:
+        proc.kill()
+    with suppress(subprocess.TimeoutExpired):
+        proc.wait(timeout=1)
+        return
+    proc.kill()
+    proc.wait(timeout=1)
+
+
+class _Session:
+    """Bounded JSON-RPC 2.0 session over one spawned stdio MCP server."""
+
+    def __init__(
+        self, proc: subprocess.Popen[str], name: str, deadline: float, timeout: float
+    ) -> None:
+        assert proc.stdin is not None
+        assert proc.stdout is not None
+        self.proc, self.stdin, self.stdout = proc, proc.stdin, proc.stdout
+        self.name, self.deadline, self.timeout, self._id = name, deadline, timeout, 0
+
+    def fail(self, detail: str) -> HarnessConfigurationError:
+        return HarnessConfigurationError(f"MCP server '{self.name}' {detail}")
+
+    def _unsupported(self, supported: object) -> HarnessConfigurationError:
+        extra = ""
+        if isinstance(supported, list) and supported:
+            extra = f" (it supports {', '.join(map(str, supported))})"
+        return self.fail(f"does not support MCP {_MODERN}{extra}")
+
+    def call(self, method: str, params: dict | None = None, mode: str = "") -> dict:
+        notify, discover = mode == "notify", mode == "discover"
+        req: dict = {"jsonrpc": "2.0", "method": method}
+        if not notify:
+            self._id += 1
+            req["id"] = self._id
+        if params is not None:
+            req["params"] = params
+        done, out, err = threading.Event(), [], []
+
+        def send(msg: dict) -> None:
+            self.stdin.write(json.dumps(msg) + "\n")
+            self.stdin.flush()
+
+        def run() -> None:
             try:
-                process.wait(timeout=1)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait(timeout=1)
+                send(req)
+                if notify:
+                    out.append({})
+                    return
+                while True:
+                    if not (line := self.stdout.readline()):
+                        if cancel.requested():
+                            raise McpPreflightInterrupted
+                        raise self.fail(f"exited before answering {method}")
+                    if not isinstance(resp := json.loads(line), dict):
+                        raise self.fail("sent an invalid response")
+                    if "method" in resp and "id" in resp:
+                        ping = resp["method"] == "ping"
+                        body = {"result": {}} if ping else _METHOD_NOT_FOUND
+                        send({"jsonrpc": "2.0", "id": resp["id"], **body})
+                    elif resp.get("id") == req["id"]:
+                        both = "result" in resp and resp.get("error") is not None
+                        if resp.get("jsonrpc") != "2.0" or both:
+                            raise self.fail(f"sent an invalid response to {method}")
+                        out.append(resp)
+                        return
+            except BaseException as exc:  # noqa: BLE001 - re-raised on calling thread
+                err.append(exc)
+            finally:
+                done.set()
 
-
-def _check_initialize_first(spawn, name: str, deadline: float, timeout: float) -> None:
-    """Check a server the way an agent that speaks only legacy MCP opens it."""
-    with spawn() as process:
-        response = _exchange(process, _initialize(1), name, deadline, timeout)
-        if "result" in response:
-            _initialized(process, response["result"], 2, name, deadline, timeout)
-            _still_running(process, name, "initialization")
-            return
-        # Discovery runs only after that rejection so a legacy server never
-        # sees a request it may not handle. It only tells a 2026-07-28 server,
-        # which this backend's agent cannot open, from a broken one.
-        try:
-            response = _probe(process, 2, name, deadline)
-        except (HarnessConfigurationError, ValueError) as exc:
-            raise _rejected(name) from exc
-        if (unsupported := _unsupported_reply(name, response)) is not None:
-            raise unsupported
-        if not _is_discovery(response):
-            raise _rejected(name)
-        if _MODERN_PROTOCOL_VERSION not in response["result"]["supportedVersions"]:
-            raise _unsupported(name, response["result"]["supportedVersions"])
-        raise HarnessConfigurationError(
-            f"MCP server '{name}' speaks only MCP {_MODERN_PROTOCOL_VERSION}, "
-            "which this backend's agent cannot connect to. Use a server that "
-            "also answers initialize, or a backend that speaks "
-            f"{_MODERN_PROTOCOL_VERSION}."
-        )
-
-
-def _check_discover_first(spawn, name: str, deadline: float, timeout: float) -> None:
-    """Check a server the way an agent that speaks MCP 2026-07-28 opens it.
-
-    The stdio transport's fallback: ``server/discover`` first, and
-    ``initialize`` only when the reply is not a discovery or a recognized
-    2026-07-28 error. Claude Code stays on 2026-07-28 with a server that
-    speaks both revisions, so that is the exchange preflight checks.
-    """
-    with spawn() as process:
-        try:
-            response = _probe(process, 1, name, deadline)
-        except (HarnessConfigurationError, ValueError):
-            # A legacy server may stay silent, exit or garble on an unknown
-            # request. A read may still be waiting on this process, so fall
-            # back on a fresh one.
-            response = None
-        if response is not None:
-            if (unsupported := _unsupported_reply(name, response)) is not None:
-                raise unsupported
-            if _is_discovery(response):
-                _discovered(process, response["result"], 2, name, deadline, timeout)
-                _still_running(process, name, "discovery")
-            else:
-                _fall_back(process, 2, name, deadline, timeout)
-            return
-    with spawn() as process:
-        _fall_back(process, 1, name, deadline, timeout)
-
-
-def _fall_back(
-    process: subprocess.Popen,
-    request_id: int,
-    name: str,
-    deadline: float,
-    timeout: float,
-) -> None:
-    """Open a server that did not answer discovery as a legacy server."""
-    response = _exchange(process, _initialize(request_id), name, deadline, timeout)
-    if "result" not in response:
-        raise _rejected(name)
-    _initialized(process, response["result"], request_id + 1, name, deadline, timeout)
-    _still_running(process, name, "initialization")
-
-
-def _still_running(process: subprocess.Popen, name: str, stage: str) -> None:
-    try:
-        process.wait(timeout=0.05)
-    except subprocess.TimeoutExpired:
-        return
-    raise HarnessConfigurationError(f"MCP server '{name}' exited after {stage}")
-
-
-def _initialize(request_id: int) -> dict:
-    return {
-        "jsonrpc": "2.0",
-        "id": request_id,
-        "method": "initialize",
-        "params": {
-            "protocolVersion": "2025-03-26",
-            "capabilities": {},
-            "clientInfo": {"name": "caliper-preflight", "version": "1"},
-        },
-    }
-
-
-def _rejected(name: str) -> HarnessConfigurationError:
-    return HarnessConfigurationError(f"MCP server '{name}' rejected initialize")
-
-
-def _send(process: subprocess.Popen, message: dict) -> None:
-    assert process.stdin is not None
-    process.stdin.write(json.dumps(message) + "\n")
-    process.stdin.flush()
-
-
-def _bounded(work, deadline: float, timeout_message: str):
-    """Run blocking pipe I/O off-thread so the deadline and Ctrl-C still apply.
-
-    A server that stops reading stdin can block a write indefinitely; the
-    caller's cleanup kills the process, which releases the abandoned worker.
-    """
-    outcome: queue.Queue[tuple[bool, object]] = queue.Queue(maxsize=1)
-
-    def run() -> None:
-        try:
-            outcome.put((True, work()))
-        except BaseException as exc:  # noqa: BLE001 — re-raised on the calling thread
-            outcome.put((False, exc))
-
-    threading.Thread(target=run, daemon=True).start()
-    while True:
-        if cancel.requested():
-            raise McpPreflightInterrupted
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise HarnessConfigurationError(timeout_message)
-        try:
-            ok, value = outcome.get(timeout=min(0.05, remaining))
-        except queue.Empty:
-            continue
-        if ok:
-            return value
-        if isinstance(value, BaseException):
-            raise value
-        raise RuntimeError(str(value))
-
-
-def _exchange(
-    process: subprocess.Popen,
-    request: dict,
-    name: str,
-    deadline: float,
-    timeout: float,
-) -> dict:
-    """Read the matching MCP response, ignoring intervening notifications.
-
-    The response may carry ``result`` or ``error``; the caller decides what a
-    rejection means.
-    """
-
-    def work() -> dict:
-        _send(process, request)
-        assert process.stdout is not None
+        threading.Thread(target=run, daemon=True).start()
+        verb = "accept" if notify else "answer"
+        limit = 3.0 if discover else self.timeout
+        dl = min(self.deadline, time.monotonic() + 3.0) if discover else self.deadline
         while True:
-            line = process.stdout.readline()
-            if not line:
-                if cancel.requested():
-                    raise McpPreflightInterrupted
-                raise HarnessConfigurationError(
-                    f"MCP server '{name}' exited before answering {request['method']}"
-                )
-            response = json.loads(line)
-            if not isinstance(response, dict):
-                raise HarnessConfigurationError(
-                    f"MCP server '{name}' sent an invalid response"
-                )
-            if "method" in response and "id" in response:
-                # We advertise no client capabilities, so a server-initiated
-                # request other than ping cannot be served. Reply rather than
-                # leaving the server waiting; IDs are independent in each
-                # direction.
-                _send(
-                    process,
-                    {
-                        "jsonrpc": "2.0",
-                        "id": response["id"],
-                        **(
-                            {"result": {}}
-                            if response["method"] == "ping"
-                            else {
-                                "error": {
-                                    "code": -32601,
-                                    "message": "Method not found",
-                                }
-                            }
-                        ),
-                    },
-                )
-                continue
-            if response.get("id") == request["id"]:
-                # What the agents' JSON-RPC clients drop: either way the agent
-                # would never see this answer. ``error: null`` beside a result
-                # is let through, as codex accepts it.
-                if response.get("jsonrpc") != "2.0" or (
-                    "result" in response and response.get("error") is not None
-                ):
-                    raise HarnessConfigurationError(
-                        f"MCP server '{name}' sent an invalid response to "
-                        f"{request['method']}"
-                    )
-                return response
+            if cancel.requested():
+                raise McpPreflightInterrupted
+            if (left := dl - time.monotonic()) <= 0:
+                raise self.fail(f"did not {verb} {method} within {limit:g} seconds")
+            if done.wait(min(0.05, left)):
+                if err:
+                    raise err[0]
+                return out[0]
 
-    return _bounded(
-        work,
-        deadline,
-        f"MCP server '{name}' did not answer {request['method']} within "
-        f"{timeout:g} seconds",
-    )
-
-
-def _list_tools(
-    process: subprocess.Popen,
-    request_id: int,
-    name: str,
-    deadline: float,
-    timeout: float,
-    meta: dict | None = None,
-) -> dict:
-    request: dict = {"jsonrpc": "2.0", "id": request_id, "method": "tools/list"}
-    if meta is not None:
-        request["params"] = {"_meta": meta}
-    response = _exchange(process, request, name, deadline, timeout)
-    result = response.get("result")
-    if (
-        not isinstance(result, dict)
-        or not isinstance(result.get("tools"), list)
-        # Claude Code ignores a 2026-07-28 reply that carries ``error: null``
-        # beside its result; codex accepts one on the legacy path.
-        or (meta is not None and "error" in response)
-    ):
-        raise HarnessConfigurationError(f"MCP server '{name}' did not list tools")
-    # The agents' MCP clients refuse a tool without these, so it would never
-    # reach the agent.
-    if not all(
-        isinstance(tool, dict)
-        and isinstance(tool.get("name"), str)
-        and isinstance(tool.get("inputSchema"), dict)
-        for tool in result["tools"]
-    ):
-        raise HarnessConfigurationError(
-            f"MCP server '{name}' listed a tool without a name and inputSchema"
-        )
-    return result
-
-
-def _initialized(
-    process: subprocess.Popen,
-    result: object,
-    tools_id: int,
-    name: str,
-    deadline: float,
-    timeout: float,
-) -> None:
-    """Check a server that answered ``initialize``, as the agent's client would."""
-    if (
-        not isinstance(result, dict)
-        or result.get("protocolVersion") not in _KNOWN_PROTOCOL_VERSIONS
-        or not isinstance(result.get("capabilities"), dict)
-        or not isinstance(result.get("serverInfo"), dict)
-        or not isinstance(result["serverInfo"].get("name"), str)
-        or not isinstance(result["serverInfo"].get("version"), str)
-    ):
-        raise HarnessConfigurationError(
-            f"MCP server '{name}' returned an invalid initialization"
-        )
-    _bounded(
-        lambda: _send(
-            process, {"jsonrpc": "2.0", "method": "notifications/initialized"}
-        ),
-        deadline,
-        f"MCP server '{name}' did not accept "
-        f"notifications/initialized within {timeout:g} seconds",
-    )
-    if "tools" in result["capabilities"]:
-        _list_tools(process, tools_id, name, deadline, timeout)
-
-
-def _probe(
-    process: subprocess.Popen, request_id: int, name: str, deadline: float
-) -> dict:
-    """Send ``server/discover``, waiting only as long as Claude Code does.
-
-    A legacy server may stay silent on an unknown request.
-    """
-    return _exchange(
-        process,
-        {
-            "jsonrpc": "2.0",
-            "id": request_id,
-            "method": "server/discover",
-            "params": {"_meta": _MODERN_META},
-        },
-        name,
-        min(deadline, time.monotonic() + _DISCOVER_TIMEOUT),
-        _DISCOVER_TIMEOUT,
-    )
-
-
-def _is_discovery(response: dict) -> bool:
-    result = response.get("result")
-    return (
-        "error" not in response
-        and isinstance(result, dict)
-        and isinstance(result.get("supportedVersions"), list)
-        and isinstance(result.get("capabilities"), dict)
-    )
-
-
-def _unsupported_reply(name: str, response: dict) -> HarnessConfigurationError | None:
-    """An ``UnsupportedProtocolVersion`` reply: a live 2026-era server, but one
-    that is not to be opened with ``initialize`` either."""
-    error = response.get("error")
-    if (
-        not isinstance(error, dict)
-        or error.get("code") != _UNSUPPORTED_PROTOCOL_VERSION
-    ):
+    def probe(self) -> dict | None:
+        with suppress(HarnessConfigurationError, ValueError):
+            return self.call("server/discover", {"_meta": _MODERN_META}, "discover")
         return None
-    data = error.get("data")
-    return _unsupported(name, data.get("supported") if isinstance(data, dict) else None)
 
+    def discovery(self, resp: dict) -> dict | None:
+        if (err := _shape(resp.get("error"))) and err.get("code") == -32022:
+            data = _shape(err.get("data"))
+            raise self._unsupported(data.get("supported") if data else None)
+        res = _shape(resp.get("result"), supportedVersions=list, capabilities=dict)
+        if not res or "error" in resp:
+            return None
+        if _MODERN not in res["supportedVersions"]:
+            raise self._unsupported(res["supportedVersions"])
+        return res
 
-def _discovered(
-    process: subprocess.Popen,
-    result: dict,
-    tools_id: int,
-    name: str,
-    deadline: float,
-    timeout: float,
-) -> None:
-    """Check a server that answered ``server/discover``, as Claude Code would."""
-    if _MODERN_PROTOCOL_VERSION not in result["supportedVersions"]:
-        raise _unsupported(name, result["supportedVersions"])
-    if "tools" not in result["capabilities"]:
-        return
-    tools = _list_tools(process, tools_id, name, deadline, timeout, _MODERN_META)
-    # Claude Code accepts a tool list that leaves these out, but drops the
-    # server's tools when one holds a value 2026-07-28 does not allow.
-    ttl = tools.get("ttlMs", 0)
-    if (
-        tools.get("resultType", "complete") != "complete"
-        or type(ttl) not in (int, float)
-        or not 0 <= ttl <= _MAX_SAFE_INTEGER
-        or ttl != int(ttl)
-        or tools.get("cacheScope", "public") not in ("public", "private")
-    ):
-        raise HarnessConfigurationError(
-            f"MCP server '{name}' listed tools with an invalid resultType, ttlMs "
-            "or cacheScope"
-        )
+    def check_tools(self, caps: dict, meta: dict | None = None) -> None:
+        if "tools" not in caps:
+            return
+        resp = self.call("tools/list", {"_meta": meta} if meta else None)
+        res = _shape(resp.get("result"), tools=list)
+        if not res or (meta and "error" in resp):
+            raise self.fail("did not list tools")
+        if not all(_shape(t, name=str, inputSchema=dict) for t in res["tools"]):
+            raise self.fail("listed a tool without a name and inputSchema")
+        if not meta:
+            return
+        ttl = res.get("ttlMs", 0)
+        ok_ttl = type(ttl) in (int, float) and 0 <= ttl <= 2**53 - 1 and ttl == int(ttl)
+        bad_scope = res.get("cacheScope", "public") not in ("public", "private")
+        if res.get("resultType", "complete") != "complete" or not ok_ttl or bad_scope:
+            raise self.fail(
+                "listed tools with an invalid resultType, ttlMs or cacheScope"
+            )
 
+    def still_running(self, stage: str) -> None:
+        with suppress(subprocess.TimeoutExpired):
+            self.proc.wait(timeout=0.05)
+            raise self.fail(f"exited after {stage}")
 
-def _unsupported(name: str, supported: object) -> HarnessConfigurationError:
-    """A live 2026-era server that shares no protocol version with preflight."""
-    message = f"MCP server '{name}' does not support MCP {_MODERN_PROTOCOL_VERSION}"
-    if isinstance(supported, list) and supported:
-        message += f" (it supports {', '.join(map(str, supported))})"
-    return HarnessConfigurationError(message)
+    def legacy(self, resp: dict | None = None) -> None:
+        if resp is None and "result" not in (resp := self.call("initialize", _INIT)):
+            raise self.fail("rejected initialize")
+        res = _shape(resp["result"], capabilities=dict, serverInfo=dict)
+        info = _shape(res["serverInfo"], name=str, version=str) if res else None
+        if not res or res.get("protocolVersion") not in _KNOWN_VERSIONS or not info:
+            raise self.fail("returned an invalid initialization")
+        self.call("notifications/initialized", mode="notify")
+        self.check_tools(res["capabilities"])
+        self.still_running("initialization")
 
 
 def interpolate(value: str, *, server_name: str, field_label: str) -> str:
-    """Resolve ``${VAR}`` references in ``value`` from the parent ``os.environ``.
+    """Resolve ``${VAR}`` references in ``value`` from ``os.environ`` (docs/adr/0009)."""
 
-    ``server_name``/``field_label`` name the spec location for the error message
-    when a referenced var is unset. This is the single point where a secret
-    enters a run.
-    """
-
-    def replace(match: re.Match[str]) -> str:
-        var = match.group(1)
-        if var not in os.environ:
+    def sub(match: re.Match[str]) -> str:
+        if (var := match.group(1)) not in os.environ:
             raise HarnessConfigurationError(
                 f"MCP server '{server_name}' needs env var {var} (referenced "
-                f"by {field_label}), but it is not set.\n\n"
-                f"export {var}=... and rerun caliper."
+                f"by {field_label}), but it is not set.\n\nexport {var}=... and rerun caliper."
             )
         return os.environ[var]
 
-    return ENV_VAR_RE.sub(replace, value)
+    return ENV_VAR_RE.sub(sub, value)
 
 
 @dataclass
 class ResolvedMcpServer:
-    """A declared server with every ``${VAR}`` already resolved to its literal.
-
-    Values here may hold real secrets: they must only ever be written into a
-    run-scoped config file (kept ``0600``), never into argv or the child env.
-    """
+    """Declared MCP server with all ``${VAR}`` references resolved to literals."""
 
     type: str
     is_remote: bool
@@ -617,71 +327,39 @@ class ResolvedMcpServer:
     env: dict[str, str] = field(default_factory=dict)
 
     def entry(self) -> dict:
-        """The common config rendering every backend starts from.
-
-        A remote server as ``{url, headers?}``, a stdio server as
-        ``{command, args?, env?}`` — empty optionals omitted. A backend whose
-        CLI spells a key differently renames it on this dict.
-        """
-        if self.is_remote:
-            rendered: dict = {"url": self.url}
-            if self.headers:
-                rendered["headers"] = self.headers
-            return rendered
-        rendered = {"command": self.command}
-        if self.args:
-            rendered["args"] = self.args
-        if self.env:
-            rendered["env"] = self.env
-        return rendered
+        raw: dict[str, object] = {"url": self.url, "headers": self.headers}
+        if not self.is_remote:
+            raw = {"command": self.command, "args": self.args, "env": self.env}
+        return {k: v for k, v in raw.items() if v or k in ("url", "command")}
 
 
 def merge_user_servers(
     user_servers: object, declared: dict[str, dict], ctx: RunContext
 ) -> dict[str, dict]:
-    """The attempt's MCP servers: the user's own when loading customizations,
-    minus any name the spec declares (ablated ones included), with the declared
-    servers on top. Just the declared servers when isolated (docs/adr/0028)."""
+    """Merge user MCP servers under declared ones when loading customizations (docs/adr/0028)."""
     if not ctx.user_customizations or not isinstance(user_servers, dict):
         return dict(declared)
-    kept = {n: e for n, e in user_servers.items() if n not in ctx.spec_mcp_names}
+    kept = {k: v for k, v in user_servers.items() if k not in ctx.spec_mcp_names}
     return {**kept, **declared}
 
 
 def resolve_servers(
     declared: dict[str, McpServer] | None,
 ) -> dict[str, ResolvedMcpServer]:
-    """Resolve the declared ``mcp:`` servers into interpolated field values.
-
-    Walks the declared mapping, branches on transport, and interpolates
-    ``${VAR}`` in a remote ``url``/``headers`` and a stdio ``env`` — the one
-    walk every backend used to hand-roll. An unset var raises
-    ``HarnessConfigurationError`` here, at the boundary.
-    """
-    resolved: dict[str, ResolvedMcpServer] = {}
-    for name, server in (declared or {}).items():
-        if server.is_remote:
-            assert server.url is not None
-            resolved[name] = ResolvedMcpServer(
-                type=server.type,
-                is_remote=True,
-                url=interpolate(server.url, server_name=name, field_label="url"),
-                headers={
-                    key: interpolate(
-                        value, server_name=name, field_label=f"headers.{key}"
-                    )
-                    for key, value in server.headers.items()
-                },
-            )
+    """Interpolate declared MCP servers at the harness boundary."""
+    out: dict[str, ResolvedMcpServer] = {}
+    for name, srv in (declared or {}).items():
+        sub = partial(interpolate, server_name=name)
+        if srv.is_remote:
+            assert srv.url is not None
+            url = sub(srv.url, field_label="url")
+            hdrs = {
+                k: sub(v, field_label=f"headers.{k}") for k, v in srv.headers.items()
+            }
+            out[name] = ResolvedMcpServer(srv.type, True, url, hdrs)
         else:
-            resolved[name] = ResolvedMcpServer(
-                type=server.type,
-                is_remote=False,
-                command=server.command,
-                args=list(server.args),
-                env={
-                    key: interpolate(value, server_name=name, field_label=f"env.{key}")
-                    for key, value in server.env.items()
-                },
+            env = {k: sub(v, field_label=f"env.{k}") for k, v in srv.env.items()}
+            out[name] = ResolvedMcpServer(
+                srv.type, False, None, {}, srv.command, list(srv.args), env
             )
-    return resolved
+    return out

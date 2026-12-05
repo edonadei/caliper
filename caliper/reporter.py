@@ -1,154 +1,69 @@
-"""Terminal rendering for `caliper run`, `caliper report` and `caliper compare`.
+"""Terminal rendering for `caliper run`, `caliper report` and `caliper compare` (docs/adr/0014)."""
 
-Both commands share one visual system, so a reader who learns one view can read
-the other:
-
-* **Header.** A CALIPER badge, the command, the spec and k, then an aligned
-  key/value block describing the environment (engine, judge, skills, MCP
-  servers, setup, status). In ``compare`` the block has an A and a B column,
-  and a row whose two sides are equal collapses to "same", so a difference is
-  the thing that stands out.
-* **One table per axis.** Tasks (execution), skills (activation), MCP servers
-  (tool use). The two scoreboards are never blended (docs/adr/0014). Totals are
-  each table's footer, never loose lines below it.
-* **One rate cell.** The rate right-aligned in a fixed slot, then its evidence:
-  the per-attempt marks at small k, a tally (``✓9 ✗1``) above that, so a row
-  never outgrows its column. The live view fills the same marks in.
-* **Deltas say what they are.** A rate delta is in percentage points (pp); a
-  cost delta is relative, and never a regression (docs/CONTEXT.md →
-  Regression).
-* **Colour carries meaning only.** Green good, red bad, yellow "read this
-  before trusting the number", cyan the thing under test, dim the rest.
-* **Notes close every view** in one shape — glyph, bold label, detail, dim
-  aside — sorted red, then yellow, then dim.
-"""
-
-from __future__ import annotations
-
+from collections import Counter
 from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from typing import TypeVar
 
 from rich import box
+from rich import progress as rp
 from rich.console import Console
 from rich.markup import escape
 from rich.panel import Panel
-from rich.progress import (
-    Progress,
-    ProgressColumn,
-    SpinnerColumn,
-    Task,
-    TaskID,
-    TextColumn,
-    TimeElapsedColumn,
-)
 from rich.table import Column, Table
 from rich.text import Text
 
-from caliper.schema.results import (
-    McpUsage,
-    ObservedActivation,
-    Outcome,
-    OutcomeCounts,
-    PooledCount,
-    RunComparison,
-    RunMeta,
-    RunResults,
-    TaskResult,
-    UsageTotals,
-)
+from caliper.schema import results as schema
+from caliper.schema.results import Outcome
+
+_T = TypeVar("_T")
+_Cell = Text | str
+_Row = Sequence[_Cell]
+_Note = tuple[int, str, str, _Cell, str]
+_EngSrc = schema.RunMeta | tuple[str | None, str | None, str | None]
 
 console = Console()
+_HARNESS_FAILURES = frozenset({Outcome.TIMEOUT, Outcome.INFRA_ERROR})
+_STRIP_MAX, _RATE_W, _OUTPUT_TRUNCATE_AT = 5, 6, 500
+_GLYPHS = ("·—⚠✓✗→⊘·▼Δ", ("-", "-", "!", "+", "x", "->", "o", ".", "v", "delta"))
+_NOTE_STYLES = (("bold red", "bold red"), ("yellow", "bold yellow"), ("dim", "bold"))
+_WARNING_HEADS = (
+    ("different skill neighbourhoods", "skills differ"),
+    ("different MCP servers", "MCP servers differ"),
+    ("different judges", "judges differ"),
+    ("different user customizations", "setups differ"),
+    ("comparing different specs", "specs differ"),
+)
+_ACT_OUTCOME = {True: Outcome.PASS, False: Outcome.TASK_FAIL, None: Outcome.NOT_CHECKED}
+
+_UNICODE = False
+_SEP = _RULE = _WARN = _CHECK = _CROSS = _TO = _UNUSABLE = _PENDING = _DOWN = ""
+_DELTA = UNUSABLE_GLYPH = RULE_GLYPH = WARN_GLYPH = SEP_GLYPH = ""
+_OUTCOME_MARK: dict[Outcome | None, tuple[str, str]] = {}
 
 
-def _supports_unicode() -> bool:
-    encoding = getattr(console.file, "encoding", None) or ""
-    return "utf" in encoding.lower()
-
-
-def _fmt_tokens(n: int) -> str:
-    """Compact token count: 1_200_000 -> '1.2M', 340_000 -> '340K'."""
-    if n >= 1_000_000:
-        return f"{n / 1_000_000:.1f}M"
-    if n >= 1_000:
-        return f"{n / 1_000:.0f}K"
-    return str(n)
-
-
-def _fmt_duration(seconds: float) -> str:
-    """Wall-clock time: '42s', '6m 18s', '1h 2m'."""
-    total = round(seconds)
-    if total < 60:
-        return f"{total}s"
-    if total < 3600:
-        return f"{total // 60}m {total % 60}s"
-    return f"{total // 3600}h {(total % 3600) // 60}m"
-
-
-_UNICODE: bool = False
-_SEP: str = "-"
-_RULE: str = "-"
-_WARN: str = "!"
-_CHECK: str = "+"
-_CROSS: str = "x"
-_TO: str = "->"
-_UNUSABLE: str = "o"
-_PENDING: str = "."
-_DOWN: str = "v"
-_DELTA: str = "delta"
-UNUSABLE_GLYPH: str = "o"
-RULE_GLYPH: str = "-"
-WARN_GLYPH: str = "!"
-SEP_GLYPH: str = "-"
-_OUTCOME_MARK: dict[Outcome, tuple[str, str]] = {}
-_TALLY_ORDER: list[str] = []
-
-
-def _configure_glyphs(unicode: bool) -> None:
+def _configure_glyphs(unicode: bool | None = None) -> None:
     global _UNICODE, _SEP, _RULE, _WARN, _CHECK, _CROSS, _TO, _UNUSABLE, _PENDING
     global _DOWN, _DELTA, UNUSABLE_GLYPH, RULE_GLYPH, WARN_GLYPH, SEP_GLYPH
-    global _OUTCOME_MARK, _TALLY_ORDER
+    global _OUTCOME_MARK
+    if unicode is None:
+        unicode = "utf" in (getattr(console.file, "encoding", None) or "").lower()
     _UNICODE = unicode
-    _SEP = "·" if unicode else "-"
-    _RULE = "—" if unicode else "-"
-    _WARN = "⚠" if unicode else "!"
-    _CHECK = "✓" if unicode else "+"
-    _CROSS = "✗" if unicode else "x"
-    _TO = "→" if unicode else "->"
-    _UNUSABLE = "⊘" if unicode else "o"
-    _PENDING = "·" if unicode else "."
-    _DOWN = "▼" if unicode else "v"
-    _DELTA = "Δ" if unicode else "delta"
-    # Re-exported: `list` marks an interrupted run with the same glyph, and a
-    # second literal would be a second thing to forget the ASCII fallback on.
-    UNUSABLE_GLYPH = _UNUSABLE
-    # Likewise: `list` renders an unmeasured run's score with the same rule the
-    # report uses for "nothing to show here".
-    RULE_GLYPH = _RULE
-    # And for `run`'s live warnings, which print beside the progress view.
-    WARN_GLYPH = _WARN
-    SEP_GLYPH = _SEP
-    # Per-outcome mark and style. Usable failures read as failures; the three
-    # noise outcomes share the distinct ⊘; a trigger probe is dim, not yellow:
-    # nothing was asked, so nothing went wrong.
+    glyphs = _GLYPHS[0 if unicode else 1]
+    _SEP, _RULE, _WARN, _CHECK, _CROSS, _TO, _UNUSABLE, _PENDING, _DOWN, _DELTA = glyphs
+    UNUSABLE_GLYPH, RULE_GLYPH, WARN_GLYPH, SEP_GLYPH = _UNUSABLE, _RULE, _WARN, _SEP
+    bad = (Outcome.INFRA_ERROR, Outcome.TIMEOUT, Outcome.JUDGE_ERROR)
     _OUTCOME_MARK = {
         Outcome.PASS: (_CHECK, "green"),
         Outcome.TASK_FAIL: (_CROSS, "bold red"),
         Outcome.CHEAT: (_WARN, "bold yellow"),
-        Outcome.INFRA_ERROR: (_UNUSABLE, "yellow"),
-        Outcome.TIMEOUT: (_UNUSABLE, "yellow"),
-        Outcome.JUDGE_ERROR: (_UNUSABLE, "yellow"),
         Outcome.NOT_CHECKED: (_RULE, "dim"),
+        None: (_PENDING, "dim"),
+        **dict.fromkeys(bad, (_UNUSABLE, "yellow")),
     }
-    _TALLY_ORDER = [_CHECK, _CROSS, _WARN, _UNUSABLE, _RULE, _PENDING]
 
 
-_configure_glyphs(_supports_unicode())
-_HARNESS_FAILURES = frozenset({Outcome.TIMEOUT, Outcome.INFRA_ERROR})
-
-# Above this k the per-attempt marks collapse to a tally: ten spaced marks are
-# wider than every other cell in the row put together.
-_STRIP_MAX = 5
+_configure_glyphs()
 
 
 @contextmanager
@@ -157,265 +72,252 @@ def use_console(
 ) -> Generator[None, None, None]:
     """Direct reporter output to ``target`` with matching glyph capabilities."""
     global console
-    prev_console = console
-    prev_unicode = _UNICODE
+    prev = console, _UNICODE
     console = target
-    _configure_glyphs(_supports_unicode() if unicode is None else unicode)
+    _configure_glyphs(unicode)
     try:
         yield
     finally:
-        console = prev_console
-        _configure_glyphs(prev_unicode)
+        console = prev[0]
+        _configure_glyphs(prev[1])
 
 
-# The widest rate, "100.0%". Every rate is right-aligned in this slot so a
-# column of them lines up on the percent sign.
-_RATE_W = len("100.0%")
+def _txt(text: str, style: str = "dim") -> Text:
+    return Text(text, style=style)
 
 
-# ── small formatters ────────────────────────────────────────────────────────
+def _col(header: _Cell, right: bool = False, nowrap: bool = False) -> Column:
+    return Column(header, justify="right" if right else "left", no_wrap=nowrap)
 
 
-def _fmt_score(score: float | None) -> str:
-    """A rate with no false precision: `80%`, `66.7%`, or `—` when unmeasured."""
+def _heading(title: str, subtitle: str) -> None:
+    console.print()
+    console.print(Text.assemble((f" {title}", "bold"), (f"  {subtitle}", "dim")))
+
+
+def _table(
+    cols: Sequence[Column | str], rows: Sequence[_Row], footer: Sequence[_Row] = ()
+) -> None:
+    t = Table(*cols, box=box.ROUNDED, header_style="bold cyan")
+    for r in rows:
+        t.add_row(*r)
+    if footer:
+        t.add_section()
+        for r in footer:
+            t.add_row(*r)
+    console.print(t)
+
+
+def _fmt_tokens(n: float) -> str:
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.1f}M"
+    return f"{n / 1_000:.0f}K" if n >= 1_000 else str(int(n))
+
+
+def _fmt_duration(seconds: float) -> str:
+    t = round(seconds)
+    if t < 60:
+        return f"{t}s"
+    return f"{t // 60}m {t % 60}s" if t < 3600 else f"{t // 3600}h {(t % 3600) // 60}m"
+
+
+def _fmt_score(score: float | None, sign: str = "") -> str:
     if score is None:
         return _RULE
-    pct = score * 100
-    return f"{pct:.0f}%" if abs(pct - round(pct)) < 0.05 else f"{pct:.1f}%"
+    p = score * 100
+    return f"{p:{sign}.{0 if abs(p - round(p)) < 0.05 else 1}f}{' pp' if sign else '%'}"
 
 
-def _pp(delta: float | None, regression: bool | None = None) -> Text:
-    """A rate delta in percentage points: 60% → 100% is +40 pp, not +40%.
-
-    Red when it is a regression. Unmeasured (None) and unchanged (0) both read
-    "—"; the JSON keeps them distinct.
-    """
-    if delta is None or abs(delta) < 1e-9:
-        return Text(_RULE, style="dim")
-    pct = delta * 100
-    num = f"{pct:+.0f}" if abs(pct - round(pct)) < 0.05 else f"{pct:+.1f}"
-    worse = delta < 0 if regression is None else regression
-    return Text(f"{num} pp", style="red" if worse else "green")
+def _plural(n: int, word: str) -> str:
+    return f"{n} {word}{'s' if n > 1 else ''}"
 
 
 def _relative(
     before: float, after: float, fmt: Callable[[float], str] | None = None
 ) -> Text:
-    """A cost delta, relative: green when cheaper, red when costlier. This
-    NEVER flips has_regression (docs/CONTEXT.md → Regression).
-
-    From a zero baseline there is no percentage, but a new cost is still a
-    cost: it is shown absolute (`+500`) through ``fmt`` rather than as the
-    dash that means "unchanged".
-    """
+    """Relative cost delta (green when cheaper); never a regression (docs/CONTEXT.md)."""
     delta = after - before
-    if abs(delta) < 1e-9:
-        return Text(_RULE, style="dim")
-    if before == 0:
-        if fmt is None:
-            return Text(_RULE, style="dim")
-        return Text(f"+{fmt(after)}", style="red")
-    sign = "+" if delta > 0 else "-"
-    return Text(
-        f"{sign}{abs(delta / before) * 100:.0f}%",
-        style="red" if delta > 0 else "green",
-    )
+    if abs(delta) < 1e-9 or (before == 0 and not fmt):
+        return _txt(_RULE)
+    if before == 0 and fmt:
+        return _txt(f"+{fmt(after)}", "red")
+    sign, style = ("+", "red") if delta > 0 else ("-", "green")
+    return _txt(f"{sign}{abs(delta / before) * 100:.0f}%", style)
 
 
-def _rate_style(score: float | None) -> str:
-    """One colour rule for every per-task rate: full is plain, partial yellow,
-    zero red."""
-    if score is None or score >= 0.99:
-        return ""
-    return "bold red" if score == 0 else "yellow"
-
-
-def _engine_label(
-    backend: str | None,
-    model: str | None,
-    effort: str | None = None,
-    effort_source: str | None = None,
-) -> str:
-    """`backend · model · effort`, each part only when known.
-
-    An effort from the user's own settings says so: it is the one part no flag
-    of this run chose (docs/adr/0045).
-    """
-    parts = [backend or "?"]
-    if model:
-        parts.append(model)
-    elif effort:
-        parts.append("default model")
+def _eng(source: _EngSrc, judge: bool = False, show_source: bool = True) -> Text:
+    """`backend · model · effort`, tagging settings-sourced effort (docs/adr/0045)."""
+    effort_source: str | None = None
+    if isinstance(source, tuple):
+        backend, model, effort = source
+    elif judge:
+        backend = source.judge_backend
+        model = source.judge_model or "default model"
+        effort = source.judge_effort
+    else:
+        backend, model, effort = source.backend, source.model, source.effort
+        effort_source = source.effort_source if show_source else None
+    parts = [backend or "?"] + ([model or "default model"] if model or effort else [])
     if effort:
-        parts.append(
-            f"{effort} (your settings)" if effort_source == "config" else effort
-        )
-    return f" {_SEP} ".join(parts)
+        label = f"{effort} (your settings)" if effort_source == "config" else effort
+        parts.append(label)
+    return _txt(f" {_SEP} ".join(parts), "cyan")
 
 
-def _engine_text(
-    backend: str | None,
-    model: str | None,
-    effort: str | None = None,
-    effort_source: str | None = None,
-) -> Text:
-    return Text(_engine_label(backend, model, effort, effort_source), style="cyan")
+def _join_text(parts: Sequence[Text], sep: str = ", ", empty: str = "") -> Text:
+    if not parts:
+        return _txt(empty) if empty else Text()
+    st = "dim" if sep == ", " else ""
+    return Text.assemble(parts[0], *(x for p in parts[1:] for x in ((sep, st), p)))
 
 
-# ── marks: one attempt, one glyph ───────────────────────────────────────────
-
-
-def _marks(items: list[tuple[str, str]], k: int) -> Text:
-    """Per-attempt marks for k <= 5, padded with `·` for attempts that never ran;
-    a tally (`✓7 ✗3`) above that.
-
-    Marks are spaced so a glyph drawn wider than its cell (notably ⊘, in some
-    fonts) cannot collide with its neighbour. Passes are dimmed in the strip so
-    the failures are what the eye lands on.
-    """
-    items = list(items) + [(_PENDING, "dim")] * max(0, k - len(items))
-    text = Text()
+def _marks(source: Sequence[Outcome | None] | schema.TaskResult, k: int) -> Text:
+    if isinstance(source, schema.TaskResult):
+        source = [
+            _ACT_OUTCOME[att.activation_passed]
+            if att.outcome.is_activation_usable
+            else Outcome.INFRA_ERROR
+            for att in source.attempts
+        ]
+    padded = [_OUTCOME_MARK.get(out, (_CROSS, "bold red")) for out in source]
+    padded += [(_PENDING, "dim")] * max(0, k - len(padded))
     if k <= _STRIP_MAX:
-        for i, (glyph, style) in enumerate(items):
-            if i:
-                text.append(" ")
-            text.append(glyph, style="dim green" if glyph == _CHECK else style)
-        return text
-    counts: dict[str, tuple[int, str]] = {}
-    for glyph, style in items:
-        n, _ = counts.get(glyph, (0, style))
-        counts[glyph] = (n + 1, style)
-    for glyph in _TALLY_ORDER:
-        if glyph in counts:
-            n, style = counts[glyph]
-            if len(text):
-                text.append(" ")
-            text.append(f"{glyph}{n}", style=style)
-    return text
+        cells = [
+            _txt(glyph, "dim green" if glyph == _CHECK else style)
+            for glyph, style in padded
+        ]
+        return _join_text(cells, " ")
+    counts, styles = Counter(glyph for glyph, _ in padded), dict(padded)
+    order = (_CHECK, _CROSS, _WARN, _UNUSABLE, _RULE, _PENDING)
+    tallies = [
+        _txt(f"{glyph}{counts[glyph]}", styles[glyph])
+        for glyph in order
+        if glyph in counts
+    ]
+    return _join_text(tallies, " ")
 
 
-def _outcome_marks(outcomes: list[Outcome], k: int) -> Text:
-    return _marks([_OUTCOME_MARK.get(o, (_CROSS, "bold red")) for o in outcomes], k)
+def _rate_cell(score: float | None, ev: _Cell = "", style: str | None = "") -> Text:
+    if style is None:
+        low = "bold red" if score == 0 else "yellow"
+        style = "" if score is None or score >= 0.99 else low
+    st = style or ("dim" if score is None else "")
+    cell = _txt(_fmt_score(score).rjust(_RATE_W), st)
+    if isinstance(ev, Text):
+        return cell.append("  ").append(ev)
+    if not ev:
+        return cell
+    if score is None:
+        return cell.append(f"  {ev}", "dim")
+    return cell.append("  ").append(ev, "dim")
 
 
-def _activation_marks(tr: TaskResult, k: int) -> Text:
-    """The activation verdict of each attempt. An inadmissible attempt (a
-    truncated transcript) is ⊘, never a fabricated miss (docs/CONTEXT.md →
-    Activation admissibility)."""
-    items = []
-    for attempt in tr.attempts:
-        if not attempt.outcome.is_activation_usable:
-            items.append((_UNUSABLE, "yellow"))
-        elif attempt.activation_passed is True:
-            items.append((_CHECK, "green"))
-        elif attempt.activation_passed is False:
-            items.append((_CROSS, "bold red"))
-        else:
-            items.append((_RULE, "dim"))
-    return _marks(items, k)
+def _overall_rate(
+    score: float | None, pooled: schema.PooledCount, empty: str = "", style: str = ""
+) -> Text:
+    if score is None:
+        return _rate_cell(None, empty)
+    same = pooled.rate is not None and abs(pooled.rate - score) < 0.0005
+    ratio = f"{pooled.successes}/{pooled.usable} {_CHECK}"
+    st = style or ("bold green" if score >= 0.99 else "bold")
+    return _rate_cell(score, ratio if same else f"avg of {pooled.tasks}", st)
 
 
-def _rate_cell(score: float | None, evidence: Text | str, style: str = "") -> Text:
-    """The one rate cell: the rate in its fixed slot, then what it rests on."""
-    cell = Text(
-        _fmt_score(score).rjust(_RATE_W),
-        style=style or ("dim" if score is None else ""),
-    )
-    cell.append("  ")
-    if isinstance(evidence, Text):
-        cell.append_text(evidence)
-    else:
-        cell.append(evidence, style="dim")
-    return cell
+def _print_badge(cmd: str, spec: Text, k: Text, tail: _Cell = "") -> None:
+    console.print()
+    head = (" CALIPER ", "bold black on cyan")
+    t = Text.assemble(head, "  ", (cmd, "bold"), "  ", spec, ("   k=", "dim"), k)
+    if isinstance(tail, Text):
+        t.append("   ").append(tail)
+    elif tail:
+        t.append(f"   {tail}", "dim")
+    console.print(t)
 
 
-def _empty_rate(label: str = "") -> Text:
-    cell = Text(_RULE.rjust(_RATE_W), style="dim")
-    if label:
-        cell.append(f"  {label}", style="dim")
-    return cell
-
-
-def _avg_detail(avg: float, pooled: PooledCount) -> str:
-    """`16/20 ✓` when the pooled count says the same thing as the average.
-
-    The average is a mean of per-task rates (docs/adr/0007), so with unequal
-    denominators the pooled count can disagree with it. Two numbers that
-    disagree make the reader pick one, so the detail then names what was
-    averaged instead.
-    """
-    if pooled.rate is not None and abs(pooled.rate - avg) < 0.0005:
-        return f"{pooled.successes}/{pooled.usable} {_CHECK}"
-    return f"avg of {pooled.tasks}"
-
-
-def _two_line(top: str, bottom: str) -> Text:
-    return Text.assemble((f"{top}\n", "dim"), bottom)
-
-
-# ── header ──────────────────────────────────────────────────────────────────
-
-
-def _badge(command: str, spec: Text, k: Text, when: str = "") -> Text:
-    line = Text.assemble(
-        (" CALIPER ", "bold black on cyan"), "  ", (command, "bold"), "  "
-    )
-    line.append_text(spec)
-    line.append("   k=", style="dim")
-    line.append_text(k)
-    if when:
-        line.append(f"   {when}", style="dim")
-    return line
-
-
-def _names(names: list[str], removed: Sequence[str] = ()) -> Text:
-    """A comma list, with removed members struck through and marked."""
-    text = Text()
-    for name in names:
-        if len(text):
-            text.append(", ", style="dim")
-        text.append(name)
-    for name in removed:
-        if len(text):
-            text.append(", ", style="dim")
-        text.append(name, style="dim strike")
-        text.append(" removed", style="yellow")
-    if not len(text):
-        text.append("none", style="dim")
-    return text
-
-
-def _setup_text(run: RunMeta) -> Text:
-    """Whether the attempts loaded the user's own setup, and what it brought
-    in (docs/adr/0028). Said in full both ways: "isolated" alone left a reader
-    asking isolated from what."""
+def _setup_text(run: schema.RunMeta) -> Text:
+    """User-customization state for the run (docs/adr/0028)."""
     if not run.user_customizations:
-        return Text("without user customizations", style="dim")
-    text = Text("with user customizations", style="yellow")
-    loaded = run.loaded_user_customizations
-    if loaded is None:
-        text.append("  not listed by this backend", style="dim")
-    elif not loaded:
-        text.append("  none found", style="dim")
+        return _txt("without user customizations")
+    text = _txt("with user customizations", "yellow")
+    if loaded := run.loaded_user_customizations:
+        return text.append(f"  {', '.join(loaded)}")
+    tail = "  not listed by this backend" if loaded is None else "  none found"
+    return text.append(tail, "dim")
+
+
+def _print_notes(notes: list[_Note]) -> None:
+    if not notes:
+        return
+    console.print()
+    for lvl, glyph, label, body, aside in sorted(notes, key=lambda n: n[0]):
+        gs, ls = _NOTE_STYLES[lvl]
+        line = Text.assemble((label, ls))
+        if body:
+            line.append("  ").append(body)
+        if aside:
+            line.append(f"  {aside}", "dim")
+        grid = Table.grid(Column(no_wrap=True), Column(ratio=1), padding=(0, 1))
+        grid.add_row(_txt(f" {glyph}", gs), line)
+        console.print(grid)
+
+
+def _format_output(output: str) -> str:
+    """Truncate before escaping so Rich never sees a split escape sequence."""
+    if not output or not output.strip():
+        return r"[dim]\[no output][/dim]"
+    if len(output) > _OUTPUT_TRUNCATE_AT:
+        head = rf"[dim]\[...truncated, showing last {_OUTPUT_TRUNCATE_AT} chars][/dim]"
+        return f"{head}\n{escape(output[-_OUTPUT_TRUNCATE_AT:])}"
+    return escape(output)
+
+
+def _success_cell(task: schema.TaskResult, k: int) -> Text:
+    if task.trigger_only:
+        return _rate_cell(None, "probe")
+    return _rate_cell(task.score, _marks([a.outcome for a in task.attempts], k), None)
+
+
+def _activation_cell(task: schema.TaskResult, k: int) -> Text:
+    if task.activation_expected is None:
+        return _rate_cell(None)
+    return _rate_cell(task.activation_score, _marks(task, k), None)
+
+
+def make_progress(tasks: list[str], k: int) -> tuple[rp.Progress, dict[str, rp.TaskID]]:
+    class _MarksCol(rp.ProgressColumn):
+        def render(self, task: rp.Task) -> Text:
+            return task.fields.get("marks") or Text("")
+
+    col = Column(width=40, overflow="ellipsis", no_wrap=True)
+    desc = rp.TextColumn("{task.description}", markup=False, table_column=col)
+    mcol = _MarksCol(table_column=Column(no_wrap=True))
+    cols = (rp.SpinnerColumn(finished_text=" "), desc, mcol, rp.TimeElapsedColumn())
+    progress = rp.Progress(*cols, console=console, expand=False, transient=True)
+    empty = _marks([], k)
+    return progress, {n: progress.add_task(n, total=k, marks=empty) for n in tasks}
+
+
+def update_progress(
+    progress: rp.Progress,
+    task_ids: dict[str, rp.TaskID],
+    task_name: str,
+    k: int,
+    counts: schema.OutcomeCounts | None = None,
+    finished: bool = False,
+    by_attempt: dict[int, Outcome] | None = None,
+) -> None:
+    """Advance one task's row from attempt-indexed or completion-order outcomes."""
+    if (tid := task_ids.get(task_name)) is None:
+        return
+    if by_attempt is not None:
+        placed = dict(by_attempt)
+        items: Sequence[Outcome | None] = [placed.get(n) for n in range(1, k + 1)]
+        done = len(placed)
     else:
-        text.append(f"  {', '.join(loaded)}")
-    return text
-
-
-def _env_grid() -> Table:
-    grid = Table.grid(padding=(0, 2))
-    grid.add_column(style="dim", no_wrap=True)
-    grid.add_column()
-    return grid
-
-
-def _judged(results: RunResults) -> bool:
-    """Whether an LLM judge graded any attempt (docs/adr/0033)."""
-    return any(
-        attempt.judge_seconds is not None
-        for task in results.task_results
-        for attempt in task.attempts
-    )
+        items = list(counts.outcomes) if counts is not None else []
+        done = len(items)
+    done = k if finished and done < k else done
+    progress.update(tid, total=k, completed=done, marks=_marks(items, k))
 
 
 def print_banner(
@@ -425,1268 +327,454 @@ def print_banner(
     model: str | None = None,
     effort: str | None = None,
 ) -> None:
-    """The line `run` prints before its first attempt.
-
-    Only what is known before the environment resolves. The full header —
-    skills, servers, setup — comes with the report, once they are facts.
-    """
-    console.print()
-    console.print(
-        _badge("run", Text(spec_name, style="bold"), Text(str(k), style="cyan"))
-        .append("   ")
-        .append_text(_engine_text(backend, model, effort))
-    )
+    eng = _eng((backend, model, effort))
+    _print_badge("run", _txt(spec_name, "bold"), _txt(str(k), "cyan"), eng)
 
 
-def _print_run_header(results: RunResults) -> None:
-    run = results.run
-    console.print()
-    console.print(
-        _badge(
-            "run",
-            Text(run.spec, style="bold"),
-            Text(str(run.k), style="cyan"),
-            run.timestamp.strftime("%Y-%m-%d %H:%M"),
-        )
-    )
-    grid = _env_grid()
-    grid.add_row(
-        "engine", _engine_text(run.backend, run.model, run.effort, run.effort_source)
-    )
-    if run.cli_version:
-        grid.add_row("cli", run.cli_version)
-    # Only when a judge actually ran: an assert-only run would otherwise name a
-    # grader that never graded anything.
-    if _judged(results) and run.judge_backend:
-        same = (
-            run.judge_backend == run.backend
-            and run.judge_model in (None, run.model)
-            # Only ever the named level: None is the judge CLI's default, not
-            # an unknown one (docs/adr/0045).
-            and run.judge_effort == run.effort
-        )
-        grid.add_row(
-            "judge",
-            Text("same as engine", style="dim")
-            if same
-            else _engine_text(
-                run.judge_backend,
-                run.judge_model or "default model",
-                run.judge_effort,
-            ),
-        )
-        if run.judge_cli_version and run.judge_cli_version != run.cli_version:
-            grid.add_row("judge cli", run.judge_cli_version)
-    skills = [s.name for s in results.skill_snapshots if s.name]
-    if skills or run.ablated_skills:
-        grid.add_row("skills", _names(skills, run.ablated_skills))
-    if run.mcp_servers or run.ablated_servers:
-        grid.add_row("mcp", _names(list(run.mcp_servers or []), run.ablated_servers))
-    grid.add_row("setup", _setup_text(run))
-
-    # Status rows: what a reader must know before believing a single number.
-    status: list[Text] = []
-    # An ablated run's numbers are only readable next to what was removed, named
-    # as the invocation named it. When a skill was removed its activation column
-    # is skipped by design — said once, up front, rather than leaving a reader
-    # to wonder why the verdicts went blank. A removed server leaves the
-    # verdicts intact, so it gets the marker without that note.
-    if run.ablated:
-        line = Text.assemble(
-            (f"without {', '.join(run.ablated)}", "yellow"),
-            ("  via --ablate", "dim"),
-        )
-        if run.ablated_skills:
-            line.append(f" {_SEP} activation observed, not scored", style="dim")
-        status.append(line)
-    if results.task_results and all(t.trigger_only for t in results.task_results):
-        status.append(
-            Text.assemble(
-                ("trigger probes only", "cyan"),
-                ("  no execution checks · activation is the score", "dim"),
-            )
-        )
-    # A short sample is the one thing a reader must not mistake for a full one.
-    if run.interrupted:
-        ran = sum(len(t.attempts) for t in results.task_results)
-        asked = run.k * len(results.task_results)
-        status.append(
-            Text.assemble(
-                ("interrupted", "yellow"),
-                (f"  {ran} of {asked} attempts ran · scored over those", "dim"),
-            )
-        )
-    if run.hook_failures:
-        n = len(run.hook_failures)
-        status.append(
-            Text.assemble(
-                (f"{n} lifecycle hook{'s' if n > 1 else ''} failed", "bold red"),
-                ("  see notes", "dim"),
-            )
-        )
-    for i, line in enumerate(status):
-        grid.add_row("status" if i == 0 else "", line)
-    console.print(grid)
-
-
-# ── notes ───────────────────────────────────────────────────────────────────
-
-
-@dataclass
-class _Note:
-    """One closing line. ``level`` sorts and styles it: 0 red, 1 yellow, 2 dim."""
-
-    level: int
-    glyph: str
-    label: str
-    body: str | Text = ""
-    aside: str = ""
-
-
-_NOTE_STYLES = {
-    0: ("bold red", "bold red"),
-    1: ("yellow", "bold yellow"),
-    2: ("dim", "bold"),
-}
-
-
-def _print_notes(notes: list[_Note]) -> None:
-    if not notes:
-        return
-    console.print()
-    for note in sorted(notes, key=lambda n: n.level):
-        glyph_style, label_style = _NOTE_STYLES[note.level]
-        # A grid, so a long note wraps under its own text rather than under the
-        # glyph.
-        grid = Table.grid(padding=(0, 1))
-        grid.add_column(no_wrap=True)
-        grid.add_column(ratio=1)
-        # Styled as a span, not as the line's base style, which the body
-        # would inherit.
-        line = Text.assemble((note.label, label_style))
-        if note.body:
-            line.append("  ")
-            line.append_text(
-                note.body if isinstance(note.body, Text) else Text(note.body)
-            )
-        if note.aside:
-            line.append(f"  {note.aside}", style="dim")
-        grid.add_row(Text(f" {note.glyph}", style=glyph_style), line)
-        console.print(grid)
-
-
-# Each caliper warning is one sentence, `what — why/fix`, mirrored into the
-# JSON. The header already shows *what* differs, so where it does, the note
-# leads with a short name and keeps the why. Display only: --format json keeps
-# the full sentence.
-_WARNING_HEADS = (
-    ("different skill neighbourhoods", "skills differ"),
-    ("different MCP servers", "MCP servers differ"),
-    ("different judges", "judges differ"),
-    ("different user customizations", "setups differ"),
-    ("comparing different specs", "specs differ"),
-)
-
-
-def _warning_note(warning: str) -> _Note:
-    head, _, tail = warning.partition(" — ")
-    for prefix, short in _WARNING_HEADS:
-        if head.startswith(prefix):
-            head = short
-    return _Note(1, _WARN, head, "", tail)
-
-
-# ── caliper run (live) ──────────────────────────────────────────────────────
-
-
-class _MarksColumn(ProgressColumn):
-    """The task's marks so far, in the glyphs the final table uses."""
-
-    def render(self, task: Task) -> Text:
-        return task.fields.get("marks") or Text("")
-
-
-def make_progress(tasks: list[str], k: int) -> tuple[Progress, dict[str, TaskID]]:
-    progress = Progress(
-        SpinnerColumn(finished_text=" "),
-        # A task name is the spec author's text, not markup: `[/]` is valid.
-        TextColumn(
-            "{task.description}",
-            markup=False,
-            justify="left",
-            table_column=Column(width=40, overflow="ellipsis", no_wrap=True),
-        ),
-        _MarksColumn(table_column=Column(no_wrap=True)),
-        TimeElapsedColumn(),
-        console=console,
-        expand=False,
-        transient=True,
-    )
-    task_ids: dict[str, TaskID] = {}
-    for name in tasks:
-        task_ids[name] = progress.add_task(name, total=k, marks=_marks([], k))
-    return progress, task_ids
-
-
-def update_progress(
-    progress: Progress,
-    task_ids: dict[str, TaskID],
-    task_name: str,
-    k: int,
-    counts: OutcomeCounts | None = None,
-    finished: bool = False,
-    by_attempt: dict[int, Outcome] | None = None,
-) -> None:
-    """Advance one task's row.
-
-    ``by_attempt`` places each outcome at its attempt number. Attempts finish
-    in parallel and out of order, and without it a fast attempt 2 would take
-    attempt 1's slot — so the live marks would disagree with the numbered
-    report. When given it is the only source: the completed count is read from
-    the same snapshot as the marks, so the two cannot disagree. Without it,
-    ``counts`` gives marks in completion order.
-    """
-    tid = task_ids.get(task_name)
-    if tid is None:
-        return
-    # One snapshot: worker threads keep adding outcomes, and the marks and the
-    # completed count must come from the same ones.
-    if by_attempt is not None:
-        placed = dict(by_attempt)
-        completed = len(placed)
-        items = [
-            _OUTCOME_MARK.get(placed[n], (_CROSS, "bold red"))
-            if n in placed
-            else (_PENDING, "dim")
-            for n in range(1, k + 1)
-        ]
-        marks = _marks(items, k)
-    else:
-        outcomes = list(counts.outcomes) if counts is not None else []
-        completed = len(outcomes)
-        marks = _outcome_marks(outcomes, k)
-    progress.update(
-        tid,
-        total=k,
-        completed=k if finished and completed < k else completed,
-        marks=marks,
-    )
-
-
-# ── caliper run (report) ────────────────────────────────────────────────────
-
-
-def _task_name_cell(tr: TaskResult, k: int) -> Text:
-    name = Text(
-        tr.task_name,
-        style="dim" if tr.score is None and not tr.trigger_only else "",
-    )
-    if any(attempt.hook_failures for attempt in tr.attempts):
-        name.append(f"  {_UNUSABLE} hook", style="bold red")
-    if tr.aborted(k):
-        name.append("  aborted", style="yellow")
-    return name
-
-
-def _success_cell(tr: TaskResult, k: int) -> Text:
-    # A trigger probe has no execution numbers: "0/3" would read as three
-    # failures rather than three questions never asked.
-    if tr.trigger_only:
-        return _empty_rate("probe")
-    return _rate_cell(
-        tr.score,
-        _outcome_marks([a.outcome for a in tr.attempts], k),
-        _rate_style(tr.score),
-    )
-
-
-def _activation_cell(tr: TaskResult, k: int) -> Text:
-    """Did this task's activation claim hold, attempt by attempt? Dim "—" when it
-    claimed nothing. Counted over activation-usable attempts only, so a task
-    whose attempts all timed out reads "—", not a confident 0%."""
-    if tr.activation_expected is None:
-        return _empty_rate()
-    score = tr.activation_score
-    return _rate_cell(score, _activation_marks(tr, k), _rate_style(score))
-
-
-def _cost_cell(tokens: int | None, wall: str, style: str) -> Text:
-    """Tokens and wall in one column, both right-aligned."""
-    shown = _fmt_tokens(tokens) if tokens is not None else _RULE
-    return Text(shown.rjust(5) + wall.rjust(8), style=style)
-
-
-def print_results(results: RunResults, verbose: bool = False) -> None:
-    run, k, agg = results.run, results.run.k, results.aggregate
-    tasks = results.task_results
-    usage = results.usage
-    _print_run_header(results)
-    console.print()
-
-    show_success = not tasks or not all(t.trigger_only for t in tasks)
-    # A removed *skill* drops every expectation (docs/adr/0015), so the column
-    # would be all dashes; the skills table shows what was observed instead.
-    show_activation = (
-        any(t.activation_expected is not None for t in tasks) and not run.ablated_skills
-    )
-
-    table = Table(box=box.ROUNDED, header_style="bold cyan")
-    table.add_column("Task")
-    # Only the task name may wrap: a wrapped rate cell splits its marks.
-    if show_success:
-        table.add_column("success", no_wrap=True)
-    if verbose:
-        table.add_column("pass@k", justify="right", no_wrap=True)
-        table.add_column("pass^k", justify="right", no_wrap=True)
-    if show_activation:
-        table.add_column("activation", no_wrap=True)
-    table.add_column("cost", justify="right", no_wrap=True)
-
-    for tr in tasks:
-        row: list[Text] = [_task_name_cell(tr, k)]
-        if show_success:
-            row.append(_success_cell(tr, k))
-        if verbose:
-            row += [
-                Text(_fmt_score(tr.pass_at_k), style="dim"),
-                Text(_fmt_score(tr.pass_hat_k), style="dim"),
-            ]
-        if show_activation:
-            row.append(_activation_cell(tr, k))
-        own = tr.usage
-        row.append(
-            _cost_cell(
-                own.total_tokens if own.tokens_reported else None,
-                _fmt_duration(own.wall_seconds),
-                "dim",
-            )
-        )
-        table.add_row(*row)
-
-    table.add_section()
-    overall: list[Text] = [Text("Overall", style="bold")]
-    per_attempt: list[Text] = [Text("per attempt", style="dim")]
-    if show_success:
-        if agg.measured:
-            overall.append(
-                _rate_cell(
-                    agg.avg_score,
-                    _avg_detail(agg.avg_score, results.pooled_success),
-                    "bold green" if agg.avg_score >= 0.99 else "bold",
-                )
-            )
-        else:
-            # Nothing measured: "0%" would read as total failure of a run where
-            # nothing failed.
-            overall.append(_empty_rate("no execution checks"))
-        per_attempt.append(Text(""))
-    if verbose:
-        overall += [Text(""), Text("")]
-        per_attempt += [Text(""), Text("")]
-    if show_activation:
-        if agg.avg_activation_score is None:
-            overall.append(_empty_rate())
-        else:
-            overall.append(
-                _rate_cell(
-                    agg.avg_activation_score,
-                    _avg_detail(agg.avg_activation_score, results.pooled_activation),
-                    "bold green" if agg.avg_activation_score >= 0.99 else "bold",
-                )
-            )
-        per_attempt.append(Text(""))
-    overall.append(
-        _cost_cell(
-            usage.total_tokens if usage.tokens_reported else None,
-            _fmt_duration(usage.wall_seconds),
-            "bold",
-        )
-    )
-    wall = usage.wall_per_attempt
-    per_attempt.append(
-        _cost_cell(
-            usage.tokens_per_attempt,
-            f"{wall:.1f}s" if wall is not None else _RULE,
-            "dim",
-        )
-    )
-    table.add_row(*overall)
-    table.add_row(*per_attempt)
-    console.print(table)
-
-    _print_skills(results)
-    _print_mcp(results)
-    _print_notes(_run_notes(results))
-
-    detailed = tasks if verbose else [t for t in tasks if _needs_detail(t)]
-    if detailed:
-        console.print()
-    for tr in detailed:
-        console.print(_task_panel(tr, k, verbose, ablated=bool(run.ablated_skills)))
-    console.print()
-
-
-def _activation_severity(stats) -> float:
-    """Sort key: a skill's worst failure rate, worst first (descending).
-
-    Both directions are converted to "how wrong is this" so they compare on one
-    scale. A missing rate means the case never arose, which is not a failure, so
-    it contributes nothing rather than counting as total failure.
-    """
-    missed = 1.0 - stats.recall if stats.recall is not None else 0.0
-    over = stats.unwanted_rate if stats.unwanted_rate is not None else 0.0
-    return -max(missed, over)
-
-
-def _skill_rate_cell(
-    numerator: int, denominator: int, rate: float | None, *, higher_is_better=True
-) -> Text:
-    """`75%  3/4`, dim "—" when the case never arose.
-
-    A skill nothing ever expected has no fire-when-wanted rate, and one that
-    never faced a prompt it should skip has no chance to over-fire. Neither is
-    a zero. ``higher_is_better`` flips the colouring for the over-firing
-    column, where the good value is 0%.
-    """
-    if rate is None or denominator <= 0:
-        return _empty_rate()
-    good = rate >= 0.99 if higher_is_better else rate <= 0.01
-    return _rate_cell(
-        rate, f"{numerator}/{denominator}", "green" if good else "bold red"
-    )
-
-
-def _print_skills(results: RunResults) -> None:
-    """The activation half, on the *skill* axis (docs/CONTEXT.md → Activation
-    score). Rendered only when the spec asserted ``activates:``, or as the
-    observation of a skill-ablated run."""
-    run, agg = results.run, results.aggregate
-    if run.ablated_skills:
-        _print_observed_skills(results)
-        return
-    if agg.avg_activation_score is None:
-        return
-    # A skill never wanted and never seen carries no measurement, only the fact
-    # that it was installed: it gets a note, not an empty row.
-    measured = [s for s in agg.activation_per_skill if s.expected or s.fired]
-    if not measured:
-        return
-    console.print()
-    console.print(
-        Text.assemble(
-            (" Skills", "bold"), ("  activation per skill · worst first", "dim")
-        )
-    )
-    table = Table(box=box.ROUNDED, header_style="bold cyan")
-    table.add_column("Skill")
-    table.add_column("wanted", justify="right")
-    # The same verb on both sides, so the pair reads as one behaviour measured
-    # over two populations. The second is good-when-*low*.
-    table.add_column("fires when wanted")
-    table.add_column("fires when not wanted")
-    for stats in sorted(measured, key=_activation_severity):
-        table.add_row(
-            stats.skill,
-            Text(f"{stats.expected} of {stats.total}", style="dim"),
-            _skill_rate_cell(stats.hits, stats.expected, stats.recall),
-            _skill_rate_cell(
-                stats.unwanted,
-                stats.opportunities,
-                stats.unwanted_rate,
-                higher_is_better=False,
-            ),
-        )
-    console.print(table)
-
-
-def _print_observed_skills(results: RunResults) -> None:
-    """What the surviving skills reached for on a skill-ablated run.
-
-    The run withholds the activation *verdict* but keeps the observation
-    (docs/adr/0015-ablation-names-its-subject-at-the-invocation.md). Without
-    this, "with the parent removed, did its neighbours pick up the work?" — the
-    whole reason a partial ablation is interesting — would be invisible.
-    """
-    rows = ObservedActivation.from_task_results(
-        results.task_results, [s.name for s in results.skill_snapshots if s.name]
-    )
-    if not rows or not rows[0].observed:
-        return
-    console.print()
-    console.print(
-        Text.assemble(
-            (" Skills", "bold"),
-            ("  observed only · nothing is asserted on an ablated run", "dim"),
-        )
-    )
-    table = Table(box=box.ROUNDED, header_style="bold cyan")
-    table.add_column("Skill")
-    table.add_column("fired")
-    for row in rows:
-        style = "" if row.fired else "dim"
-        table.add_row(
-            Text(row.skill, style=style),
-            _rate_cell(row.fired / row.observed, f"{row.fired}/{row.observed}", style),
-        )
-    for name in results.run.ablated_skills:
-        table.add_row(
-            Text(name, style="dim strike"),
-            Text("removed".rjust(_RATE_W + 2), style="yellow"),
-        )
-    console.print(table)
-
-
-def _print_mcp(results: RunResults) -> None:
-    """Which servers the agent actually used. Shown, never scored."""
-    rows = McpUsage.from_run_results(results)
-    removed = results.run.ablated_servers
-    if not any(row.observed for row in rows) and not removed:
-        return
-    console.print()
-    console.print(
-        Text.assemble(
-            (" MCP servers", "bold"), ("  tool calls, from transcripts", "dim")
-        )
-    )
-    table = Table(box=box.ROUNDED, header_style="bold cyan")
-    table.add_column("Server")
-    table.add_column("called in")
-    table.add_column("calls", justify="right")
-    for row in rows:
-        name = Text(row.server, style="" if row.used else "dim")
-        if not row.declared:
-            name.append("  user", style="yellow")
-        table.add_row(
-            name,
-            _rate_cell(
-                row.used / row.observed if row.observed else None,
-                f"{row.used}/{row.observed} attempts",
-                "" if row.used else "dim",
-            ),
-            Text(str(row.calls), style="" if row.calls else "dim"),
-        )
-    for server in removed:
-        table.add_row(
-            Text(server, style="dim strike"),
-            Text("removed".rjust(_RATE_W + 2), style="yellow"),
-            Text(""),
-        )
-    console.print(table)
-
-
-def _run_notes(results: RunResults) -> list[_Note]:
+def print_results(results: schema.RunResults, verbose: bool = False) -> None:
     run, agg, usage = results.run, results.aggregate, results.usage
-    notes: list[_Note] = []
-    names = {t.task_id: t.task_name for t in results.task_results}
-    for failure in run.hook_failures:
-        # A cancelled attempt has no record, so its hook failure lives only at
-        # run level and no panel will show its output: the note carries it.
-        in_panel = any(
-            failure in attempt.hook_failures
-            for task in results.task_results
-            if task.task_id == failure.task_id
-            for attempt in task.attempts
-        )
-        output = failure.output.strip()
-        if len(output) > _OUTPUT_TRUNCATE_AT:
-            output = "…" + output[-_OUTPUT_TRUNCATE_AT:]
-        notes.append(
-            _Note(
-                0,
-                _UNUSABLE,
-                f"{failure.phase} hook exited {failure.exit_code}",
-                f"{names.get(failure.task_id, failure.task_id)} {_SEP} "
-                f"attempt {failure.attempt}",
-                "output in the task's panel" if in_panel else output or "no output",
-            )
-        )
-    cheats = [t.task_name for t in results.task_results if t.any_cheat]
-    if cheats:
-        notes.append(
-            _Note(
-                0,
-                _WARN,
-                f"{len(cheats)} cheat{'s' if len(cheats) > 1 else ''}",
-                ", ".join(cheats),
-                "a forbidden file was read · counted as a failure",
-            )
-        )
-    noise = results.noise_counts
-    if noise:
-        breakdown = f" {_SEP} ".join(f"{n} {o.value}" for o, n in noise.items())
-        spend = []
-        if usage.unusable_tokens:
-            spend.append(f"{_fmt_tokens(usage.unusable_tokens)} tokens")
-        spend.append(_fmt_duration(usage.unusable_wall_seconds))
-        notes.append(
-            _Note(
-                1,
-                _UNUSABLE,
-                f"{sum(noise.values())} unusable",
-                breakdown,
-                f"excluded from the score {_SEP} spent {', '.join(spend)}",
-            )
-        )
-    # Only when something was actually retried: the common case stays quiet.
-    if usage.retried_attempts:
-        plural = "s" if usage.retried_attempts > 1 else ""
-        notes.append(
-            _Note(
-                1,
-                _WARN,
-                "throttled",
-                f"{usage.retries} retries across {usage.retried_attempts} attempt{plural}",
-                "wall excludes the waiting",
-            )
-        )
-    # Shown whether or not anything was asserted, and never scored
-    # (docs/CONTEXT.md → Built-in skill): without it, a built-in skill winning
-    # the prompt reads the same as nothing firing.
-    builtin = ObservedActivation.builtin_from_task_results(results.task_results)
-    if builtin:
-        notes.append(
-            _Note(
-                2,
-                _SEP,
-                "built-in skills",
-                ", ".join(f"{b.skill} {b.fired}/{b.observed}" for b in builtin),
-                f"ship with {run.backend} {_SEP} shown, not scored",
-            )
-        )
-    # A dormant neighbour is itself an answer: the probes never exercised it.
-    if agg.avg_activation_score is not None and not run.ablated_skills:
-        dormant = [
-            s.skill for s in agg.activation_per_skill if not (s.expected or s.fired)
-        ]
-        if dormant:
-            notes.append(
-                _Note(
-                    2,
-                    _SEP,
-                    "never wanted, never fired",
-                    ", ".join(dormant),
-                    "no probe exercises them",
-                )
-            )
-    if usage.tokens_reported:
-        notes.append(
-            _Note(
-                2,
-                _SEP,
-                "tokens",
-                f"{_fmt_tokens(usage.prompt_tokens)} in / "
-                f"{_fmt_tokens(usage.output_tokens)} out",
-            )
-        )
-    # Only when a judge ran: an assert-only run would otherwise print a
-    # confident "0s", which reads as a free judge rather than no judge.
-    if (per := usage.judge_per_attempt) is not None:
-        notes.append(
-            _Note(
-                2,
-                _SEP,
-                "judge time",
-                f"{_fmt_duration(usage.judge_seconds)} {_SEP} {per:.1f}s per graded attempt",
-                "not in wall",
-            )
-        )
-    return notes
-
-
-_OUTPUT_TRUNCATE_AT = 500
-
-
-def _format_output(output: str) -> str:
-    """Raw agent or hook output as safe markup, keeping only its tail if long.
-
-    Truncates *before* escaping: cutting an escaped string could keep a tag and
-    drop the backslash that shields it, and Rich would then parse the tag.
-    """
-    if not output or not output.strip():
-        return r"[dim]\[no output][/dim]"
-    if len(output) > _OUTPUT_TRUNCATE_AT:
-        tail = escape(output[-_OUTPUT_TRUNCATE_AT:])
-        return (
-            rf"[dim]\[...truncated, showing last {_OUTPUT_TRUNCATE_AT} chars][/dim]"
-            f"\n{tail}"
-        )
-    return escape(output)
-
-
-def _needs_detail(tr: TaskResult) -> bool:
-    """Whether a task earns a panel: either scoreboard came up short.
-
-    A trigger-only task is judged solely on activation — its ``score`` is
-    ``None`` by construction, and treating that as "didn't fully pass" would
-    print a panel for every correct trigger probe.
-    """
-    if any(attempt.hook_failures for attempt in tr.attempts):
-        return True
-    activation_short = tr.activation_score is not None and tr.activation_score < 1.0
-    if tr.trigger_only:
-        return activation_short
-    return tr.score is None or tr.score < 1.0 or activation_short
-
-
-def _attempt_mark(attempt) -> tuple[str, str]:
-    """The attempt's verdict mark. A trigger probe's attempt checked nothing but
-    activation, so that verdict is the one to show."""
-    if attempt.outcome == Outcome.NOT_CHECKED and attempt.activation_passed is not None:
-        return _OUTCOME_MARK[
-            Outcome.PASS if attempt.activation_passed else Outcome.TASK_FAIL
-        ]
-    return _OUTCOME_MARK.get(attempt.outcome, (_CROSS, "bold red"))
-
-
-def _task_panel(tr: TaskResult, k: int, verbose: bool, ablated: bool) -> Panel:
-    """Every attempt of one task; the detail only where something went wrong.
-
-    A two-column grid rather than pre-indented lines, so a long output or judge
-    note wraps under its own column instead of back at the border.
-    """
-    grid = Table.grid(padding=(0, 2))
-    grid.add_column(no_wrap=True)
-    grid.add_column(overflow="fold")
-    if tr.aborted(k):
-        grid.add_row(
-            Text("aborted", style="yellow"), f"after {len(tr.attempts)} of {k} attempts"
-        )
-    # What the judge was asked, for debugging a verdict. Only under --verbose:
-    # the default panel is for spotting a failure, not re-reading the spec.
-    if verbose and tr.expect:
-        grid.add_row(Text("expect", style="dim"), Text(tr.expect))
-    # A red activation row is unreadable without the claim it broke. An ablated
-    # run dropped the claim (docs/adr/0015), so it is not repeated there.
-    if tr.activation_expected is not None and not ablated:
-        expected = ", ".join(tr.activation_expected) or "nothing (silence)"
-        grid.add_row(Text("should activate", style="dim"), Text(expected))
-    for attempt in tr.attempts:
-        glyph, style = _attempt_mark(attempt)
-        meta = Text(f"{attempt.duration_seconds:.1f}s", style="dim")
-        if attempt.usage is not None and attempt.usage.total_tokens:
-            meta.append(
-                f" {_SEP} {_fmt_tokens(attempt.usage.total_tokens)} tokens", style="dim"
-            )
-        if not (attempt.outcome.is_usable or attempt.outcome == Outcome.NOT_CHECKED):
-            meta = Text.assemble((attempt.outcome.value, "yellow"), "  ", meta)
-        grid.add_row(Text.assemble((glyph, style), f" attempt {attempt.attempt}"), meta)
-
-        # A clean attempt is one line: its output is what passing looks like,
-        # and repeating it k times buries the attempt that failed.
-        clean = (
-            attempt.outcome in (Outcome.PASS, Outcome.NOT_CHECKED)
-            and attempt.activation_passed is not False
-            and not attempt.hook_failures
-        )
-        if clean and not verbose:
-            continue
-        for evidence in attempt.cheat_evidence:
-            grid.add_row(Text("    cheat", style="yellow"), Text(evidence))
-        for failure in attempt.hook_failures:
-            detail = Text(f"exited {failure.exit_code}")
-            if failure.output.strip():
-                detail.append(f" {_SEP} ")
-                detail.append_text(Text.from_markup(_format_output(failure.output)))
-            grid.add_row(Text(f"    {failure.phase} hook", style="red"), detail)
-        if attempt.activation_passed is False:
-            reached = ", ".join(attempt.activated or []) or "nothing"
-            grid.add_row(Text("    activated", style="red"), Text(reached))
-        elif attempt.activation_observed and attempt.activation_passed is None:
-            # Nothing was asserted, so this is informational only.
-            reached = ", ".join(attempt.activated or []) or "nothing"
-            grid.add_row(Text("    activated", style="dim"), Text(reached, style="dim"))
-        elif attempt.activated and attempt.outcome in _HARNESS_FAILURES:
-            # A timed-out or failed attempt keeps what it saw load before it
-            # stopped. Not graded, but it is the first thing to look at.
-            grid.add_row(
-                Text("    activated so far", style="dim"),
-                Text(", ".join(attempt.activated), style="dim"),
-            )
-        if attempt.builtin_activated:
-            grid.add_row(
-                Text("    built-in", style="dim"),
-                Text(", ".join(attempt.builtin_activated), style="dim"),
-            )
-        grid.add_row(
-            Text("    output", style="dim"),
-            Text.from_markup(_format_output(attempt.output)),
-        )
-        if attempt.assert_evidence:
-            # A timeout or infra failure stores the harness's error here, not an
-            # assertion's.
-            label = "error" if attempt.outcome in _HARNESS_FAILURES else "assert"
-            grid.add_row(
-                Text(f"    {label}", style="dim"),
-                Text(attempt.assert_evidence, style="dim"),
-            )
-        if attempt.autorater_reasoning:
-            grid.add_row(
-                Text("    judge", style="dim"),
-                Text(attempt.autorater_reasoning, style="dim"),
-            )
-        if verbose and attempt.autorater_script:
-            grid.add_row(
-                Text("    judge script", style="dim"),
-                Text(attempt.autorater_script, style="dim"),
-            )
-
-    if tr.trigger_only:
-        score, marks, border = (
-            tr.activation_score,
-            _activation_marks(tr, k),
-            "bright_black",
-        )
-    else:
-        score = tr.score
-        marks = _outcome_marks([a.outcome for a in tr.attempts], k)
-        hooks = any(a.hook_failures for a in tr.attempts)
-        if score == 0 or hooks or tr.any_cheat:
-            border = "red"
-        elif score is None or score < 0.99 or tr.unusable:
-            border = "yellow"
-        else:
-            border = "bright_black"
-    title = Text.assemble((f" {tr.task_name} ", "bold"), (f" {_fmt_score(score)} ", ""))
-    title.append_text(marks)
-    title.append(" ")
-    if tr.trigger_only:
-        title.append("  trigger probe ", style="dim")
-    return Panel(
-        grid, title=title, title_align="left", border_style=border, padding=(0, 1)
-    )
-
-
-# ── caliper compare ─────────────────────────────────────────────────────────
-
-
-def _side_heads(comp: RunComparison) -> tuple[str, str]:
-    """An ablation pair is titled from the marker; two plain runs are A and B."""
-    if comp.a_label or comp.b_label:
-        return comp.a_label or "A", comp.b_label or "B"
-    return "A", "B"
-
-
-def _env_row(
-    grid: Table, key: str, a: Text, b: Text, differs: bool, style: str
-) -> None:
-    if not differs:
-        grid.add_row(key, a, Text("same", style="dim"))
-        return
-    b = b.copy()
-    b.stylize(style)
-    grid.add_row(Text(key, style=style), a, b)
-
-
-def _cli_row(grid: Table, key: str, a: str | None, b: str | None) -> None:
-    """Two runs' CLI builds, when either recorded one; a difference in yellow."""
-    if a is None and b is None:
-        return
-    ta = Text(a or "unknown", style="" if a else "dim")
-    tb = Text(b or "unknown", style="" if b else "dim")
-    _env_row(grid, key, ta, tb, a != b, "yellow")
-
-
-def _side_names(mine: list[str], theirs: list[str], style: str) -> Text:
-    """A comma list whose members missing from the other side are highlighted."""
-    text = Text()
-    for name in mine:
-        if len(text):
-            text.append(", ", style="dim")
-        text.append(name, style=style if name not in theirs else "")
-    if not len(text):
-        text.append("none", style="dim")
-    return text
-
-
-def _print_compare_header(comp: RunComparison) -> None:
-    a, b = comp.a, comp.b
-    spec = Text(a.spec, style="bold")
-    if comp.spec_mismatch:
-        spec.append(f" {_TO} ", style="dim")
-        spec.append(b.spec, style="bold yellow")
-    k = Text(str(a.k), style="cyan")
-    if comp.k_mismatch:
-        k.append(f" {_TO} ", style="dim")
-        k.append(str(b.k), style="bold yellow")
+    k, tasks = run.k, results.task_results
+    when = run.timestamp.strftime("%Y-%m-%d %H:%M")
+    _print_badge("run", _txt(run.spec, "bold"), _txt(str(k), "cyan"), when)
+    grid = Table.grid(Column(style="dim", no_wrap=True), Column(), padding=(0, 2))
+    add = grid.add_row
+    add("engine", _eng(run))
+    if run.cli_version:
+        add("cli", run.cli_version)
+    judged = any(a.judge_seconds is not None for t in tasks for a in t.attempts)
+    if judged and run.judge_backend:
+        same = (run.judge_backend, run.judge_effort) == (run.backend, run.effort)
+        same = same and run.judge_model in (None, run.model)
+        add("judge", _txt("same as engine") if same else _eng(run, True))
+        if run.judge_cli_version and run.judge_cli_version != run.cli_version:
+            add("judge cli", run.judge_cli_version)
+    skills = [s.name for s in results.skill_snapshots if s.name]
+    for key, cur, rem in (
+        ("skills", skills, run.ablated_skills),
+        ("mcp", list(run.mcp_servers or []), run.ablated_servers),
+    ):
+        if cur or rem:
+            rm = [Text.assemble((n, "dim strike"), (" removed", "yellow")) for n in rem]
+            add(key, _join_text([Text(n) for n in cur] + rm, empty="none"))
+    add("setup", _setup_text(run))
+    probes_only = bool(tasks) and all(t.trigger_only for t in tasks)
+    st_rows: list[tuple[str, str, str]] = []
+    if run.ablated:
+        ext = f" {_SEP} activation observed, not scored" if run.ablated_skills else ""
+        head = f"without {', '.join(run.ablated)}"
+        st_rows.append((head, "yellow", f"  via --ablate{ext}"))
+    if probes_only:
+        tail = "  no execution checks · activation is the score"
+        st_rows.append(("trigger probes only", "cyan", tail))
+    if run.interrupted:
+        ran = sum(len(t.attempts) for t in tasks)
+        tail = f"  {ran} of {k * len(tasks)} attempts ran · scored over those"
+        st_rows.append(("interrupted", "yellow", tail))
+    if run.hook_failures:
+        head = f"{_plural(len(run.hook_failures), 'lifecycle hook')} failed"
+        st_rows.append((head, "bold red", "  see notes"))
+    for i, (head, style, tail) in enumerate(st_rows):
+        add("" if i else "status", Text.assemble((head, style), (tail, "dim")))
+    console.print(grid)
     console.print()
-    console.print(_badge("compare", spec, k))
 
-    a_head, b_head = _side_heads(comp)
-    # On a recognised ablation pair the differing environment *is* the
-    # experiment: cyan, never yellow.
-    ablation = bool(comp.a_label or comp.b_label)
+    def cost(u: schema.UsageTotals, style: str, per: bool = False) -> Text:
+        tok = u.total_tokens if u.tokens_reported else None
+        wall = _fmt_duration(u.wall_seconds)
+        if per:
+            tok = u.tokens_per_attempt
+            wall = _RULE if u.wall_per_attempt is None else f"{u.wall_per_attempt:.1f}s"
+        shown = _RULE if tok is None else _fmt_tokens(tok)
+        return _txt(shown.rjust(5) + wall.rjust(8), style)
+
+    any_act = any(t.activation_expected is not None for t in tasks)
+    show_ok, show_act = not probes_only, any_act and not run.ablated_skills
+
+    def pick(ok: _T, v: list[_T], act: _T) -> list[_T]:
+        return ([ok] * show_ok) + (v * verbose) + ([act] * show_act)
+
+    v_cols = [_col(h, True, True) for h in ("pass@k", "pass^k")]
+    mid_c = pick(_col("success", False, True), v_cols, _col("activation", False, True))
+    cols: list[Column | str] = ["Task", *mid_c, _col("cost", True, True)]
+    rows: list[list[Text]] = []
+    for task in tasks:
+        dim = "dim" if task.score is None and not task.trigger_only else ""
+        name = _txt(task.task_name, dim)
+        if any(a.hook_failures for a in task.attempts):
+            name.append(f"  {_UNUSABLE} hook", "bold red")
+        if task.aborted(k):
+            name.append("  aborted", "yellow")
+        v_cells = [_txt(_fmt_score(task.pass_at_k)), _txt(_fmt_score(task.pass_hat_k))]
+        mid = pick(_success_cell(task, k), v_cells, _activation_cell(task, k))
+        rows.append([name, *mid, cost(task.usage, "dim")])
+    score = agg.avg_score if agg.measured else None
+    o_ok = _overall_rate(score, results.pooled_success, "no execution checks")
+    o_act = _overall_rate(agg.avg_activation_score, results.pooled_activation)
+    o_mid = pick(o_ok, [Text(), Text()], o_act)
+    pad = [Text()] * (len(cols) - 2)
+    foot = [_txt("Overall", "bold"), *o_mid, cost(usage, "bold")]
+    per_row = [_txt("per attempt"), *pad, cost(usage, "dim", True)]
+    _table(cols, rows, [foot, per_row])
+
+    rm_lbl = _txt("removed".rjust(_RATE_W + 2), "yellow")
+    aps = agg.activation_per_skill
+    measured = [s for s in aps if s.expected or s.fired]
+    if run.ablated_skills:
+        obs = schema.ObservedActivation.from_task_results(tasks, skills)
+        if obs and obs[0].observed:
+            _heading("Skills", "observed only · nothing is asserted on an ablated run")
+            s_rows: list[_Row] = []
+            for r in obs:
+                st = "" if r.fired else "dim"
+                c = _rate_cell(r.fired / r.observed, f"{r.fired}/{r.observed}", st)
+                s_rows.append((_txt(r.skill, st), c))
+            s_rows.extend((_txt(n, "dim strike"), rm_lbl) for n in run.ablated_skills)
+            _table(("Skill", "fired"), s_rows)
+    elif agg.avg_activation_score is not None and measured:
+
+        def act_cell(num: int, den: int, rate: float | None, hi: bool = True) -> Text:
+            if rate is None or den <= 0:
+                return _rate_cell(None)
+            st = "green" if (rate >= 0.99 if hi else rate <= 0.01) else "bold red"
+            return _rate_cell(rate, f"{num}/{den}", st)
+
+        def sev(s: schema.SkillActivationStats) -> float:
+            miss = 0.0 if s.recall is None else 1.0 - s.recall
+            return -max(miss, s.unwanted_rate or 0.0)
+
+        _heading("Skills", "activation per skill · worst first")
+        wcol = _col("wanted", True)
+        s_cols = ("Skill", wcol, "fires when wanted", "fires when not wanted")
+        m_rows: list[_Row] = []
+        for s in sorted(measured, key=sev):
+            w = act_cell(s.hits, s.expected, s.recall)
+            u = act_cell(s.unwanted, s.opportunities, s.unwanted_rate, False)
+            m_rows.append((s.skill, _txt(f"{s.expected} of {s.total}"), w, u))
+        _table(s_cols, m_rows)
+
+    mcp_rows = schema.McpUsage.from_run_results(results)
+    if any(r.observed for r in mcp_rows) or run.ablated_servers:
+        _heading("MCP servers", "tool calls, from transcripts")
+        m_body: list[_Row] = []
+        for r in mcp_rows:
+            st = "" if r.used else "dim"
+            name = _txt(r.server, st)
+            if not r.declared:
+                name.append("  user", "yellow")
+            rate = r.used / r.observed if r.observed else None
+            called = _rate_cell(rate, f"{r.used}/{r.observed} attempts", st)
+            m_body.append((name, called, _txt(str(r.calls), "" if r.calls else "dim")))
+        m_body.extend(
+            (_txt(n, "dim strike"), rm_lbl, Text()) for n in run.ablated_servers
+        )
+        _table(("Server", "called in", _col("calls", True)), m_body)
+
+    notes: list[_Note] = []
+    add_n = notes.append
+    by_id = {t.task_id: t for t in tasks}
+    for fail in run.hook_failures:
+        t = by_id.get(fail.task_id)
+        in_p = t is not None and any(fail in a.hook_failures for a in t.attempts)
+        out = fail.output.strip()
+        if len(out) > _OUTPUT_TRUNCATE_AT:
+            out = f"…{out[-_OUTPUT_TRUNCATE_AT:]}"
+        where = f"{t.task_name if t else fail.task_id} {_SEP} attempt {fail.attempt}"
+        aside = "output in the task's panel" if in_p else out or "no output"
+        lbl = f"{fail.phase} hook exited {fail.exit_code}"
+        add_n((0, _UNUSABLE, lbl, where, aside))
+    if cheats := [t.task_name for t in tasks if t.any_cheat]:
+        aside = "a forbidden file was read · counted as a failure"
+        add_n((0, _WARN, _plural(len(cheats), "cheat"), ", ".join(cheats), aside))
+    if noise := results.noise_counts:
+        ut = usage.unusable_tokens
+        tok = f"{_fmt_tokens(ut)} tokens, " if ut else ""
+        detail = f" {_SEP} ".join(f"{n} {o.value}" for o, n in noise.items())
+        aside = f"excluded from the score {_SEP} spent {tok}{_fmt_duration(usage.unusable_wall_seconds)}"
+        add_n((1, _UNUSABLE, f"{sum(noise.values())} unusable", detail, aside))
+    if usage.retried_attempts:
+        body = f"{usage.retries} retries across {_plural(usage.retried_attempts, 'attempt')}"
+        add_n((1, _WARN, "throttled", body, "wall excludes the waiting"))
+    if builtin := schema.ObservedActivation.builtin_from_task_results(tasks):
+        detail = ", ".join(f"{b.skill} {b.fired}/{b.observed}" for b in builtin)
+        aside = f"ship with {run.backend} {_SEP} shown, not scored"
+        add_n((2, _SEP, "built-in skills", detail, aside))
+    dorm = [s.skill for s in aps if not (s.expected or s.fired)]
+    if agg.avg_activation_score is not None and not run.ablated_skills and dorm:
+        aside = "no probe exercises them"
+        add_n((2, _SEP, "never wanted, never fired", ", ".join(dorm), aside))
+    if usage.tokens_reported:
+        body = f"{_fmt_tokens(usage.prompt_tokens)} in / {_fmt_tokens(usage.output_tokens)} out"
+        add_n((2, _SEP, "tokens", body, ""))
+    if (per := usage.judge_per_attempt) is not None:
+        dur = _fmt_duration(usage.judge_seconds)
+        detail = f"{dur} {_SEP} {per:.1f}s per graded attempt"
+        add_n((2, _SEP, "judge time", detail, "not in wall"))
+    _print_notes(notes)
+
+    shown = False
+    for t in tasks:
+        bad_act = t.activation_score is not None and t.activation_score < 1.0
+        bad_ok = not t.trigger_only and (t.score is None or t.score < 1.0)
+        if verbose or bad_act or bad_ok or any(a.hook_failures for a in t.attempts):
+            if not shown:
+                console.print()
+                shown = True
+            console.print(_task_panel(t, k, verbose, bool(run.ablated_skills)))
+    console.print()
+
+
+def _task_panel(task: schema.TaskResult, k: int, verbose: bool, ablated: bool) -> Panel:
+    grid = Table.grid(Column(no_wrap=True), Column(overflow="fold"), padding=(0, 2))
+    add = grid.add_row
+
+    def sub(lbl: str, val: _Cell, ls: str = "dim", vs: str = "dim") -> None:
+        add(_txt(f"    {lbl}", ls), val if isinstance(val, Text) else _txt(val, vs))
+
+    if task.aborted(k):
+        add(_txt("aborted", "yellow"), f"after {len(task.attempts)} of {k} attempts")
+    if verbose and task.expect:
+        add(_txt("expect"), Text(task.expect))
+    if task.activation_expected is not None and not ablated:
+        exp = ", ".join(task.activation_expected) or "nothing (silence)"
+        add(_txt("should activate"), Text(exp))
+    for att in task.attempts:
+        key = att.outcome
+        if key == Outcome.NOT_CHECKED and att.activation_passed is not None:
+            key = _ACT_OUTCOME[att.activation_passed]
+        glyph, style = _OUTCOME_MARK.get(key, (_CROSS, "bold red"))
+        meta = _txt(f"{att.duration_seconds:.1f}s")
+        if att.usage is not None and att.usage.total_tokens:
+            meta.append(f" {_SEP} {_fmt_tokens(att.usage.total_tokens)} tokens", "dim")
+        if not (att.outcome.is_usable or att.outcome == Outcome.NOT_CHECKED):
+            meta = Text.assemble((att.outcome.value, "yellow"), "  ", meta)
+        add(Text.assemble((glyph, style), f" attempt {att.attempt}"), meta)
+        ok = att.outcome in (Outcome.PASS, Outcome.NOT_CHECKED)
+        clean = ok and not att.hook_failures and att.activation_passed is not False
+        if not verbose and clean:
+            continue
+        for ev in att.cheat_evidence:
+            sub("cheat", ev, "yellow", "")
+        for fail in att.hook_failures:
+            detail = Text(f"exited {fail.exit_code}")
+            if fail.output.strip():
+                out_t = Text.from_markup(_format_output(fail.output))
+                detail.append(f" {_SEP} ").append(out_t)
+            sub(f"{fail.phase} hook", detail, "red")
+        reached = ", ".join(att.activated or []) or "nothing"
+        h_err = att.outcome in _HARNESS_FAILURES
+        if att.activation_passed is False:
+            sub("activated", reached, "red", "")
+        elif att.activation_observed and att.activation_passed is None:
+            sub("activated", reached)
+        elif att.activated and h_err:
+            sub("activated so far", reached)
+        for lbl, val in (
+            ("built-in", ", ".join(att.builtin_activated or ())),
+            ("output", Text.from_markup(_format_output(att.output))),
+            ("error" if h_err else "assert", att.assert_evidence),
+            ("judge", att.autorater_reasoning),
+            ("judge script", att.autorater_script if verbose else None),
+        ):
+            if val:
+                sub(lbl, val)
+    if task.trigger_only:
+        score, marks, b = task.activation_score, _marks(task, k), "bright_black"
+    else:
+        score, marks = task.score, _marks([a.outcome for a in task.attempts], k)
+        hook = any(a.hook_failures for a in task.attempts)
+        red = score == 0 or hook or task.any_cheat
+        yel = score is None or score < 0.99 or task.unusable
+        b = "red" if red else "yellow" if yel else "bright_black"
+    ts = f" {_fmt_score(score)} "
+    title = Text.assemble((f" {task.task_name} ", "bold"), (ts, ""), marks, " ")
+    if task.trigger_only:
+        title.append("  trigger probe ", "dim")
+    return Panel(grid, title=title, title_align="left", border_style=b, padding=(0, 1))
+
+
+def print_comparison(comp: schema.RunComparison, verbose: bool = False) -> None:
+    """Render a two-run diff from ``diff_runs``."""
+    a, b = comp.a, comp.b
+    a_head, b_head = comp.a_label or "A", comp.b_label or "B"
+    labelled = bool(comp.a_label or comp.b_label)
+    spec, k_txt = _txt(a.spec, "bold"), _txt(str(a.k), "cyan")
+    if comp.spec_mismatch:
+        spec.append(f" {_TO} ", "dim").append(b.spec, "bold yellow")
+    if comp.k_mismatch:
+        k_txt.append(f" {_TO} ", "dim").append(str(b.k), "bold yellow")
+    _print_badge("compare", spec, k_txt)
+
+    def delta_pair(
+        delta: float | None, reg: bool | None = None, neutral: str = ""
+    ) -> tuple[str, Text]:
+        if delta is None or abs(delta) < 1e-9:
+            return ("bold red" if reg else neutral), _txt(_RULE)
+        worse = delta < 0 if reg is None else reg
+        st = "bold red" if worse else "bold green" if delta > 0 else neutral
+        return st, _txt(_fmt_score(delta, "+"), "red" if worse else "green")
+
+    env_st = "bold cyan" if labelled else "yellow"
+    ha = f"A {_SEP} {a_head}" if a_head != "A" else "A"
+    hb = f"B {_SEP} {b_head}" if b_head != "B" else "B"
+    h_cols = (Column("", style="dim", no_wrap=True), ha, hb)
     grid = Table(
-        box=None,
-        show_header=True,
-        header_style="bold cyan",
-        padding=(0, 2),
-        pad_edge=False,
+        *h_cols, box=None, header_style="bold cyan", padding=(0, 2), pad_edge=False
     )
-    grid.add_column("", style="dim", no_wrap=True)
-    grid.add_column(f"A {_SEP} {a_head}" if a_head != "A" else "A")
-    grid.add_column(f"B {_SEP} {b_head}" if b_head != "B" else "B")
+    add = grid.add_row
 
-    def run_id(meta: RunMeta) -> Text:
-        text = Text(meta.timestamp.strftime("%Y-%m-%dT%H-%M-%SZ"), style="dim")
-        if meta.interrupted:
-            text.append("  interrupted", style="yellow")
-        return text
+    def env(key: str, ta: Text, tb: Text, diff: bool, style: str) -> None:
+        if not diff:
+            add(key, ta, _txt("same"))
+            return
+        styled = tb.copy()
+        styled.stylize(style)
+        add(_txt(key, style), ta, styled)
 
-    grid.add_row("run", run_id(a), run_id(b))
-    # A different engine is the question a harness comparison asks, not a
-    # mistake: caliper warns on none of it, so it is cyan.
-    ea = _engine_text(a.backend, a.model, a.effort, a.effort_source)
-    eb = _engine_text(b.backend, b.model, b.effort, b.effort_source)
-    # Where a level came from is no part of the engine.
-    differ = _engine_label(a.backend, a.model, a.effort) != _engine_label(
-        b.backend, b.model, b.effort
-    )
-    _env_row(grid, "engine", ea, eb, differ, "bold cyan")
-    # A CLI upgrade is a likely cause of a regression: flagged, never refused.
-    _cli_row(grid, "cli", a.cli_version, b.cli_version)
+    def cli(key: str, va: str | None, vb: str | None) -> None:
+        if va is not None or vb is not None:
+            ta, tb = (_txt(v or "unknown", "" if v else "dim") for v in (va, vb))
+            env(key, ta, tb, va != vb, "yellow")
+
+    def side(mine: Sequence[str] | None, theirs: Sequence[str] | None) -> Text:
+        if mine is None:
+            return _txt("not recorded")
+        other = theirs or ()
+        parts = [_txt(n, env_st if n not in other else "") for n in mine]
+        return _join_text(parts, empty="none")
+
+    def run_id(m: schema.RunMeta) -> Text:
+        t = _txt(m.timestamp.strftime("%Y-%m-%dT%H-%M-%SZ"))
+        return t.append("  interrupted", "yellow") if m.interrupted else t
+
+    add("run", run_id(a), run_id(b))
+    diff_eng = _eng(a, show_source=False).plain != _eng(b, show_source=False).plain
+    env("engine", _eng(a), _eng(b), diff_eng, "bold cyan")
+    cli("cli", a.cli_version, b.cli_version)
     if a.judge_backend or b.judge_backend:
-        ja = _engine_text(
-            a.judge_backend, a.judge_model or "default model", a.judge_effort
-        )
-        jb = _engine_text(
-            b.judge_backend, b.judge_model or "default model", b.judge_effort
-        )
-        _env_row(
-            grid,
-            "judge",
-            ja,
-            jb,
-            ja.plain != jb.plain,
-            "yellow" if comp.judge_mismatch else "bold cyan",
-        )
-        _cli_row(grid, "judge cli", a.judge_cli_version, b.judge_cli_version)
+        ja, jb = _eng(a, True), _eng(b, True)
+        j_st = "yellow" if comp.judge_mismatch else "bold cyan"
+        env("judge", ja, jb, ja.plain != jb.plain, j_st)
+        cli("judge cli", a.judge_cli_version, b.judge_cli_version)
     sa, sb = comp.a_skills, comp.b_skills
     if sa or sb:
-        style = "bold cyan" if ablation else "yellow"
-        edited = Text()
-        for record in comp.skill_drift:
-            edited.append(
-                f"  {record.name} edited",
-                style="yellow" if record.source_kind == "git" else "cyan",
-            )
-        if set(sa) == set(sb):
-            grid.add_row(
-                "skills", _side_names(sa, sb, style), Text("same", style="dim") + edited
-            )
-        else:
-            grid.add_row(
-                Text("skills", style=style),
-                _side_names(sa, sb, style),
-                _side_names(sb, sa, style) + edited,
-            )
+        drift = [
+            (f"  {r.name} edited", "yellow" if r.source_kind == "git" else "cyan")
+            for r in comp.skill_drift
+        ]
+        same = set(sa) == set(sb)
+        rhs = (_txt("same") if same else side(sb, sa)) + Text.assemble(*drift)
+        add("skills" if same else _txt("skills", env_st), side(sa, sb), rhs)
     ma, mb = a.mcp_servers, b.mcp_servers
     if ma or mb or a.ablated_servers or b.ablated_servers:
-        style = "bold cyan" if ablation else "yellow"
-        ta = (
-            _side_names(ma or [], mb or [], style)
-            if ma is not None
-            else Text("not recorded", style="dim")
-        )
-        tb = (
-            _side_names(mb or [], ma or [], style)
-            if mb is not None
-            else Text("not recorded", style="dim")
-        )
-        _env_row(grid, "mcp", ta, tb, set(ma or []) != set(mb or []), style)
-    ua, ub = _setup_text(a), _setup_text(b)
-    _env_row(grid, "setup", ua, ub, ua.plain != ub.plain, "yellow")
+        env("mcp", side(ma, mb), side(mb, ma), set(ma or []) != set(mb or []), env_st)
+    sta, stb = _setup_text(a), _setup_text(b)
+    env("setup", sta, stb, sta.plain != stb.plain, "yellow")
     console.print(grid)
-
-
-def _pair_cell(before: float | None, after: float | None) -> Text:
-    """`x → y` for a secondary metric (pass@k / pass^k)."""
-    return Text(f"{_fmt_score(before)} {_TO} {_fmt_score(after)}", style="dim")
-
-
-def print_comparison(comp: RunComparison, verbose: bool = False) -> None:
-    """Render a two-run diff. A thin shell over ``diff_runs`` — no logic here."""
-    _print_compare_header(comp)
-    a_head, b_head = _side_heads(comp)
     console.print()
 
-    # The two sides are the column headers, so no cell needs an arrow.
-    table = Table(box=box.ROUNDED, header_style="bold cyan")
-    table.add_column(_two_line("", "Task"))
-    # Only the task name may wrap: a wrapped rate cell splits its marks.
-    # A labelled pair names its sides; two plain runs read as before → after.
-    labelled = bool(comp.a_label or comp.b_label)
-    table.add_column(_two_line("A" if labelled else "before", a_head), no_wrap=True)
-    table.add_column(_two_line("B" if labelled else "after", b_head), no_wrap=True)
-    table.add_column(_two_line("", _DELTA), justify="right", no_wrap=True)
+    def hdr(top: str, bottom: str) -> Text:
+        return Text.assemble((f"{top}\n", "dim"), bottom)
 
-    for tc in comp.matched:
-        measured = tc.a_score is not None and tc.b_score is not None
-        name = Text(tc.task_name, style="" if measured else "dim")
-        if tc.probe:
-            # A trigger probe has no execution score on either side by
-            # construction; its activation diff is below.
-            row = [
-                Text(tc.task_name),
-                _empty_rate("probe"),
-                _empty_rate("probe"),
-                Text(_RULE, style="dim"),
-            ]
-        else:
-            after = "dim"
-            if measured:
-                after = (
-                    "bold red"
-                    if tc.regression
-                    else "bold green"
-                    if tc.b_score > tc.a_score
-                    else ""
-                )
-            row = [
-                name,
-                _rate_cell(
-                    tc.a_score,
-                    _outcome_marks(tc.a_outcomes, comp.a.k),
-                    "" if measured else "dim",
-                ),
-                _rate_cell(tc.b_score, _outcome_marks(tc.b_outcomes, comp.b.k), after),
-                _pp(tc.delta, tc.regression),
-            ]
-        table.add_row(*row)
-
-    table.add_section()
-    delta = comp.aggregate_delta
+    a_top, b_top = ("A", "B") if labelled else ("before", "after")
+    c_a = _col(hdr(a_top, a_head), False, True)
+    c_b = _col(hdr(b_top, b_head), False, True)
+    cols = (_col(hdr("", "Task")), c_a, c_b, _col(hdr("", _DELTA), True, True))
+    rows: list[_Row] = []
+    for task in comp.matched:
+        if task.probe:
+            probe = _rate_cell(None, "probe")
+            rows.append((Text(task.task_name), probe, probe, _txt(_RULE)))
+            continue
+        measured = task.a_score is not None and task.b_score is not None
+        base = "" if measured else "dim"
+        after, dp = delta_pair(task.delta, task.regression)
+        b_st = after if measured else "dim"
+        ca = _rate_cell(task.a_score, _marks(task.a_outcomes, a.k), base)
+        cb = _rate_cell(task.b_score, _marks(task.b_outcomes, b.k), b_st)
+        rows.append((_txt(task.task_name, base), ca, cb, dp))
     if comp.comparable:
-        table.add_row(
-            Text("Success", style="bold"),
-            _rate_cell(
-                comp.a_matched_avg,
-                _avg_detail(comp.a_matched_avg, comp.a_pooled),
-                "bold",
-            ),
-            _rate_cell(
-                comp.b_matched_avg,
-                _avg_detail(comp.b_matched_avg, comp.b_pooled),
-                "bold green" if delta > 0 else "bold red" if delta < 0 else "bold",
-            ),
-            _pp(delta),
-        )
+        ca = _overall_rate(comp.a_matched_avg, comp.a_pooled, style="bold")
+        b_st, dp = delta_pair(comp.aggregate_delta, neutral="bold")
+        cb = _overall_rate(comp.b_matched_avg, comp.b_pooled, style=b_st)
+        footer: list[_Row] = [(_txt("Success", "bold"), ca, cb, dp)]
     else:
-        # With no task measured on both sides the averages are empty, not 0%,
-        # and a "+0 pp" would read as a comparison that held steady.
-        table.add_row(
-            Text("Success", style="bold"),
-            _empty_rate(),
-            _empty_rate(),
-            Text("no task measured on both sides", style="dim"),
-        )
-    _cost_rows(table, comp.a_usage, comp.b_usage)
-    console.print(table)
+        na, msg = _rate_cell(None), _txt("no task measured on both sides")
+        footer = [(_txt("Success", "bold"), na, na, msg)]
+    ua, ub = comp.a_usage, comp.b_usage
+
+    def cpair(u: schema.UsageTotals, tok: bool) -> Text:
+        v = u.total_tokens if tok else u.wall_seconds
+        e = u.tokens_per_attempt if tok else u.wall_per_attempt
+        t = Text((_fmt_tokens(v) if tok else _fmt_duration(v)).rjust(_RATE_W))
+        et = None if e is None else (_fmt_tokens(e) if tok else f"{e:.1f}s")
+        return t if et is None else t.append(f"  {et} each", "dim")
+
+    if ua.tokens_reported and ub.tokens_reported:
+        rel = _relative(ua.total_tokens, ub.total_tokens, _fmt_tokens)
+        footer.append((_txt("Tokens", "bold"), cpair(ua, True), cpair(ub, True), rel))
+    rel = _relative(ua.wall_seconds, ub.wall_seconds, _fmt_duration)
+    footer.append((_txt("Wall", "bold"), cpair(ua, False), cpair(ub, False), rel))
+    _table(cols, rows, footer)
 
     if verbose:
-        _print_secondary_metrics(comp)
-    _print_activation_diff(comp)
-    _print_notes(_compare_notes(comp))
-    console.print()
+        sub = f"{a_head} {_TO} {b_head} · from the same outcomes"
+        _heading("Secondary metrics", sub)
+        sec_cols = ("Task", _col("pass@k", False, True), _col("pass^k", False, True))
+        sec_rows: list[_Row] = []
+        for t in comp.matched:
+            if not t.probe:
+                pa = f"{_fmt_score(t.a_counts.pass_at_k)} {_TO} {_fmt_score(t.b_counts.pass_at_k)}"
+                ph = f"{_fmt_score(t.a_counts.pass_hat_k)} {_TO} {_fmt_score(t.b_counts.pass_hat_k)}"
+                sec_rows.append((Text(t.task_name), _txt(pa), _txt(ph)))
+        _table(sec_cols, sec_rows)
 
-
-def _print_secondary_metrics(comp: RunComparison) -> None:
-    """pass@k and pass^k under --verbose, in a table of their own: as two more
-    columns they would squeeze the rate cells the main table is for."""
-    a_head, b_head = _side_heads(comp)
-    console.print()
-    console.print(
-        Text.assemble(
-            (" Secondary metrics", "bold"),
-            (f"  {a_head} {_TO} {b_head} · from the same outcomes", "dim"),
-        )
-    )
-    table = Table(box=box.ROUNDED, header_style="bold cyan")
-    table.add_column("Task")
-    table.add_column("pass@k", no_wrap=True)
-    table.add_column("pass^k", no_wrap=True)
-    for tc in comp.matched:
-        if tc.probe:
-            continue
-        table.add_row(
-            Text(tc.task_name),
-            _pair_cell(tc.a_counts.pass_at_k, tc.b_counts.pass_at_k),
-            _pair_cell(tc.a_counts.pass_hat_k, tc.b_counts.pass_hat_k),
-        )
-    console.print(table)
-
-
-def _cost_rows(table: Table, a: UsageTotals, b: UsageTotals) -> None:
-    """Tokens and wall per side, each beside its per-attempt cost. Secondary:
-    green when the after side is cheaper, and never a regression."""
-
-    def cell(total: str, each: str | None) -> Text:
-        text = Text(total.rjust(_RATE_W))
-        # No attempt count, no per-attempt figure: dividing by a guessed 1
-        # would print the total twice.
-        if each is not None:
-            text.append(f"  {each} each", style="dim")
-        return text
-
-    def tokens_each(u: UsageTotals) -> str | None:
-        each = u.tokens_per_attempt
-        return None if each is None else _fmt_tokens(each)
-
-    def wall_each(u: UsageTotals) -> str | None:
-        each = u.wall_per_attempt
-        return None if each is None else f"{each:.1f}s"
-
-    if a.tokens_reported and b.tokens_reported:
-        table.add_row(
-            Text("Tokens", style="bold"),
-            cell(_fmt_tokens(a.total_tokens), tokens_each(a)),
-            cell(_fmt_tokens(b.total_tokens), tokens_each(b)),
-            _relative(a.total_tokens, b.total_tokens, lambda n: _fmt_tokens(int(n))),
-        )
-    table.add_row(
-        Text("Wall", style="bold"),
-        cell(_fmt_duration(a.wall_seconds), wall_each(a)),
-        cell(_fmt_duration(b.wall_seconds), wall_each(b)),
-        _relative(a.wall_seconds, b.wall_seconds, _fmt_duration),
-    )
-
-
-def _print_activation_diff(comp: RunComparison) -> None:
-    """The second scoreboard, never merged into the first (docs/adr/0014).
-
-    Only tasks measured on both sides: on a skill-ablation pair one side has no
-    verdicts at all, and a column of dashes would say nothing. When nothing
-    moved it is one line, not a table of equal numbers.
-    """
     both = comp.activation_comparable
     a_avg, b_avg = comp.a_matched_activation_avg, comp.b_matched_activation_avg
-    if a_avg is None or b_avg is None:
-        return
-    a_head, b_head = _side_heads(comp)
-    console.print()
-    if all(not tc.activation_delta for tc in both):
-        plural = "s" if len(both) > 1 else ""
-        console.print(
-            Text.assemble(
-                (" Activation", "bold"),
-                (
-                    f"  {_fmt_score(a_avg)} on both sides {_SEP} unchanged on {len(both)} task{plural}",
-                    "dim",
-                ),
-            )
-        )
-        return
-    console.print(
-        Text.assemble(
-            (" Activation", "bold"),
-            ("  per task · a separate scoreboard from success", "dim"),
-        )
-    )
-    table = Table(box=box.ROUNDED, header_style="bold cyan")
-    table.add_column("Task")
-    table.add_column(a_head, justify="right")
-    table.add_column(b_head, justify="right")
-    table.add_column(_DELTA, justify="right")
-    for tc in both:
-        after = (
-            "bold red"
-            if tc.activation_regression
-            else "bold green"
-            if (tc.activation_delta or 0) > 0
-            else ""
-        )
-        table.add_row(
-            Text(tc.task_name),
-            Text(_fmt_score(tc.a_activation)),
-            Text(_fmt_score(tc.b_activation), style=after),
-            _pp(tc.activation_delta, tc.activation_regression),
-        )
-    table.add_section()
-    table.add_row(
-        Text("Activation", style="bold"),
-        Text(_fmt_score(a_avg), style="bold"),
-        Text(
-            _fmt_score(b_avg),
-            style="bold green"
-            if b_avg > a_avg
-            else "bold red"
-            if b_avg < a_avg
-            else "bold",
-        ),
-        _pp(comp.aggregate_activation_delta),
-    )
-    console.print(table)
+    if a_avg is not None and b_avg is not None:
+        if all(not t.activation_delta for t in both):
+            sub = f"{_fmt_score(a_avg)} on both sides {_SEP} unchanged on {_plural(len(both), 'task')}"
+            _heading("Activation", sub)
+        else:
+            _heading("Activation", "per task · a separate scoreboard from success")
+            a_cols = ("Task", *(_col(h, True) for h in (a_head, b_head, _DELTA)))
+            a_rows: list[_Row] = []
+            for t in both:
+                st, dp = delta_pair(t.activation_delta, t.activation_regression)
+                ca = Text(_fmt_score(t.a_activation))
+                cb = _txt(_fmt_score(t.b_activation), st)
+                a_rows.append((Text(t.task_name), ca, cb, dp))
+            b_st, dt = delta_pair(comp.aggregate_activation_delta, neutral="bold")
+            at, bt = _txt(_fmt_score(a_avg), "bold"), _txt(_fmt_score(b_avg), b_st)
+            _table(a_cols, a_rows, [(_txt("Activation", "bold"), at, bt, dt)])
 
-
-def _compare_notes(comp: RunComparison) -> list[_Note]:
     notes: list[_Note] = []
-    regressions = comp.regressions
-    if regressions:
-        n = len(regressions)
-        notes.append(
-            _Note(
-                0,
-                _DOWN,
-                f"{n} regression{'s' if n > 1 else ''}",
-                ", ".join(regressions),
-            )
-        )
-    # Its own line, never merged with the execution regressions: a description
-    # that stopped firing and a body that stopped working are fixed in different
-    # places, so naming them together would hide which one moved.
-    activation = comp.activation_regressions
-    if activation:
-        n = len(activation)
-        notes.append(
-            _Note(
-                0,
-                _DOWN,
-                f"{n} activation regression{'s' if n > 1 else ''}",
-                ", ".join(activation),
-                "the description stopped firing, not the body",
-            )
-        )
-    notes += [_warning_note(w) for w in comp.warnings]
-    # Path-source drift is *shown*, not warned about: it is the everyday "edit
-    # skill, re-run" loop. The git-sourced records are already in `warnings`.
-    # See docs/CONTEXT.md → Skill drift.
-    for record in comp.skill_drift:
-        if record.source_kind != "git":
-            notes.append(
-                _Note(
-                    2,
-                    _SEP,
-                    f"{record.name} edited",
-                    f"{record.a_ref} {_TO} {record.b_ref}",
-                    "path source · the change under test",
-                )
-            )
-    unmeasured = comp.unmeasured
-    if unmeasured:
-        notes.append(
-            _Note(
-                1,
-                _UNUSABLE,
-                f"{len(unmeasured)} unmeasured",
-                ", ".join(unmeasured),
-                "excluded from the success average",
-            )
-        )
-    if comp.unmatched_a or comp.unmatched_b:
-        # A and B, which the header defines, read better than "only in with x".
-        a_head, b_head = "A", "B"
-        body = Text()
-
-        if comp.unmatched_a:
-            body.append(f"only in {a_head}: ", style="dim")
-            body.append(", ".join(comp.unmatched_a))
-        if comp.unmatched_b:
-            if len(body):
-                body.append("   ")
-            body.append(f"only in {b_head}: ", style="dim")
-            body.append(", ".join(comp.unmatched_b))
-        notes.append(_Note(2, _SEP, "unmatched", body))
-    return notes
+    add_n = notes.append
+    if regs := comp.regressions:
+        add_n((0, _DOWN, _plural(len(regs), "regression"), ", ".join(regs), ""))
+    if ar := comp.activation_regressions:
+        lbl = _plural(len(ar), "activation regression")
+        aside = "the description stopped firing, not the body"
+        add_n((0, _DOWN, lbl, ", ".join(ar), aside))
+    for w in comp.warnings:
+        h, _, tail = w.partition(" — ")
+        head = next((s for p, s in _WARNING_HEADS if h.startswith(p)), h)
+        add_n((1, _WARN, head, "", tail))
+    for d in comp.skill_drift:
+        if d.source_kind != "git":
+            aside = "path source · the change under test"
+            add_n((2, _SEP, f"{d.name} edited", f"{d.a_ref} {_TO} {d.b_ref}", aside))
+    if unm := comp.unmeasured:
+        aside = "excluded from the success average"
+        add_n((1, _UNUSABLE, f"{len(unm)} unmeasured", ", ".join(unm), aside))
+    if sides := [
+        Text.assemble((f"only in {lbl}: ", "dim"), ", ".join(items))
+        for lbl, items in (("A", comp.unmatched_a), ("B", comp.unmatched_b))
+        if items
+    ]:
+        add_n((2, _SEP, "unmatched", _join_text(sides, "   "), ""))
+    _print_notes(notes)
+    console.print()
 
 
-def comparison_to_json(comp: RunComparison) -> str:
+def comparison_to_json(comp: schema.RunComparison) -> str:
     return comp.model_dump_json(indent=2)
