@@ -3,96 +3,45 @@
 from __future__ import annotations
 
 import re
+from collections import Counter
 from collections.abc import Hashable, Iterable
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
+import pydantic
 import yaml
-import yaml.constructor
-from pydantic import (
-    BaseModel,
-    ConfigDict,
-    Field,
-    TypeAdapter,
-    ValidationError,
-    ValidationInfo,
-    field_validator,
-    model_validator,
-)
+from yaml.constructor import ConstructorError
 
-from caliper.backends import (
-    DEFAULT_BACKEND,
-    EFFORT_WORDS,
-    VALID_BACKENDS,
-    normalize_backend,
-)
+from caliper import backends
 
 DEFAULT_USER_CUSTOMIZATIONS: bool = True  # docs/adr/0028
-_SLASH_COMMAND_RE = re.compile(r"/([A-Za-z0-9_.-]+)(?:\s+(.*))?", re.DOTALL)
-_REMOTE_MCP_TYPES = frozenset({"http", "sse"})
-_VALID_MCP_TYPES = frozenset({"stdio"}) | _REMOTE_MCP_TYPES
-_MCP_NAME_RE = re.compile(r"[A-Za-z0-9_-]+")
-_MCP_TRANSPORTS = {
-    True: (
-        "remote MCP server (type: {type})",
-        "url",
-        "stdio-only",
-        ("command", "args", "env"),
-    ),
-    False: (
-        "stdio MCP server",
-        "command",
-        "remote-only (type: http / sse)",
-        ("url", "headers"),
-    ),
-}
-_REMOVED_KEYS = {
-    "skill.backend": "--model",
-    "skill.model": "--model",
-    "judge": "--judge-model",
-}
-_YAML_KINDS = {
-    type(None): "nothing",
-    str: "a string",
-    int: "a number",
-    float: "a number",
-    bool: "a boolean",
-}
 
 
-class _StrictModel(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+class _StrictModel(pydantic.BaseModel):
+    model_config = pydantic.ConfigDict(extra="forbid", populate_by_name=True)
 
 
 def parse_target(value: str) -> tuple[str | None, str | None, str | None]:
     """Parse ``[backend][:model][@effort]`` (docs/adr/0045)."""
-    effort = None
+    norm = backends.normalize_backend
     head, at, word = value.rpartition("@")
-    if at and (word in EFFORT_WORDS or normalize_backend(head) in VALID_BACKENDS):
+    effort = None
+    if at and (word in backends.EFFORT_WORDS or norm(head) in backends.VALID_BACKENDS):
         value, effort = head, word or None
     if ":" in value:
         backend, _, model = value.partition(":")
-        return normalize_backend(backend) or None, model or None, effort
-    normalized = normalize_backend(value)
-    if normalized in VALID_BACKENDS:
-        return normalized, None, effort
+        return norm(backend) or None, model or None, effort
+    if (backend := norm(value)) in backends.VALID_BACKENDS:
+        return backend, None, effort
     return None, value or None, effort
 
 
 def assert_script_path(raw: str, spec_dir: Path) -> Path | None:
     raw = raw.strip()
-    if "\n" in raw or not raw.endswith(".py"):
-        return None
-    path = Path(raw)
-    return path if path.is_absolute() else spec_dir / path
+    return None if "\n" in raw or not raw.endswith(".py") else spec_dir / raw
 
 
 def _first_duplicate(values: Iterable[str]) -> str | None:
-    seen: set[str] = set()
-    for value in values:
-        if value in seen:
-            return value
-        seen.add(value)
-    return None
+    return next((val for val, count in Counter(values).items() if count > 1), None)
 
 
 class PlantedShellCall(_StrictModel):
@@ -100,19 +49,19 @@ class PlantedShellCall(_StrictModel):
     output: str
 
 
+# Backend-neutral turn of planted history (docs/adr/0036).
 class PlantedTurn(_StrictModel):
-    """Backend-neutral turn of planted history (docs/adr/0036)."""
-
     user: str | None = None
     assistant: str | None = None
     shell: list[PlantedShellCall] = []
 
     @property
     def slash_command(self) -> tuple[str, str] | None:
-        match = _SLASH_COMMAND_RE.fullmatch((self.user or "").strip())
+        pat = r"/([A-Za-z0-9_.-]+)(?:\s+(.*))?"
+        match = re.fullmatch(pat, (self.user or "").strip(), re.DOTALL)
         return (match[1], (match[2] or "").strip()) if match else None
 
-    @model_validator(mode="after")
+    @pydantic.model_validator(mode="after")
     def check_shape(self) -> PlantedTurn:
         if (self.user is None) == (self.assistant is None):
             raise ValueError("a turn has exactly one of `user:` or `assistant:`")
@@ -123,38 +72,35 @@ class PlantedTurn(_StrictModel):
         return self
 
 
-_PLANTED_TURNS = TypeAdapter(list[PlantedTurn])
+def _read_yaml(path: Path, error_type: type[ValueError], prefix: str = "") -> object:
+    try:
+        return _load_yaml(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
+        raise error_type(f"{prefix}{exc}") from exc
 
 
 def load_history(path: Path) -> list[PlantedTurn]:
     if not path.is_file():
         raise ValueError(f"history file not found: {path}")
-    try:
-        raw = _load_yaml(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
-        raise ValueError(f"history {path}: {exc}") from exc
+    raw = _read_yaml(path, ValueError, f"history {path}: ")
     if not raw:
         raise ValueError(f"history {path} needs at least one turn")
     if not isinstance(raw, list):
-        raise ValueError(
-            f"history {path} must be a list of turns, not {_yaml_kind(raw)}"
-        )
+        msg = f"history {path} must be a list of turns, not {_yaml_kind(raw)}"
+        raise ValueError(msg)
     try:
-        turns = _PLANTED_TURNS.validate_python(raw)
-    except ValidationError as exc:
+        turns = pydantic.TypeAdapter(list[PlantedTurn]).validate_python(raw)
+    except pydantic.ValidationError as exc:
         err = exc.errors()[0]
         turn, *field = err["loc"]
-        if err["type"] == "extra_forbidden":
+        kind = err["type"]
+        if kind == "extra_forbidden":
             msg = f"unknown key `{field.pop()}`"
-        elif err["type"] == "value_error":
-            msg = str(err["ctx"]["error"])
         else:
-            msg = err["msg"]
-        where = ".".join(str(part) for part in field)
-        label = f"turn {turn + 1 if isinstance(turn, int) else turn}"
-        raise ValueError(
-            f"history {label}{f', {where}' if where else ''}: {msg}"
-        ) from None
+            msg = str(err["ctx"]["error"]) if kind == "value_error" else err["msg"]
+        where = f", {'.'.join(map(str, field))}" if field else ""
+        label = turn + 1 if isinstance(turn, int) else turn
+        raise ValueError(f"history turn {label}{where}: {msg}") from None
     if turns[0].user is None:
         raise ValueError(f"history {path} must start with a user turn")
     return turns
@@ -166,45 +112,27 @@ class TaskSpec(_StrictModel):
     history: str | None = None
     prompt: str
     expect: str | None = None
-    assert_script: str | None = Field(None, alias="assert")
+    assert_script: str | None = pydantic.Field(None, alias="assert")
     activates: list[str] | None = None
     setup: str | None = None
     cleanup: str | None = None
 
-    model_config = ConfigDict(populate_by_name=True, extra="forbid")
-
-    @field_validator("expect", "assert_script", "history")
-    @classmethod
-    def validate_text_fields(
-        cls, value: str | None, info: ValidationInfo
-    ) -> str | None:
-        if value is None:
-            return None
-        field = info.field_name
-        if not value.strip():
-            key = "assert" if field == "assert_script" else field
-            raise ValueError(f"`{key}:` is blank")
-        if (spec_dir := (info.context or {}).get("spec_dir")) is None:
-            return value
-        if field == "assert_script":
-            path = assert_script_path(value, spec_dir)
-            if path is not None and not path.is_file():
-                raise ValueError(f"assert script not found: {path}")
-        elif field == "history":
-            load_history(spec_dir / value.strip())
-        return value
-
     def planted_history(self, spec_dir: Path) -> list[PlantedTurn] | None:
-        if self.history is None:
-            return None
-        return load_history(spec_dir / self.history.strip())
+        return load_history(spec_dir / self.history.strip()) if self.history else None
 
-    @model_validator(mode="after")
-    def require_at_least_one_check(self) -> TaskSpec:
+    @pydantic.model_validator(mode="after")
+    def validate_task(self, info: pydantic.ValidationInfo) -> TaskSpec:
+        for key in ("expect", "assert_script", "history"):
+            if (val := getattr(self, key)) is not None and not val.strip():
+                raise ValueError(f"`{key.removesuffix('_script')}:` is blank")
         if not self.expect and not self.assert_script and self.activates is None:
-            raise ValueError(
-                f"Task '{self.name}' must have at least one of: expect, assert, activates"
-            )
+            msg = f"Task '{self.name}' must have at least one of: expect, assert, activates"
+            raise ValueError(msg)
+        if spec_dir := (info.context or {}).get("spec_dir"):
+            path = assert_script_path(self.assert_script or "", spec_dir)
+            if path and not path.is_file():
+                raise ValueError(f"assert script not found: {path}")
+            self.planted_history(spec_dir)
         return self
 
 
@@ -212,22 +140,19 @@ class SandboxConfig(_StrictModel):
     forbidden_files: list[str] = []
     extra_path: list[str] = []
 
-    @field_validator("forbidden_files")
-    @classmethod
+    @pydantic.field_validator("forbidden_files")
     def check_patterns_compile(cls, value: list[str]) -> list[str]:
         for index, pattern in enumerate(value):
             try:
                 re.compile(pattern)
             except re.error as exc:
-                raise ValueError(
-                    f"forbidden_files[{index}] is not a valid regex: {pattern!r} ({exc})"
-                ) from exc
+                msg = f"forbidden_files[{index}] is not a valid regex: {pattern!r} ({exc})"
+                raise ValueError(msg) from exc
         return value
 
 
+# Declared MCP server: local stdio or remote http/sse (docs/adr/0009, docs/adr/0011).
 class McpServer(_StrictModel):
-    """Declared MCP server: local ``stdio`` or remote ``http``/``sse`` (docs/adr/0009, docs/adr/0011)."""
-
     type: str = "stdio"
     command: str | None = None
     args: list[str] = []
@@ -237,134 +162,91 @@ class McpServer(_StrictModel):
 
     @property
     def is_remote(self) -> bool:
-        return self.type in _REMOTE_MCP_TYPES
+        return self.type in {"http", "sse"}
 
-    @model_validator(mode="after")
+    @pydantic.model_validator(mode="after")
     def check_transport(self) -> McpServer:
-        if self.type not in _VALID_MCP_TYPES:
-            valid = ", ".join(sorted(_VALID_MCP_TYPES))
-            raise ValueError(
-                f"invalid MCP server type '{self.type}': must be one of {valid}"
-            )
-        template, req_name, other, forbidden = _MCP_TRANSPORTS[self.is_remote]
-        label = template.format(type=self.type)
-        req_val = getattr(self, req_name)
-        if not (req_val and req_val.strip()):
-            raise ValueError(f"{label} requires a non-empty {req_name}")
-        if stray := [
-            name for name in forbidden if getattr(self, name) not in (None, [], {})
-        ]:
-            raise ValueError(
-                f"{label} cannot set {', '.join(stray)}: those are {other} fields"
-            )
+        if self.type not in {"stdio", "http", "sse"}:
+            msg = f"invalid MCP server type '{self.type}': must be one of http, sse, stdio"
+            raise ValueError(msg)
+        if self.is_remote:
+            label, req = f"remote MCP server (type: {self.type})", "url"
+            other, forbid = "stdio-only", ("command", "args", "env")
+        else:
+            label, req = "stdio MCP server", "command"
+            other, forbid = "remote-only (type: http / sse)", ("url", "headers")
+        if not (getattr(self, req) or "").strip():
+            raise ValueError(f"{label} requires a non-empty {req}")
+        if stray := [key for key in forbid if getattr(self, key) not in (None, [], {})]:
+            msg = f"{label} cannot set {', '.join(stray)}: those are {other} fields"
+            raise ValueError(msg)
         return self
 
 
+# Skill neighbourhood entry fetched from git (docs/adr/0016, docs/adr/0017).
 class GitSkillSource(_StrictModel):
-    """Skill neighbourhood entry fetched from git (docs/adr/0016, docs/adr/0017)."""
-
     repo: str
     ref: str | None = None
     path: str = "SKILL.md"
 
-    @field_validator("path")
-    @classmethod
+    @pydantic.field_validator("path")
     def check_path(cls, value: str) -> str:
-        win = PureWindowsPath(value)
-        if "\\" in value or win.drive or win.root or ".." in PurePosixPath(value).parts:
-            raise ValueError(
-                f"path '{value}' must stay inside the repo: use relative forward slashes"
-            )
-        if PurePosixPath(value).name != "SKILL.md":
-            raise ValueError(
-                f"path '{value}' must point at a SKILL.md file, not a directory"
-            )
+        win, posix = PureWindowsPath(value), PurePosixPath(value)
+        if "\\" in value or win.drive or win.root or ".." in posix.parts:
+            msg = f"path '{value}' must stay inside the repo: use relative forward slashes"
+            raise ValueError(msg)
+        if posix.name != "SKILL.md":
+            msg = f"path '{value}' must point at a SKILL.md file, not a directory"
+            raise ValueError(msg)
         return value
 
 
 class EvalSpec(_StrictModel):
     skills: list[str | GitSkillSource] = []
-    sandbox: SandboxConfig = Field(default_factory=SandboxConfig)
+    sandbox: SandboxConfig = pydantic.Field(default_factory=SandboxConfig)
     mcp: dict[str, McpServer] = {}
     user_customizations: bool | None = None
     tasks: list[TaskSpec]
 
-    @field_validator("mcp")
-    @classmethod
-    def validate_server_names(cls, value: dict[str, McpServer]) -> dict[str, McpServer]:
-        for name in value:
-            if not _MCP_NAME_RE.fullmatch(name):
-                raise ValueError(
-                    f"invalid MCP server name '{name}': must match [A-Za-z0-9_-]+"
-                )
-        return value
-
-    @field_validator("tasks")
-    @classmethod
-    def validate_tasks(cls, value: list[TaskSpec]) -> list[TaskSpec]:
-        if not value:
+    @pydantic.model_validator(mode="after")
+    def validate_spec(self) -> EvalSpec:
+        for name in self.mcp:
+            if not re.fullmatch(r"[A-Za-z0-9_-]+", name):
+                msg = f"invalid MCP server name '{name}': must match [A-Za-z0-9_-]+"
+                raise ValueError(msg)
+        if not self.tasks:
             raise ValueError("a spec needs at least one task")
-        if duplicate := _first_duplicate(task.name for task in value):
-            raise ValueError(
-                f"two tasks are named {duplicate!r}: task names must be unique"
-            )
-        value = [
+        if dup := _first_duplicate(task.name for task in self.tasks):
+            raise ValueError(f"two tasks are named {dup!r}: task names must be unique")
+        self.tasks = [
             task if task.id else task.model_copy(update={"id": f"task-{index:03d}"})
-            for index, task in enumerate(value, 1)
+            for index, task in enumerate(self.tasks, 1)
         ]
-        if duplicate_id := _first_duplicate(task.id for task in value):
-            raise ValueError(f"two tasks have the id {duplicate_id!r}")
-        return value
+        if dup_id := _first_duplicate(task.id for task in self.tasks):
+            raise ValueError(f"two tasks have the id {dup_id!r}")
+        return self
 
 
-class UnreadableSpec(ValueError):
-    """Spec file could not be read or parsed into a candidate spec."""
-
-
-def _reject_legacy_keys(raw: dict) -> None:
-    skill = raw.get("skill")
-    offenders = [
-        f"skill.{key}"
-        for key in ("backend", "model")
-        if isinstance(skill, dict) and key in skill
-    ]
-    if "judge" in raw:
-        offenders.append("judge")
-    if offenders:
-        lines = [f"  - {key} (use {_REMOVED_KEYS[key]})" for key in offenders]
-        raise UnreadableSpec(
-            f"Engine fields moved to runtime flags (default: {DEFAULT_BACKEND}). Delete:\n"
-            + "\n".join(lines)
-        )
-    if "skill" in raw:
-        path = skill.get("path") if isinstance(skill, dict) else None
-        raise UnreadableSpec(
-            "`skill:` was replaced by `skills:` (a list of skill paths). "
-            f"Replace with:\n\nskills:\n  - {path or './SKILL.md'}"
-        )
+# Spec file could not be read or parsed into a candidate spec.
+class UnreadableSpec(ValueError): ...
 
 
 class _UniqueKeyLoader(yaml.SafeLoader):
     def construct_mapping(self, node, deep=False):
-        if isinstance(node, yaml.MappingNode):
-            seen = set()
-            for key_node, _ in node.value:
-                if key_node.tag == "tag:yaml.org,2002:merge":
-                    continue
-                key = self.construct_object(key_node, deep=deep)
-                if not isinstance(key, Hashable):
-                    problem = "found unhashable key"
-                elif key in seen:
-                    problem = f"found duplicate key {key!r}"
-                else:
-                    seen.add(key)
-                    continue
-                raise yaml.constructor.ConstructorError(
-                    "while constructing a mapping",
-                    node.start_mark,
-                    problem,
-                    key_node.start_mark,
-                )
+        if not isinstance(node, yaml.MappingNode):
+            return super().construct_mapping(node, deep=deep)
+        seen = set()
+        for key_node, _ in node.value:
+            if key_node.tag == "tag:yaml.org,2002:merge":
+                continue
+            key = self.construct_object(key_node, deep=deep)
+            if isinstance(key, Hashable) and key not in seen:
+                seen.add(key)
+                continue
+            ok = isinstance(key, Hashable)
+            prob = f"found duplicate key {key!r}" if ok else "found unhashable key"
+            marks = (node.start_mark, prob, key_node.start_mark)
+            raise ConstructorError("while constructing a mapping", *marks)
         return super().construct_mapping(node, deep=deep)
 
 
@@ -374,39 +256,45 @@ def _load_yaml(text: str) -> object:
 
 def load_spec(path: Path) -> EvalSpec:
     if not is_usable_spec_name(spec_name(path)):
-        raise UnreadableSpec(
-            f"{path.name!r} gives no usable spec name; rename to <name>.eval.yaml"
-        )
-    try:
-        raw = _load_yaml(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
-        raise UnreadableSpec(str(exc)) from exc
+        msg = f"{path.name!r} gives no usable spec name; rename to <name>.eval.yaml"
+        raise UnreadableSpec(msg)
+    raw = _read_yaml(path, UnreadableSpec)
     if raw is None:
         raise UnreadableSpec("the spec is empty: it needs at least a `tasks:` list")
     if not isinstance(raw, dict):
-        raise UnreadableSpec(
-            f"the spec must be a mapping with a `tasks:` list, not a {type(raw).__name__}"
-        )
-    _reject_legacy_keys(raw)
+        msg = f"the spec must be a mapping with a `tasks:` list, not a {type(raw).__name__}"
+        raise UnreadableSpec(msg)
+    raw_skill = raw.get("skill")
+    skill = raw_skill if isinstance(raw_skill, dict) else {}
+    bad = [
+        f"  - skill.{key} (use --model)" for key in ("backend", "model") if key in skill
+    ]
+    if "judge" in raw:
+        bad.append("  - judge (use --judge-model)")
+    if bad:
+        head = f"Engine fields moved to runtime flags (default: {backends.DEFAULT_BACKEND}). Delete:"
+        raise UnreadableSpec("\n".join([head, *bad]))
+    if "skill" in raw:
+        hint = skill.get("path") or "./SKILL.md"
+        msg = f"`skill:` was replaced by `skills:` (a list of skill paths). Replace with:\n\nskills:\n  - {hint}"
+        raise UnreadableSpec(msg)
     tasks = raw.get("tasks")
     if "tasks" in raw and not isinstance(tasks, list):
-        raise UnreadableSpec(
-            f"`tasks:` must be a list of tasks, not {_yaml_kind(tasks)}"
-        )
+        msg = f"`tasks:` must be a list of tasks, not {_yaml_kind(tasks)}"
+        raise UnreadableSpec(msg)
     for index, task in enumerate(tasks or [], 1):
         if not isinstance(task, dict):
-            raise UnreadableSpec(
-                f"task {index} must be a mapping with `name:` and `prompt:`, not "
-                f"{_yaml_kind(task)} ({task!r})"
-            )
+            msg = f"task {index} must be a mapping with `name:` and `prompt:`, not {_yaml_kind(task)} ({task!r})"
+            raise UnreadableSpec(msg)
         task["id"] = f"task-{index:03d}"
     return EvalSpec.model_validate(raw, context={"spec_dir": path.parent})
 
 
 def _yaml_kind(value: object) -> str:
-    return _YAML_KINDS.get(
-        type(value), "a list" if isinstance(value, list) else "a mapping"
-    )
+    if value is None:
+        return "nothing"
+    kinds = {str: "a string", int: "a number", float: "a number", bool: "a boolean"}
+    return kinds.get(type(value), "a list" if isinstance(value, list) else "a mapping")
 
 
 def spec_name(path: Path) -> str:

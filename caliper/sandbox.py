@@ -14,14 +14,7 @@ if TYPE_CHECKING:  # Avoid runtime cycle: harness.base -> skills -> sandbox.
 
 from caliper.runstore import CALIPER_DIR, RESULTS_DIR
 
-_MAX_DEPTH = 5
-_PATH_KEYS = frozenset(
-    {"path", "paths", "file", "file_path", "filename", "command", "cmd"}
-)
-# Matches any saved results dir across discovered roots (docs/adr/0022).
-SAVED_RESULTS = (
-    rf"(?<![\w.-]){re.escape(CALIPER_DIR)}[/\\]{re.escape(RESULTS_DIR)}[/\\]"
-)
+_PATH_KEYS = {"path", "paths", "file", "file_path", "filename", "command", "cmd"}
 
 
 class Sandbox(Protocol):
@@ -38,50 +31,35 @@ class SpecSandbox:
         return cls(list(spec.sandbox.forbidden_files), [str(spec_path.resolve())])
 
     def violations(self, transcript: list[ConversationTurn]) -> list[str]:
-        patterns = self._compiled
-        return [
-            value
-            for turn in transcript
-            if turn.tool_input
-            for value in _paths_in(turn.tool_input)
-            if any(pat.search(value) for pat in patterns)
-        ]
+        inputs = (turn.tool_input for turn in transcript if turn.tool_input)
+        paths = (path for data in inputs for path in _paths_in(data))
+        pats = self._compiled
+        return [path for path in paths if any(pat.search(path) for pat in pats)]
 
     def permits_install(self, rel_posix: str) -> bool:
-        return not any(
-            pat.search(rel_posix) or pat.search("./" + rel_posix)
-            for pat in self._declared_compiled
-        )
+        alts = (rel_posix, f"./{rel_posix}")
+        return not any(pat.search(alt) for pat in self._declared_pats for alt in alts)
 
     @cached_property
-    def _declared_compiled(self) -> list[re.Pattern[str]]:
+    def _declared_pats(self) -> list[re.Pattern[str]]:
         return [re.compile(pattern) for pattern in self.declared]
 
     @cached_property
     def _compiled(self) -> list[re.Pattern[str]]:
-        return [
-            *self._declared_compiled,
-            *(re.compile(re.escape(path)) for path in self.auto),
-            re.compile(SAVED_RESULTS),
-        ]
+        # Matches any saved results dir across discovered roots (docs/adr/0022).
+        c_dir, r_dir = re.escape(CALIPER_DIR), re.escape(RESULTS_DIR)
+        saved = rf"(?<![\w.-]){c_dir}[/\\]{r_dir}[/\\]"
+        auto = [re.compile(re.escape(path)) for path in self.auto]
+        return [*self._declared_pats, *auto, re.compile(saved)]
 
 
-def _paths_in(
-    obj: object, depth: int = 0, *, under_path_key: bool = False
-) -> list[str]:
-    if depth > _MAX_DEPTH:
+def _paths_in(obj: object, depth: int = 0, path_key: bool = False) -> list[str]:
+    if depth > 5 or not isinstance(obj, (str, dict, list)):
         return []
     if isinstance(obj, str):
-        return [obj] if (under_path_key or "/" in obj or "." in obj) else []
-    pairs = (
-        [(val, str(key).lower() in _PATH_KEYS) for key, val in obj.items()]
-        if isinstance(obj, dict)
-        else [(item, under_path_key) for item in obj]
-        if isinstance(obj, list)
-        else []
-    )
-    return [
-        path
-        for val, flagged in pairs
-        for path in _paths_in(val, depth + 1, under_path_key=flagged)
-    ]
+        return [obj] if (path_key or "/" in obj or "." in obj) else []
+    if isinstance(obj, dict):
+        pairs = [(val, str(key).lower() in _PATH_KEYS) for key, val in obj.items()]
+    else:
+        pairs = [(item, path_key) for item in obj]
+    return [path for val, flag in pairs for path in _paths_in(val, depth + 1, flag)]

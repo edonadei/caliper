@@ -55,91 +55,66 @@ def assemble_attempt(
         return None
 
     pre_judge = _classify_pre_judge(ended)
+    admissible = pre_judge is None
+    turns, user_paths = ended.transcript, ended.user_skill_paths
     observed = activation.detect(
-        ended.transcript,
-        additional_names=ended.user_skill_names,
-        additional_paths=ended.user_skill_paths,
+        turns, additional_names=ended.user_skill_names, additional_paths=user_paths
     )
     builtin = activation.detect_builtin(
-        ended.transcript, ended.builtin_skill_names, plugin_paths=ended.user_skill_paths
+        turns, ended.builtin_skill_names, plugin_paths=user_paths
     )
     # Truncated transcripts keep positive observations only (docs/CONTEXT.md → Activation admissibility).
-    activated = observed if pre_judge is None else (observed or None)
-    builtin = builtin if pre_judge is None else (builtin or None)
-    activation_passed = (
-        check_activation(observed, expected_activation) if pre_judge is None else None
+    act_pass = check_activation(observed, expected_activation) if admissible else None
+    record = AttemptRecord(
+        attempt=attempt,
+        output=ended.final_output,
+        duration_seconds=ended.duration_seconds,
+        outcome=Outcome.NOT_CHECKED,
+        usage=ended.usage,
+        transcript=[TranscriptTurn(**asdict(turn)) for turn in turns],
+        activated=observed if admissible else (observed or None),
+        activation_passed=act_pass,
+        builtin_activated=builtin if admissible else (builtin or None),
+        retries=retries,
     )
-
-    def with_outcome(
-        outcome: Outcome,
-        judge_model: str | None = None,
-        judge_seconds: float | None = None,
-        **verdict,
-    ) -> AssembledAttempt:
-        return AssembledAttempt(
-            record=AttemptRecord(
-                attempt=attempt,
-                output=ended.final_output,
-                duration_seconds=ended.duration_seconds,
-                outcome=outcome,
-                usage=ended.usage,
-                transcript=[
-                    TranscriptTurn(**asdict(turn)) for turn in ended.transcript
-                ],
-                activated=activated,
-                activation_passed=activation_passed,
-                builtin_activated=builtin,
-                judge_seconds=judge_seconds,
-                retries=retries,
-                **verdict,
-            ),
-            judge_model=judge_model,
-            resolved_model=ended.resolved_model,
-            effort=ended.effort,
-            effort_source=ended.effort_source,
-            loaded_user_customizations=ended.loaded_user_customizations,
-        )
-
+    judge_model: str | None = None
     if pre_judge is not None:
-        return with_outcome(pre_judge[0], assert_evidence=pre_judge[1])
-    if cheat_violations := sandbox.violations(ended.transcript):
-        return with_outcome(Outcome.CHEAT, cheat_evidence=cheat_violations)
-    if not (task.expect or task.assert_script):
-        return with_outcome(Outcome.NOT_CHECKED)
+        record.outcome, record.assert_evidence = pre_judge
+    elif cheat := sandbox.violations(turns):
+        record.outcome, record.cheat_evidence = Outcome.CHEAT, cheat
+    elif task.expect or task.assert_script:
+        verdict = judge.evaluate(
+            task=task, transcript=turns, workdir=workdir, history=history
+        )
+        outcome = Outcome.PASS if verdict.passed else Outcome.TASK_FAIL
+        record.outcome = Outcome.JUDGE_ERROR if verdict.errored else outcome
+        judge_model = verdict.resolved_model
+        record.judge_seconds = verdict.autorater_seconds
+        record.assert_passed = verdict.assert_passed
+        record.assert_evidence = verdict.assert_evidence
+        record.autorater_passed = verdict.autorater_passed
+        record.autorater_reasoning = verdict.autorater_reasoning
+        record.autorater_script = verdict.autorater_script
 
-    verdict = judge.evaluate(
-        task=task, transcript=ended.transcript, workdir=workdir, history=history
-    )
-    outcome = (
-        Outcome.JUDGE_ERROR
-        if verdict.errored
-        else (Outcome.PASS if verdict.passed else Outcome.TASK_FAIL)
-    )
-    return with_outcome(
-        outcome,
-        judge_model=verdict.resolved_model,
-        judge_seconds=verdict.autorater_seconds,
-        assert_passed=verdict.assert_passed,
-        assert_evidence=verdict.assert_evidence,
-        autorater_passed=verdict.autorater_passed,
-        autorater_reasoning=verdict.autorater_reasoning,
-        autorater_script=verdict.autorater_script,
+    return AssembledAttempt(
+        record=record,
+        judge_model=judge_model,
+        resolved_model=ended.resolved_model,
+        effort=ended.effort,
+        effort_source=ended.effort_source,
+        loaded_user_customizations=ended.loaded_user_customizations,
     )
 
 
 def _classify_pre_judge(harness: AttemptResult) -> tuple[Outcome, str] | None:
-    exited = f"harness exited {harness.exit_code}"
-    if harness.timed_out:
-        return Outcome.TIMEOUT, harness.error or exited
-    if harness.exit_code != 0:
-        return Outcome.INFRA_ERROR, harness.error or exited
+    if harness.timed_out or harness.exit_code != 0:
+        outcome = Outcome.TIMEOUT if harness.timed_out else Outcome.INFRA_ERROR
+        return outcome, harness.error or f"harness exited {harness.exit_code}"
     # Refusal takes precedence over no-model-call (docs/adr/0030).
     if harness.refusal is not None:
         return Outcome.INFRA_ERROR, harness.refusal.message
-    parsed = not harness.salvaged and (
-        bool(harness.final_output)
-        or any(turn.role != "user" for turn in harness.transcript)
-    )
+    has_turns = any(turn.role != "user" for turn in harness.transcript)
+    parsed = not harness.salvaged and (bool(harness.final_output) or has_turns)
     if not parsed and not (harness.usage and harness.usage.total_tokens):
         fallback = "no model call observed: nothing parsed from the agent's stream and no tokens reported"
         return Outcome.INFRA_ERROR, harness.error or fallback

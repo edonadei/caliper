@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import hashlib
 from collections import Counter
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
-from typing import Annotated, Literal
+from typing import TYPE_CHECKING, Annotated, Any, Literal, TypeVar
 
 from pydantic import BaseModel, Field, computed_field, model_validator
 
@@ -17,23 +17,35 @@ from caliper.backends import mcp_server_of
 Count = Annotated[int, Field(ge=0)]
 Seconds = Annotated[float, Field(ge=0, allow_inf_nan=False)]
 Fraction = Annotated[float, Field(ge=0, le=1, allow_inf_nan=False)]
-
 # Pre-#18 runs (era=None) used force-load; compare refuses cross-era diffs (docs/adr/0013).
 ERA_INSTALL_AND_DISCOVER = "install-and-discover"
 MCP_ABLATION_PREFIX = "mcp:"
 HookPhase = Literal["setup", "cleanup"]
 EffortSource = Literal["reported", "named", "config"]
-_TOKEN_FIELDS = (
-    "input_tokens",
-    "output_tokens",
-    "cache_read_tokens",
-    "cache_creation_tokens",
-)
+_T = TypeVar("_T")
+
+if TYPE_CHECKING:
+    from functools import cached_property
+
+    def _computed(fn: Callable[[Any], _T]) -> cached_property[_T]: ...
+else:
+
+    def _computed(fn: Callable[[Any], _T]) -> Any:
+        return computed_field(property(fn))
 
 
+def _sum_optional(values: Iterable[int | None]) -> int | None:
+    present = [val for val in values if val is not None]
+    return sum(present) if present else None
+
+
+def _mcp_names(names: Iterable[str] | None) -> list[str]:
+    pre = MCP_ABLATION_PREFIX
+    return [name.removeprefix(pre) for name in names or () if name.startswith(pre)]
+
+
+# Typed result of a single attempt (docs/adr/0001, docs/CONTEXT.md → Outcome).
 class Outcome(str, Enum):
-    """Typed result of a single attempt (docs/adr/0001, docs/CONTEXT.md → Outcome)."""
-
     PASS = "pass"
     TASK_FAIL = "task_fail"
     JUDGE_ERROR = "judge_error"
@@ -55,41 +67,29 @@ class Outcome(str, Enum):
         return self not in (Outcome.INFRA_ERROR, Outcome.TIMEOUT)
 
 
+# Disjoint per-attempt token counts; all optional (docs/adr/0006).
 class TokenUsage(BaseModel):
-    """Disjoint per-attempt token counts; all optional (docs/adr/0006)."""
-
     input_tokens: Count | None = None
     output_tokens: Count | None = None
     cache_read_tokens: Count | None = None
     cache_creation_tokens: Count | None = None
 
-    @computed_field
-    @property
+    @_computed
     def total_tokens(self) -> int | None:
-        vals = [
-            val for field in _TOKEN_FIELDS if (val := getattr(self, field)) is not None
-        ]
-        return sum(vals) if vals else None
+        return _sum_optional(getattr(self, name) for name in _TOKEN_FIELDS)
 
     @classmethod
     def merge(cls, usages: list[TokenUsage | None]) -> TokenUsage | None:
-        reported = [usage for usage in usages if usage is not None]
-        if not reported:
+        if not (rows := [usage for usage in usages if usage is not None]):
             return None
-        return cls.model_validate(
-            {
-                name: sum(vals)
-                if (
-                    vals := [
-                        val
-                        for usage in reported
-                        if (val := getattr(usage, name)) is not None
-                    ]
-                )
-                else None
-                for name in _TOKEN_FIELDS
-            }
-        )
+        merged = {
+            name: _sum_optional(getattr(row, name) for row in rows)
+            for name in _TOKEN_FIELDS
+        }
+        return cls.model_validate(merged)
+
+
+_TOKEN_FIELDS = tuple(TokenUsage.model_fields)
 
 
 class FileSnapshot(BaseModel):
@@ -107,10 +107,8 @@ class SkillSnapshot(BaseModel):
 
     @property
     def content_digest(self) -> str:
-        raw = "\n".join(
-            f"{rel}:{snap.hash}" for rel, snap in sorted(self.files.items())
-        )
-        return hashlib.sha256(raw.encode()).hexdigest()
+        pairs = (f"{key}:{snap.hash}" for key, snap in sorted(self.files.items()))
+        return hashlib.sha256("\n".join(pairs).encode()).hexdigest()
 
 
 class TranscriptTurn(BaseModel):
@@ -153,18 +151,11 @@ class RunMeta(BaseModel):
 
     @property
     def ablated_skills(self) -> list[str]:
-        return [
-            name for name in self.ablated if not name.startswith(MCP_ABLATION_PREFIX)
-        ]
+        return [val for val in self.ablated if not val.startswith(MCP_ABLATION_PREFIX)]
 
     @property
     def ablated_servers(self) -> list[str]:
-        prefix = MCP_ABLATION_PREFIX
-        return [
-            name.removeprefix(prefix)
-            for name in self.ablated
-            if name.startswith(prefix)
-        ]
+        return _mcp_names(self.ablated)
 
 
 class AttemptRecord(BaseModel):
@@ -195,43 +186,30 @@ class AttemptRecord(BaseModel):
     def activation_observed(self) -> bool:
         return self.outcome.is_activation_usable and self.activated is not None
 
-    @computed_field
-    @property
+    @_computed
     def passed(self) -> bool:
         return self.outcome == Outcome.PASS
 
-    @computed_field
-    @property
+    @_computed
     def cheated(self) -> bool:
         return self.outcome == Outcome.CHEAT
 
 
-def _div(numerator: float, denominator: int) -> float | None:
-    return numerator / denominator if denominator > 0 else None
-
-
+# Raw per-attempt success rate over usable attempts (docs/adr/0007).
 def success_rate(successes: int, usable: int) -> float | None:
-    """Raw per-attempt success rate over usable attempts (docs/adr/0007)."""
-    return _div(successes, usable)
+    return successes / usable if usable > 0 else None
 
 
 def pass_at_k(successes: int, usable: int) -> float | None:
-    rate = success_rate(successes, usable)
-    return None if rate is None else 1.0 - (1.0 - rate) ** usable
+    return None if usable <= 0 else 1.0 - (1.0 - successes / usable) ** usable
 
 
 def pass_hat_k(successes: int, usable: int) -> float | None:
-    rate = success_rate(successes, usable)
-    return None if rate is None else rate**usable
+    return None if usable <= 0 else (successes / usable) ** usable
 
 
 def rows_in_spec_order(declared: list[str] | None, seen: set[str]) -> list[str]:
-    names = list(declared or ())
-    return names + sorted(seen - set(names))
-
-
-def mean_rate(rates: list[float]) -> float:
-    return sum(rates) / len(rates) if rates else 0.0
+    return [*(declared or ()), *sorted(seen - set(declared or ()))]
 
 
 def _iter_attempts(task_results: list[TaskResult]) -> Iterator[AttemptRecord]:
@@ -246,19 +224,52 @@ class PooledCount:
 
     @classmethod
     def of(cls, pairs: list[tuple[int, int]]) -> PooledCount:
-        return cls(
-            sum(succ for succ, _ in pairs),
-            sum(usable for _, usable in pairs),
-            len(pairs),
-        )
+        return cls(sum(ok for ok, _ in pairs), sum(tot for _, tot in pairs), len(pairs))
 
     @property
     def rate(self) -> float | None:
         return success_rate(self.successes, self.usable)
 
 
+class _OutcomeSummary:
+    if TYPE_CHECKING:
+
+        @property
+        def outcomes(self) -> list[Outcome]: ...
+
+    @_computed
+    def successes(self) -> int:
+        return self.outcomes.count(Outcome.PASS)
+
+    @_computed
+    def usable(self) -> int:
+        return sum(outcome.is_usable for outcome in self.outcomes)
+
+    @_computed
+    def unusable(self) -> int:
+        return sum(outcome.is_execution_noise for outcome in self.outcomes)
+
+    @_computed
+    def score(self) -> float | None:
+        return success_rate(self.successes, self.usable)
+
+    @_computed
+    def pass_at_k(self) -> float | None:
+        return pass_at_k(self.successes, self.usable)
+
+    @_computed
+    def pass_hat_k(self) -> float | None:
+        return pass_hat_k(self.successes, self.usable)
+
+    @property
+    def trigger_only(self) -> bool:
+        seen = set(self.outcomes)
+        graded = {Outcome.PASS, Outcome.TASK_FAIL}
+        return Outcome.NOT_CHECKED in seen and not (seen & graded)
+
+
 @dataclass
-class OutcomeCounts:
+class OutcomeCounts(_OutcomeSummary):
     outcomes: list[Outcome] = field(default_factory=list)
 
     def add(self, outcome: Outcome) -> None:
@@ -267,18 +278,6 @@ class OutcomeCounts:
     @property
     def completed(self) -> int:
         return len(self.outcomes)
-
-    @property
-    def successes(self) -> int:
-        return self.outcomes.count(Outcome.PASS)
-
-    @property
-    def usable(self) -> int:
-        return sum(outcome.is_usable for outcome in self.outcomes)
-
-    @property
-    def unusable(self) -> int:
-        return sum(outcome.is_execution_noise for outcome in self.outcomes)
 
     @property
     def unchecked(self) -> int:
@@ -292,26 +291,8 @@ class OutcomeCounts:
     def cheated(self) -> bool:
         return Outcome.CHEAT in self.outcomes
 
-    @property
-    def score(self) -> float | None:
-        return success_rate(self.successes, self.usable)
 
-    @property
-    def pass_at_k(self) -> float | None:
-        return pass_at_k(self.successes, self.usable)
-
-    @property
-    def pass_hat_k(self) -> float | None:
-        return pass_hat_k(self.successes, self.usable)
-
-    @property
-    def trigger_only(self) -> bool:
-        return Outcome.NOT_CHECKED in self.outcomes and not (
-            {Outcome.PASS, Outcome.TASK_FAIL} & set(self.outcomes)
-        )
-
-
-class TaskResult(BaseModel):
+class TaskResult(BaseModel, _OutcomeSummary):
     task_id: str
     task_name: str
     attempts: list[AttemptRecord]
@@ -320,64 +301,29 @@ class TaskResult(BaseModel):
     prompt: str | None = None
 
     @property
+    def outcomes(self) -> list[Outcome]:
+        return [attempt.outcome for attempt in self.attempts]
+
+    @property
     def counts(self) -> OutcomeCounts:
-        return OutcomeCounts([attempt.outcome for attempt in self.attempts])
+        return OutcomeCounts(self.outcomes)
 
-    @computed_field
-    @property
-    def successes(self) -> int:
-        return self.counts.successes
-
-    @computed_field
-    @property
-    def unusable(self) -> int:
-        return self.counts.unusable
-
-    @computed_field
-    @property
-    def usable(self) -> int:
-        return self.counts.usable
-
-    @computed_field
-    @property
-    def score(self) -> float | None:
-        return self.counts.score
-
-    @computed_field
-    @property
-    def pass_at_k(self) -> float | None:
-        return self.counts.pass_at_k
-
-    @computed_field
-    @property
-    def pass_hat_k(self) -> float | None:
-        return self.counts.pass_hat_k
-
-    @computed_field
-    @property
+    @_computed
     def activation_usable(self) -> int:
         return sum(att.activation_scored for att in self.attempts)
 
-    @computed_field
-    @property
+    @_computed
     def activation_successes(self) -> int:
-        return sum(
-            att.activation_scored and bool(att.activation_passed)
-            for att in self.attempts
-        )
+        scored = [att for att in self.attempts if att.activation_scored]
+        return sum(bool(att.activation_passed) for att in scored)
 
-    @computed_field
-    @property
+    @_computed
     def activation_score(self) -> float | None:
         return success_rate(self.activation_successes, self.activation_usable)
 
     @property
-    def trigger_only(self) -> bool:
-        return self.counts.trigger_only
-
-    @property
     def any_cheat(self) -> bool:
-        return self.counts.cheated
+        return Outcome.CHEAT in self.outcomes
 
     def aborted(self, k: int) -> bool:
         return len(self.attempts) < k and self.score is None and not self.trigger_only
@@ -404,69 +350,57 @@ class UsageTotals(BaseModel):
     retries: int = 0
     retried_attempts: int = 0
 
-    @computed_field
-    @property
+    @_computed
     def total_tokens(self) -> int:
         return self.prompt_tokens + self.output_tokens
 
-    @computed_field
-    @property
+    @_computed
     def prompt_tokens(self) -> int:
         return self.input_tokens + self.cache_read_tokens + self.cache_creation_tokens
 
-    @computed_field
-    @property
+    @_computed
     def usable_attempts(self) -> int:
         return self.attempts - self.unusable_attempts
 
-    @computed_field
-    @property
+    @_computed
     def usable_wall_seconds(self) -> float:
         return self.wall_seconds - self.unusable_wall_seconds
 
-    @computed_field
-    @property
+    @_computed
     def tokens_per_attempt(self) -> int | None:
         if not self.usable_tokens_reported or not self.usable_attempts:
             return None
         return (self.total_tokens - self.unusable_tokens) // self.usable_attempts
 
-    @computed_field
-    @property
+    @_computed
     def wall_per_attempt(self) -> float | None:
-        return _div(self.usable_wall_seconds, self.usable_attempts)
+        return self.usable_wall_seconds / cnt if (cnt := self.usable_attempts) else None
 
-    @computed_field
-    @property
+    @_computed
     def judge_per_attempt(self) -> float | None:
-        return _div(self.judge_seconds, self.judged_attempts)
+        return self.judge_seconds / cnt if (cnt := self.judged_attempts) else None
 
     @classmethod
     def from_task_results(cls, task_results: list[TaskResult]) -> UsageTotals:
-        totals = cls()
+        out = cls()
         for att in _iter_attempts(task_results):
-            totals.attempts += 1
-            totals.wall_seconds += att.duration_seconds
-            totals.retries += att.retries
-            totals.retried_attempts += bool(att.retries)
-            if att.judge_seconds is not None:
-                totals.judge_seconds += att.judge_seconds
-                totals.judged_attempts += 1
+            out.attempts += 1
+            out.wall_seconds += att.duration_seconds
+            out.retries += att.retries
+            out.retried_attempts += bool(att.retries)
+            out.judge_seconds += att.judge_seconds or 0.0
+            out.judged_attempts += att.judge_seconds is not None
             noise = att.outcome.is_execution_noise
-            if noise:
-                totals.unusable_attempts += 1
-                totals.unusable_wall_seconds += att.duration_seconds
+            out.unusable_attempts += noise
+            out.unusable_wall_seconds += att.duration_seconds if noise else 0.0
             if (usage := att.usage) is None or usage.total_tokens is None:
                 continue
-            totals.tokens_reported = True
-            totals.usable_tokens_reported |= not noise
+            out.tokens_reported = True
+            out.usable_tokens_reported |= not noise
+            out.unusable_tokens += usage.total_tokens if noise else 0
             for name in _TOKEN_FIELDS:
-                setattr(
-                    totals, name, getattr(totals, name) + (getattr(usage, name) or 0)
-                )
-            if noise:
-                totals.unusable_tokens += usage.total_tokens
-        return totals
+                setattr(out, name, getattr(out, name) + (getattr(usage, name) or 0))
+        return out
 
 
 class TaskScore(BaseModel):
@@ -484,28 +418,23 @@ class SkillActivationStats(BaseModel):
     fired: Count
     hits: Count
 
-    @computed_field
-    @property
+    @_computed
     def recall(self) -> float | None:
         return success_rate(self.hits, self.expected)
 
-    @computed_field
-    @property
+    @_computed
     def precision(self) -> float | None:
         return success_rate(self.hits, self.fired)
 
-    @computed_field
-    @property
+    @_computed
     def opportunities(self) -> int:
         return max(self.total - self.expected, 0)
 
-    @computed_field
-    @property
+    @_computed
     def unwanted(self) -> int:
         return self.fired - self.hits
 
-    @computed_field
-    @property
+    @_computed
     def unwanted_rate(self) -> float | None:
         return success_rate(self.unwanted, self.opportunities)
 
@@ -526,38 +455,30 @@ class AggregateScore(BaseModel):
         """Build execution and activation scoreboards (docs/adr/0007, docs/adr/0014)."""
         per_task = [
             TaskScore(
-                task_id=task.task_id,
-                task_name=task.task_name,
+                task_id=row.task_id,
+                task_name=row.task_name,
                 k=k,
-                successes=task.successes,
-                score=task.score,
+                successes=row.successes,
+                score=row.score,
             )
-            for task in task_results
+            for row in task_results
         ]
         scored = [row.score for row in per_task if row.score is not None]
-        act = [
-            task.activation_score
-            for task in task_results
-            if task.activation_score is not None
-        ]
-        expected: Counter[str] = Counter()
-        fired: Counter[str] = Counter()
-        hits: Counter[str] = Counter()
-        scored_acts = [
-            (set(task.activation_expected), set(att.activated or ()))
-            for task in task_results
-            if task.activation_expected is not None
-            for att in task.attempts
+        act = [val for row in task_results if (val := row.activation_score) is not None]
+        asserted = [row for row in task_results if row.activation_expected is not None]
+        pairs = [
+            (set(row.activation_expected or ()), set(att.activated or ()))
+            for row in asserted
+            for att in row.attempts
             if att.activation_scored
         ]
-        for wanted, observed in scored_acts:
-            expected.update(wanted)
-            fired.update(observed)
-            hits.update(wanted & observed)
+        expected = Counter(name for wanted, _ in pairs for name in wanted)
+        fired = Counter(name for _, seen in pairs for name in seen)
+        hits = Counter(name for wanted, seen in pairs for name in wanted & seen)
         per_skill = [
             SkillActivationStats(
                 skill=name,
-                total=len(scored_acts),
+                total=len(pairs),
                 expected=expected[name],
                 fired=fired[name],
                 hits=hits[name],
@@ -565,72 +486,58 @@ class AggregateScore(BaseModel):
             for name in rows_in_spec_order(declared, set(expected) | set(fired))
         ]
         return cls(
-            avg_score=mean_rate(scored),
+            avg_score=sum(scored) / len(scored) if scored else 0.0,
             scored_tasks=len(scored),
             per_task=per_task,
-            avg_activation_score=mean_rate(act) if act else None,
+            avg_activation_score=sum(act) / len(act) if act else None,
             activation_tasks=len(act),
-            activation_asserted=sum(
-                task.activation_expected is not None for task in task_results
-            ),
+            activation_asserted=len(asserted),
             activation_per_skill=per_skill,
         )
 
     @model_validator(mode="before")
-    @classmethod
-    def _count_scored_tasks_of_a_legacy_run(cls, data: object) -> object:
+    def _legacy_scored_tasks(cls, data: object) -> object:
         if not isinstance(data, dict) or "scored_tasks" in data:
             return data
-        scored = sum(
-            (row.get("score") if isinstance(row, dict) else getattr(row, "score", None))
-            is not None
+        scores = [
+            row.get("score") if isinstance(row, dict) else getattr(row, "score", None)
             for row in (data.get("per_task") or ())
-        )
-        return {**data, "scored_tasks": scored}
+        ]
+        return {**data, "scored_tasks": sum(score is not None for score in scores)}
 
     @property
     def measured(self) -> bool:
         return self.scored_tasks > 0
 
 
+# Unasserted activation counts per skill (docs/adr/0015).
 @dataclass(frozen=True)
 class ObservedActivation:
-    """Unasserted activation counts per skill (docs/adr/0015)."""
-
     skill: str
     fired: int
     observed: int
 
-    @staticmethod
-    def _count(
-        tasks: list[TaskResult], get: Callable[[AttemptRecord], list[str] | None]
-    ) -> tuple[Counter[str], int]:
-        sets = [
-            names
-            for att in _iter_attempts(tasks)
-            if att.outcome.is_activation_usable and (names := get(att)) is not None
-        ]
+    @classmethod
+    def _tally(cls, tasks: list[TaskResult], attr: str) -> tuple[Counter[str], int]:
+        ok = [att for att in _iter_attempts(tasks) if att.outcome.is_activation_usable]
+        sets = [val for att in ok if (val := getattr(att, attr)) is not None]
         return Counter(name for names in sets for name in names), len(sets)
 
     @classmethod
     def from_task_results(
-        cls, task_results: list[TaskResult], declared: list[str] | None = None
+        cls, tasks: list[TaskResult], declared: list[str] | None = None
     ) -> list[ObservedActivation]:
-        fired, observed = cls._count(task_results, lambda att: att.activated)
-        return [
-            cls(name, fired[name], observed)
-            for name in rows_in_spec_order(declared, set(fired))
-        ]
+        fired, obs = cls._tally(tasks, "activated")
+        names = rows_in_spec_order(declared, set(fired))
+        return [cls(name, fired[name], obs) for name in names]
 
     @classmethod
     def builtin_from_task_results(
-        cls, task_results: list[TaskResult]
+        cls, tasks: list[TaskResult]
     ) -> list[ObservedActivation]:
-        fired, observed = cls._count(task_results, lambda att: att.builtin_activated)
-        return [
-            cls(name, count, observed)
-            for name, count in sorted(fired.items(), key=lambda kv: (-kv[1], kv[0]))
-        ]
+        fired, obs = cls._tally(tasks, "builtin_activated")
+        order = sorted(fired, key=lambda name: (-fired[name], name))
+        return [cls(name, fired[name], obs) for name in order]
 
 
 @dataclass(frozen=True)
@@ -643,36 +550,23 @@ class McpUsage:
 
     @classmethod
     def from_run_results(cls, results: RunResults) -> list[McpUsage]:
-        declared = list(results.run.mcp_servers or ())
-        prefix = MCP_ABLATION_PREFIX
-        user = [
-            name.removeprefix(prefix)
-            for name in (results.run.loaded_user_customizations or ())
-            if name.startswith(prefix)
-        ]
-        servers = list(dict.fromkeys([*declared, *user]))
-        used: Counter[str] = Counter()
-        calls: Counter[str] = Counter()
-        observed = 0
+        decl = list(results.run.mcp_servers or ())
+        user = _mcp_names(results.run.loaded_user_customizations)
+        servers = list(dict.fromkeys([*decl, *user]))
+        used, calls, obs = Counter[str](), Counter[str](), 0
         for att in _iter_attempts(results.task_results):
             if att.transcript is None or not att.outcome.is_activation_usable:
                 continue
-            observed += 1
+            obs += 1
             # Count tool_use only: some harnesses repeat tool_name on tool_result.
-            called = [
-                srv
-                for turn in att.transcript
-                if turn.role == "tool_use"
-                and turn.tool_name
-                and (srv := mcp_server_of(turn.tool_name, servers, results.run.backend))
-                is not None
-            ]
-            calls.update(called)
-            used.update(set(called))
-        return [
-            cls(srv, srv in declared, used[srv], observed, calls[srv])
-            for srv in servers
-        ]
+            seen: set[str] = set()
+            for turn in att.transcript:
+                tool = turn.tool_name if turn.role == "tool_use" else None
+                if tool and (srv := mcp_server_of(tool, servers, results.run.backend)):
+                    calls[srv] += 1
+                    seen.add(srv)
+            used.update(seen)
+        return [cls(srv, srv in decl, used[srv], obs, calls[srv]) for srv in servers]
 
 
 class RunResults(BaseModel):
@@ -687,29 +581,19 @@ class RunResults(BaseModel):
 
     @property
     def pooled_success(self) -> PooledCount:
-        pairs = [
-            (task.successes, task.usable)
-            for task in self.task_results
-            if task.score is not None
-        ]
-        return PooledCount.of(pairs)
+        tasks = [row for row in self.task_results if row.score is not None]
+        return PooledCount.of([(row.successes, row.usable) for row in tasks])
 
     @property
     def pooled_activation(self) -> PooledCount:
-        pairs = [
-            (task.activation_successes, task.activation_usable)
-            for task in self.task_results
-            if task.activation_score is not None
-        ]
+        tasks = [row for row in self.task_results if row.activation_score is not None]
+        pairs = [(row.activation_successes, row.activation_usable) for row in tasks]
         return PooledCount.of(pairs)
 
     @property
     def noise_counts(self) -> dict[Outcome, int]:
-        counts = Counter(
-            att.outcome
-            for att in _iter_attempts(self.task_results)
-            if att.outcome.is_execution_noise
-        )
+        outcomes = (att.outcome for att in _iter_attempts(self.task_results))
+        counts = Counter(out for out in outcomes if out.is_execution_noise)
         return dict(sorted(counts.items(), key=lambda kv: kv[0].value))
 
 
@@ -739,9 +623,8 @@ class TaskComparison(BaseModel):
         return self.a_counts.trigger_only and self.b_counts.trigger_only
 
 
+# Neighbourhood member whose text differs between runs (docs/CONTEXT.md → Skill drift).
 class SkillDriftRecord(BaseModel):
-    """Neighbourhood member whose text differs between runs (docs/CONTEXT.md → Skill drift)."""
-
     name: str
     source_kind: str
     a_ref: str
@@ -749,11 +632,9 @@ class SkillDriftRecord(BaseModel):
 
     @property
     def message(self) -> str:
-        detail = (
-            f"git source, {self.a_ref} → {self.b_ref}; pin `ref:` to hold it fixed"
-            if self.source_kind == "git"
-            else f"path, {self.a_ref} → {self.b_ref}"
-        )
+        ref = f"{self.a_ref} → {self.b_ref}"
+        git = f"git source, {ref}; pin `ref:` to hold it fixed"
+        detail = git if self.source_kind == "git" else f"path, {ref}"
         return f"{self.name} changed between runs — {detail}"
 
 
@@ -781,31 +662,25 @@ class RunComparison(BaseModel):
 
     @property
     def comparable(self) -> list[TaskComparison]:
-        return [tc for tc in self.matched if None not in (tc.a_score, tc.b_score)]
+        return [tc for tc in self.matched if tc.delta is not None]
 
     @property
     def activation_comparable(self) -> list[TaskComparison]:
-        return [
-            tc for tc in self.matched if None not in (tc.a_activation, tc.b_activation)
-        ]
+        return [tc for tc in self.matched if tc.activation_delta is not None]
 
-    def _avg(self, items: list[TaskComparison], attr: str) -> float:
-        return mean_rate(
-            [val for tc in items if (val := getattr(tc, attr)) is not None]
-        )
+    def _avg(self, items: list[TaskComparison], attr: str) -> float | None:
+        vals: list[float] = [getattr(tc, attr) for tc in items]
+        return sum(vals) / len(vals) if vals else None
 
-    @computed_field
-    @property
+    @_computed
     def a_matched_avg(self) -> float:
-        return self._avg(self.comparable, "a_score")
+        return self._avg(self.comparable, "a_score") or 0.0
 
-    @computed_field
-    @property
+    @_computed
     def b_matched_avg(self) -> float:
-        return self._avg(self.comparable, "b_score")
+        return self._avg(self.comparable, "b_score") or 0.0
 
-    @computed_field
-    @property
+    @_computed
     def aggregate_delta(self) -> float:
         return self.b_matched_avg - self.a_matched_avg
 
@@ -821,59 +696,44 @@ class RunComparison(BaseModel):
     def b_pooled(self) -> PooledCount:
         return self._pooled("b_counts")
 
-    @computed_field
-    @property
+    @_computed
     def a_matched_activation_avg(self) -> float | None:
-        both = self.activation_comparable
-        return self._avg(both, "a_activation") if both else None
+        return self._avg(self.activation_comparable, "a_activation")
 
-    @computed_field
-    @property
+    @_computed
     def b_matched_activation_avg(self) -> float | None:
-        both = self.activation_comparable
-        return self._avg(both, "b_activation") if both else None
+        return self._avg(self.activation_comparable, "b_activation")
 
-    @computed_field
-    @property
+    @_computed
     def aggregate_activation_delta(self) -> float | None:
         a_avg, b_avg = self.a_matched_activation_avg, self.b_matched_activation_avg
         return None if a_avg is None or b_avg is None else b_avg - a_avg
 
-    @computed_field
-    @property
+    @_computed
     def regressions(self) -> list[str]:
         return [tc.task_name for tc in self.matched if tc.regression]
 
-    @computed_field
-    @property
+    @_computed
     def has_regression(self) -> bool:
         return bool(self.regressions)
 
-    @computed_field
-    @property
+    @_computed
     def activation_regressions(self) -> list[str]:
         return [tc.task_name for tc in self.matched if tc.activation_regression]
 
-    @computed_field
-    @property
+    @_computed
     def has_activation_regression(self) -> bool:
         return bool(self.activation_regressions)
 
-    @computed_field
-    @property
+    @_computed
     def unmeasured(self) -> list[str]:
-        return [
-            tc.task_name
-            for tc in self.matched
-            if not tc.probe and None in (tc.a_score, tc.b_score)
-        ]
+        missing = [tc for tc in self.matched if not tc.probe and tc.delta is None]
+        return [tc.task_name for tc in missing]
 
-    @computed_field
-    @property
+    @_computed
     def token_delta(self) -> int:
         return self.b_usage.total_tokens - self.a_usage.total_tokens
 
-    @computed_field
-    @property
+    @_computed
     def wall_delta(self) -> float:
         return self.b_usage.wall_seconds - self.a_usage.wall_seconds

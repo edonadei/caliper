@@ -5,7 +5,7 @@ from __future__ import annotations
 import random
 from collections.abc import Callable
 from dataclasses import dataclass, replace
-from typing import TypeVar
+from typing import NamedTuple, TypeVar
 
 from caliper import cancel
 from caliper.harness.base import AttemptResult
@@ -30,24 +30,20 @@ class RetryPolicy:
         return base * (1 + random.random() * self.jitter)
 
 
-def merge(invocations: list[AttemptResult]) -> AttemptResult:
+def merge(runs: list[AttemptResult]) -> AttemptResult:
     """Fold retried invocations: last status, non-salvaged prior turns, summed cost/time."""
-    last = invocations[-1]
-    if len(invocations) == 1:
-        return last
-    earlier = [
-        turn for inv in invocations[:-1] if not inv.salvaged for turn in inv.transcript
-    ]
+    if len(runs) == 1:
+        return runs[0]
+    earlier = [turn for run in runs[:-1] if not run.salvaged for turn in run.transcript]
     return replace(
-        last,
-        transcript=[*earlier, *last.transcript],
-        duration_seconds=sum(inv.duration_seconds for inv in invocations),
-        usage=TokenUsage.merge([inv.usage for inv in invocations]),
+        runs[-1],
+        transcript=[*earlier, *runs[-1].transcript],
+        duration_seconds=sum(run.duration_seconds for run in runs),
+        usage=TokenUsage.merge([run.usage for run in runs]),
     )
 
 
-@dataclass(frozen=True)
-class RetriedInvocation:
+class RetriedInvocation(NamedTuple):
     result: AttemptResult
     retries: int
 
@@ -55,10 +51,10 @@ class RetriedInvocation:
 def invoke_with_retry(
     invoke: Callable[[], AttemptResult], policy: RetryPolicy | None = None
 ) -> RetriedInvocation:
-    invocations = invoke_through_throttles(
-        invoke, lambda result: None if result.timed_out else result.refusal, policy
+    runs = invoke_through_throttles(
+        invoke, lambda res: None if res.timed_out else res.refusal, policy
     )
-    return RetriedInvocation(merge(invocations), retries=len(invocations) - 1)
+    return RetriedInvocation(merge(runs), len(runs) - 1)
 
 
 def invoke_through_throttles(
@@ -67,19 +63,16 @@ def invoke_through_throttles(
     policy: RetryPolicy | None = None,
 ) -> list[_Result]:
     policy = policy or RetryPolicy()
-    invocations: list[_Result] = []
-    for retry_index in range(policy.max_retries + 1):
-        result = invoke()
-        invocations.append(result)
+    sleep = cancel.sleep_unless_stopped
+    runs: list[_Result] = []
+    for attempt in range(policy.max_retries + 1):
+        runs.append(result := invoke())
         refusal = refusal_of(result)
-        if refusal is not None and refusal.kind is RefusalKind.SPENDING_CAP:
-            raise SpendingCapReached(
-                f"Provider spending cap or usage limit reached:\n\n  {refusal.message[:300]}"
-            )
-        if refusal is None or refusal.kind is not RefusalKind.THROTTLE:
+        if refusal and refusal.kind is RefusalKind.SPENDING_CAP:
+            msg = f"Provider spending cap or usage limit reached:\n\n  {refusal.message[:300]}"
+            raise SpendingCapReached(msg)
+        if not refusal or refusal.kind is not RefusalKind.THROTTLE:
             break
-        if retry_index < policy.max_retries and cancel.sleep_unless_stopped(
-            policy.delay_for(retry_index)
-        ):
+        if attempt < policy.max_retries and sleep(policy.delay_for(attempt)):
             break
-    return invocations
+    return runs
