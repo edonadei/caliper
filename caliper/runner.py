@@ -108,8 +108,9 @@ def run(
                     elif cancel.requested():
                         return None
                     else:
-                        ctx = env.context(task, num, wd)
-                        inv = retry.invoke_with_retry(lambda: harness.run(ctx))
+                        inv = retry.invoke_with_retry(
+                            lambda: harness.run(env.context(task, num, wd))
+                        )
                         ended, retries = inv.result, inv.retries
                     assembled = assemble_attempt(
                         ended,

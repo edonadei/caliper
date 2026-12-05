@@ -197,9 +197,17 @@ class ChatGPTAccount:
                         msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
                         break
                     time.sleep(0.05)
-            else:
-                fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-            yield
+                try:
+                    yield
+                finally:
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                return
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
     def sign_out(self) -> bool:
         with self._locked():
