@@ -1145,3 +1145,119 @@ def test_pi_explicit_effort_and_declared_skills_work_while_user_settings_strip(
         "defaultProvider": "openai-codex",
         "defaultModel": "gpt-6-luna",
     }
+
+
+def _pi_message_end(
+    *,
+    role: str = "assistant",
+    provider: object = "openai-codex",
+    model: object = "gpt-6-luna",
+    text: str = "OK",
+    thinking: str | None = "medium",
+) -> dict:
+    msg: dict = {"role": role, "content": [{"type": "text", "text": text}]}
+    if provider is not None:
+        msg["provider"] = provider
+    if model is not None:
+        msg["model"] = model
+    if thinking is not None:
+        msg["thinkingLevel"] = thinking
+    return {"type": "message_end", "message": msg}
+
+
+@pytest.mark.parametrize(
+    ("provider", "model", "expected"),
+    [
+        ("openai-codex", "gpt-6-luna", "openai-codex/gpt-6-luna"),
+        (
+            "openrouter",
+            "anthropic/claude-sonnet-4-6",
+            "openrouter/anthropic/claude-sonnet-4-6",
+        ),
+        (
+            "anthropic",
+            "anthropic/claude-sonnet-4-6",
+            "anthropic/claude-sonnet-4-6",
+        ),
+        (None, "gpt-6-luna", "gpt-6-luna"),
+        ("", "gpt-6-luna", "gpt-6-luna"),
+        ("   ", "gpt-6-luna", "gpt-6-luna"),
+        (123, "gpt-6-luna", "gpt-6-luna"),
+        ("openai-codex", "", None),
+        ("openai-codex", "   ", None),
+        ("openai-codex", None, None),
+        ("openai-codex", 42, None),
+    ],
+)
+def test_pi_formats_resolved_model_from_assistant_message_end(
+    monkeypatch, tmp_path, provider, model, expected
+) -> None:
+    stream = json.dumps(_pi_message_end(provider=provider, model=model)) + "\n"
+
+    def fake_run(cmd, **kwargs):
+        if cmd[1:] == ["--version"]:
+            return _version(cmd)
+        return subprocess.CompletedProcess(cmd, 0, stdout=stream, stderr="")
+
+    monkeypatch.setattr("caliper.harness.base.shutil.which", lambda _n, **_: "pi")
+    patch_cli_calls(monkeypatch, fake_run)
+
+    result = PiHarness().run(
+        run_context(prompt="Hello", model=None, isolated_home=str(tmp_path))
+    )
+
+    assert result.resolved_model == expected
+
+
+def test_pi_expands_fuzzy_model_and_ignores_non_assistant_messages(
+    monkeypatch, tmp_path
+) -> None:
+    events = [
+        _pi_message_end(role="system", provider="fake", model="sys-model"),
+        _pi_message_end(role="user", provider="fake", model="user-model"),
+        _pi_message_end(
+            role="assistant",
+            provider="openai-codex",
+            model="gpt-6-luna",
+            thinking="low",
+        ),
+        _pi_message_end(role="toolResult", provider="fake", model="tool-model"),
+    ]
+    stream = "\n".join(json.dumps(e) for e in events) + "\n"
+
+    def fake_run(cmd, **kwargs):
+        if cmd[1:] == ["--version"]:
+            return _version(cmd)
+        return subprocess.CompletedProcess(cmd, 0, stdout=stream, stderr="")
+
+    monkeypatch.setattr("caliper.harness.base.shutil.which", lambda _n, **_: "pi")
+    patch_cli_calls(monkeypatch, fake_run)
+
+    result = PiHarness(model="luna").run(
+        run_context(prompt="Hello", model="luna", isolated_home=str(tmp_path))
+    )
+
+    assert result.resolved_model == "openai-codex/gpt-6-luna"
+    assert result.effort == "low"
+    assert result.effort_source == "reported"
+
+
+def test_pi_judge_extracts_resolved_model_from_stream(monkeypatch, tmp_path) -> None:
+    stream = json.dumps(
+        _pi_message_end(
+            provider="openai-codex",
+            model="gpt-6-luna",
+            text='{"mode":"verdict","passed":true,"reasoning":"ok"}',
+        )
+    )
+    monkeypatch.setattr("caliper.harness.base.shutil.which", lambda _n, **_: "pi")
+    monkeypatch.delenv("PI_CLI_PATH", raising=False)
+    patch_cli_calls(
+        monkeypatch,
+        lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout=stream, stderr=""),
+    )
+
+    result = PiHarness().run_prompt("Grade this", cwd=str(tmp_path))
+
+    assert result.error is None
+    assert result.resolved_model == "openai-codex/gpt-6-luna"

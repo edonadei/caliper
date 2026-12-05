@@ -979,3 +979,167 @@ def test_codex_parses_mcp_tool_call_as_doubled_underscore_name() -> None:
     outputs = [t.tool_output for t in transcript if t.role == "tool_result"]
     assert any("caliper" in (o or "") for o in outputs)
     assert final == "done"
+
+
+def _write_rollout(iso_home: Path, events: list[dict], name: str = "rollout-a.jsonl"):
+    day = iso_home / ".codex" / "sessions" / "2026" / "12" / "05"
+    day.mkdir(parents=True, exist_ok=True)
+    (day / name).write_text(
+        "\n".join(json.dumps(ev) for ev in events) + "\n", encoding="utf-8"
+    )
+
+
+def test_codex_extracts_resolved_model_and_effort_from_rollout(
+    monkeypatch, tmp_path
+) -> None:
+    def fake_run(cmd, **kwargs):
+        if cmd[1:] == ["--version"]:
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout="codex-cli 0.164.0\n", stderr=""
+            )
+        _write_rollout(
+            tmp_path,
+            [
+                {"type": "session_meta", "payload": {"id": "s1"}},
+                {
+                    "type": "turn_context",
+                    "payload": {"model": "gpt-6.1-sol", "effort": "low"},
+                },
+            ],
+        )
+        return subprocess.CompletedProcess(cmd, 0, stdout="OK\n", stderr="")
+
+    monkeypatch.setattr("caliper.harness.base.shutil.which", lambda _n: "codex")
+    monkeypatch.setattr(
+        "caliper.harness.codex.CODEX_APP_CLI", tmp_path / "missing-codex"
+    )
+    patch_cli_calls(monkeypatch, fake_run)
+
+    result = CodexHarness().run(
+        run_context(prompt="Hello", model=None, isolated_home=str(tmp_path))
+    )
+
+    assert result.resolved_model == "gpt-6.1-sol"
+    assert result.effort == "low"
+    assert result.effort_source == "reported"
+
+
+def test_codex_rollout_handles_missing_effort_and_ignores_malformed_model(
+    tmp_path,
+) -> None:
+    ctx = run_context(isolated_home=str(tmp_path))
+    _write_rollout(
+        tmp_path,
+        [
+            {"type": "session_meta", "payload": {"model": "wrong-event"}},
+            {"type": "turn_context", "payload": {"model": "  gpt-6.1-sol  "}},
+            {"type": "turn_context", "payload": {"model": ""}},
+            {"type": "turn_context", "payload": {"model": "   "}},
+            {"type": "turn_context", "payload": {"model": 123}},
+            {"type": "turn_context", "payload": "not-a-dict"},
+        ],
+    )
+
+    report = CodexHarness()._read(
+        ProcessResult(stdout="", stderr="", returncode=0, timed_out=False), ctx
+    )
+
+    assert report.resolved_model == "gpt-6.1-sol"
+    assert report.resolved_effort is None
+
+
+def test_codex_rollout_latest_valid_turn_wins_and_missing_falls_back(
+    monkeypatch, tmp_path
+) -> None:
+    ctx = run_context(isolated_home=str(tmp_path))
+    _write_rollout(
+        tmp_path,
+        [{"type": "turn_context", "payload": {"model": "gpt-5.6-sol"}}],
+        name="rollout-2026-12-05T01-00-00-a.jsonl",
+    )
+    _write_rollout(
+        tmp_path,
+        [{"type": "turn_context", "payload": {"model": "gpt-6.1-sol"}}],
+        name="rollout-2026-12-05T02-00-00-b.jsonl",
+    )
+
+    report = CodexHarness()._read(
+        ProcessResult(stdout="", stderr="", returncode=0, timed_out=False), ctx
+    )
+    assert report.resolved_model == "gpt-6.1-sol"
+
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    monkeypatch.setattr("caliper.harness.base.shutil.which", lambda _n: "codex")
+    monkeypatch.setattr(
+        "caliper.harness.codex.CODEX_APP_CLI", tmp_path / "missing-codex"
+    )
+    patch_cli_calls(
+        monkeypatch,
+        lambda cmd, **kw: subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout="codex-cli 0.164.0\n" if cmd[1:] == ["--version"] else "OK\n",
+            stderr="",
+        ),
+    )
+    fallback = CodexHarness(model="requested-model").run(
+        run_context(isolated_home=str(empty))
+    )
+    assert fallback.resolved_model == "requested-model"
+
+
+def test_codex_judge_extracts_resolved_model_from_stderr_header(
+    monkeypatch, tmp_path
+) -> None:
+    monkeypatch.setattr("caliper.harness.base.shutil.which", lambda _n: "codex")
+    monkeypatch.setattr(
+        "caliper.harness.codex.CODEX_APP_CLI", tmp_path / "missing-codex"
+    )
+    monkeypatch.delenv("CODEX_CLI_PATH", raising=False)
+    stderr = (
+        "2026-12-05T06:00:00Z WARN startup note\n"
+        "OpenAI Codex v0.164.0\n"
+        "--------\n"
+        "workdir: /work\n"
+        "model: gpt-6.1-sol\n"
+        "provider: openai\n"
+        "--------\n"
+        "user\n"
+        "--------\n"
+        "model: spoofed-in-prompt\n"
+        "--------\n"
+    )
+
+    def fake_run(cmd, **kwargs):
+        Path(cmd[cmd.index("--output-last-message") + 1]).write_text("OK\n")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr=stderr)
+
+    patch_cli_calls(monkeypatch, fake_run)
+
+    result = CodexHarness().run_prompt("prompt", cwd=str(tmp_path))
+
+    assert result.error is None
+    assert result.text == "OK"
+    assert result.resolved_model == "gpt-6.1-sol"
+
+
+@pytest.mark.parametrize(
+    "stderr",
+    [
+        "",
+        "OpenAI Codex v0.145.0\n--------\nuser\nmodel: spoofed\n",
+        "--------\nmodel: no-banner\n--------\n",
+        "OpenAI Codex v0.164.0\n--------\nmodel:   \n--------\n",
+    ],
+)
+def test_codex_judge_ignores_missing_or_untrusted_stderr_model(
+    tmp_path, stderr
+) -> None:
+    out = tmp_path / "last.txt"
+    out.write_text("OK\n", encoding="utf-8")
+    proc = ProcessResult(stdout="", stderr=stderr, returncode=0, timed_out=False)
+
+    report = CodexHarness()._read_last_message(proc, out, "prompt")
+
+    assert report.resolved_model is None

@@ -119,13 +119,13 @@ Each saved run's `RunMeta` records the engine that was actually used: the skill
 stay traceable even though the spec doesn't pin an engine.
 
 - The skill `model` is the concrete model the agent reported running, wherever
-  the backend reports it (Hermes' session export), not the one you asked for. A
+  the backend reports it (`codex`, `pi`, `opencode`, and `hermes` do), not the one you asked for. A
   default-model run records the resolved model instead of a bare "default".
 - If the backend reports a different model than `--model` named, the run records
   what actually ran and prints a warning. If attempts report different models,
   the run records the most common one and warns.
 - The `judge_model` likewise comes from the judge's own output when it reports
-  one (the `claude-code` judge's JSON does), even when you named a model, so
+  one (the `claude-code`, `codex`, `pi`, and `opencode` judges do), even when you named a model, so
   `--judge-model claude-code:opus` records the id `opus` resolved to.
   Otherwise it's the model you named.
 - `judge_model` stays empty for an `assert:`-only run, where no LLM judge ran.

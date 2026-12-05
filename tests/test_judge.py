@@ -802,6 +802,91 @@ def test_pi_judge_missing_cli_errors(monkeypatch, tmp_path) -> None:
     assert "pi CLI not found" in result.error
 
 
+def test_codex_pi_and_opencode_judges_report_resolved_model(
+    monkeypatch, tmp_path, attempt_workdir
+) -> None:
+    verdict = json.dumps({"mode": "verdict", "passed": True, "reasoning": "ok"})
+
+    # Codex judge reads model from stderr header.
+    _codex_cli_present(monkeypatch, tmp_path)
+    codex_stderr = (
+        "OpenAI Codex v0.164.0\n--------\nworkdir: /w\nmodel: gpt-6.1-sol\n--------\n"
+    )
+
+    def fake_codex(cmd, **kwargs):
+        Path(cmd[cmd.index("--output-last-message") + 1]).write_text(verdict)
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr=codex_stderr)
+
+    patch_cli_calls(monkeypatch, fake_codex)
+    codex_res = EvalJudge(backend="codex").evaluate(
+        task=_task(),
+        transcript=[ConversationTurn(role="assistant", content="ok")],
+        workdir=attempt_workdir,
+    )
+    assert codex_res.passed is True
+    assert codex_res.resolved_model == "gpt-6.1-sol"
+
+    # Pi judge reads provider/model from assistant message_end.
+    monkeypatch.setattr("caliper.harness.base.shutil.which", lambda _: "/usr/bin/pi")
+    monkeypatch.delenv("PI_CLI_PATH", raising=False)
+    pi_stream = json.dumps(
+        {
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "provider": "openai-codex",
+                "model": "gpt-6-luna",
+                "content": [{"type": "text", "text": verdict}],
+            },
+        }
+    )
+    _spawn(monkeypatch, stdout=pi_stream)
+    pi_res = EvalJudge(backend="pi").evaluate(
+        task=_task(),
+        transcript=[ConversationTurn(role="assistant", content="ok")],
+        workdir=attempt_workdir,
+    )
+    assert pi_res.passed is True
+    assert pi_res.resolved_model == "openai-codex/gpt-6-luna"
+
+    # OpenCode judge reads providerID/modelID for its sessionID from opencode.db.
+    import sqlite3
+
+    data = tmp_path / "xdg-data"
+    db = data / "opencode" / "opencode.db"
+    db.parent.mkdir(parents=True)
+    with sqlite3.connect(db) as con:
+        con.execute(
+            "CREATE TABLE message (id text, session_id text, "
+            "time_created integer, time_updated integer, data text)"
+        )
+        info = {
+            "role": "assistant",
+            "providerID": "openai",
+            "modelID": "gpt-5.6-terra-fast",
+        }
+        con.execute(
+            "INSERT INTO message VALUES ('m1', 'ses_j', 1, 1, ?)", (json.dumps(info),)
+        )
+    con.close()
+    monkeypatch.setenv("XDG_DATA_HOME", str(data))
+    monkeypatch.setattr(
+        "caliper.harness.base.shutil.which", lambda _: "/usr/bin/opencode"
+    )
+    monkeypatch.delenv("OPENCODE_CLI_PATH", raising=False)
+    oc_stream = json.dumps(
+        {"type": "text", "sessionID": "ses_j", "part": {"text": verdict}}
+    )
+    _spawn(monkeypatch, stdout=oc_stream)
+    oc_res = EvalJudge(backend="opencode").evaluate(
+        task=_task(),
+        transcript=[ConversationTurn(role="assistant", content="ok")],
+        workdir=attempt_workdir,
+    )
+    assert oc_res.passed is True
+    assert oc_res.resolved_model == "openai/gpt-5.6-terra-fast"
+
+
 def test_assert_script_file_resolves_from_spec_dir_and_runs_in_workdir(
     tmp_path, attempt_workdir
 ) -> None:

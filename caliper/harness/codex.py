@@ -275,7 +275,7 @@ class CodexHarness(base.CliHarness):
                 subtract_cached=True,
             )
         home = self.attempt_config_home(ctx)
-        report.resolved_effort = _rollout_effort(home)
+        report.resolved_model, report.resolved_effort = _rollout_context(home)
         report.read_mcp_servers = partial(_configured_servers, home)
         return report
 
@@ -305,7 +305,10 @@ class CodexHarness(base.CliHarness):
             err = proc.stderr.replace(prompt.strip(), "")
             detail = _extract_codex_error(err) or _extract_codex_error(raw)
             return base.AgentReport(cli_errors=[detail] if detail else [])
-        return base.AgentReport([ConversationTurn("assistant", raw)] if raw else [])
+        return base.AgentReport(
+            [ConversationTurn("assistant", raw)] if raw else [],
+            resolved_model=_codex_header_model(proc.stderr),
+        )
 
     def login_command(self) -> list[str] | None:
         if self._plan_login is not None:
@@ -371,14 +374,36 @@ def _extract_codex_error(output: str) -> str | None:
     return None
 
 
-def _rollout_effort(config_home: Path) -> str | None:
-    effort = None
+def _codex_header_model(stderr: str) -> str | None:
+    saw_banner = in_header = False
+    for raw in stderr.splitlines():
+        line = raw.strip()
+        if not saw_banner:
+            saw_banner = line.startswith("OpenAI Codex")
+            continue
+        if line == "--------":
+            if in_header:
+                break
+            in_header = True
+        elif in_header:
+            if ":" not in line:
+                break
+            key, _, val = line.partition(":")
+            if key.strip() == "model" and (model := val.strip()):
+                return model
+    return None
+
+
+def _rollout_context(config_home: Path) -> tuple[str | None, str | None]:
+    model = effort = None
     for rollout in sorted((config_home / "sessions").rglob("rollout-*.jsonl")):
-        with contextlib.suppress(OSError):
+        with contextlib.suppress(OSError, UnicodeDecodeError):
             for ev in stream_events(rollout.read_text("utf-8")):
                 p = ev.get("payload")
                 if ev.get("type") != "turn_context" or not isinstance(p, dict):
                     continue
+                if isinstance(m := p.get("model"), str) and (m := m.strip()):
+                    model = m
                 if isinstance(lvl := p.get("effort"), str) and lvl:
                     effort = lvl
-    return effort
+    return model, effort

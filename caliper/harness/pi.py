@@ -177,6 +177,8 @@ class PiHarness(CliHarness):
                     continue
                 if isinstance(usage := msg.get("usage"), dict):
                     usages.append(usage)
+                if model := base.qualified_model(msg.get("provider"), msg.get("model")):
+                    report.resolved_model = model
                 if isinstance(lvl := msg.get("thinkingLevel"), str) and lvl:
                     report.resolved_effort = lvl
                 err = msg.get("errorMessage")

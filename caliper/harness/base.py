@@ -221,6 +221,14 @@ def stream_events(stdout: str) -> Iterator[dict]:
     return (ev for line in stdout.splitlines() if (ev := json_dict(line)) is not None)
 
 
+def qualified_model(provider: object, model: object) -> str | None:
+    if not isinstance(model, str) or not (m := model.strip()):
+        return None
+    if isinstance(provider, str) and (p := provider.strip()):
+        return m if m.startswith(f"{p}/") else f"{p}/{m}"
+    return m
+
+
 def env_dir(var: str, default: str) -> Path:
     raw = os.environ.get(var, "").strip()
     return Path(raw).expanduser() if raw else Path.home() / default
