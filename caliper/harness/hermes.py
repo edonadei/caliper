@@ -3,62 +3,54 @@ from __future__ import annotations
 import contextlib
 import json
 import os
-import re
 import shutil
 import sys
 import tempfile
 import time
 from collections.abc import Generator
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 
 from caliper.harness import base, history, refusal
 from caliper.harness.base import CliHarness, ConversationTurn, stream_events
 from caliper.harness.cli_config import YAML, CliConfig
-from caliper.schema.results import TokenUsage
 
 _ATTEMPT_MARKER = ".caliper-attempt"
-
-
-def _pinned_config() -> dict:
-    # Standalone Windows profile keeps gateways isolated per attempt (docs/adr/0037).
-    return {"gateway": {"standalone": True}} if sys.platform == "win32" else {}
-
-
-# Neutralizes MCP servers when isolated (docs/adr/0005, docs/adr/0028).
+_CONN_KEYS = frozenset(
+    {"model", "provider", "providers", "custom_providers", "terminal"}
+)
+# Neutralizes MCP servers when isolated (docs/adr/0005, docs/adr/0028); standalone on Win (0037).
 HERMES_CONFIG = CliConfig(
-    path="config.yaml",
-    codec=YAML,
-    connection_keys=frozenset(
-        {"model", "provider", "providers", "custom_providers", "terminal"}
-    ),
-    pinned=_pinned_config,
+    "config.yaml",
+    YAML,
+    _CONN_KEYS,
+    pinned=lambda: {"gateway": {"standalone": True}} if sys.platform == "win32" else {},
 )
 
 
 def _signal(
-    markers: tuple[str, ...], head: str, fix: str, *, login: bool = False
+    markers: str, head: str, fix: str, *, login: bool = False
 ) -> refusal.ConfigSignal:
-    return refusal.ConfigSignal(
-        markers,
+    msg = (
         f"{head}\n\nCaliper reuses `$HERMES_HOME` (else `~/.hermes`) and runs `hermes -z`. "
         f"The hermes CLI returned:\n  {{text}}\n\n{fix}, verify `hermes -z 'Reply OK'` "
-        "works in your normal shell, then rerun caliper.",
-        login=login,
+        "works in your normal shell, then rerun caliper."
     )
+    return refusal.ConfigSignal(markers, msg, login=login)
 
 
 def user_hermes_home() -> Path:
     """Default hermes home: `%LOCALAPPDATA%\\hermes` on Windows, `~/.hermes` elsewhere."""
     if sys.platform != "win32":
         return Path.home() / ".hermes"
-    local = os.environ.get("LOCALAPPDATA", "").strip()
-    return (Path(local) if local else Path.home() / "AppData/Local") / "hermes"
+    return base.env_dir("LOCALAPPDATA", "AppData/Local") / "hermes"
 
 
 class HermesHarness(CliHarness):
     """CLI-subprocess backend for Nous Research's `hermes` agent (docs/adr/0005)."""
 
+    name = "hermes"
     supports_mcp = True
     # Hermes SQLite import drops tool results (docs/adr/0036).
     history_unsupported_hint = (
@@ -69,9 +61,14 @@ class HermesHarness(CliHarness):
     cli_config = HERMES_CONFIG
     config_home_env = "HERMES_HOME"
     config_home = ".hermes"
-    user_settings_file = "config.yaml"
+    # Auth only; omit SOUL.md/MEMORY.md to normalize hermes (docs/adr/0005).
+    seed_names = ("auth.json", ".env")
+    user_settings_files = ("config.yaml",)
+    bundled_manifest = ".bundled_manifest"
+    stderr_mode = "nonzero"
     cli_name = "hermes"
     cli_path_env_var = "HERMES_CLI_PATH"
+    login_args = ("model",)
     cli_unavailable_message = (
         "hermes CLI is not available for the `hermes` backend.\n\n"
         "Install Hermes (`curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash`) "
@@ -80,14 +77,34 @@ class HermesHarness(CliHarness):
     )
     cli_version_timeout = 15
     activation_tool_names = frozenset({"skill_view"})
-
-    def __init__(self, model: str | None = None, effort: str | None = None) -> None:
-        self._model = model
-        self._effort = effort
-
-    @property
-    def name(self) -> str:
-        return "hermes"
+    config_signals = (
+        _signal(
+            r"no access token found|nous portal login|relogin|no (?:active|default) model"
+            r"|no model selected|no anthropic credentials found",
+            "hermes has no usable model/provider configured.",
+            "Pick and authenticate a provider with `{login}` (or pass `--model hermes:<model>`)",
+            login=True,
+        ),
+        # Bare "quota" is left to spending-cap handling (docs/adr/0030).
+        _signal(
+            r"(?:no|missing) api key|no credentials|auth is missing|access_token"
+            r"|out of extra usage|(?:insufficient|no) credits",
+            "hermes cannot run with the current provider/credential configuration.",
+            "Point `config.yaml` at a funded provider",
+        ),
+        _signal(
+            refusal.AUTH_MARKERS,
+            "hermes cannot run with the current authentication configuration.",
+            "Authenticate via `hermes auth add <provider>` or `{login}`",
+            login=True,
+        ),
+    )
+    model_error = (
+        r"(?s)(?=.*model)(?=.*(?:404|not found|does not exist|unknown model|invalid model)).{1,500}",
+        "hermes could not run the requested model.",
+        "Check `--model hermes:<provider>/<model>` (`hermes -z 'Reply OK' --model <model>`), "
+        "then rerun caliper.",
+    )
 
     @contextlib.contextmanager
     def _attempt_scope(self, ctx: base.RunContext) -> Generator[None, None, None]:
@@ -105,51 +122,35 @@ class HermesHarness(CliHarness):
             with contextlib.suppress(OSError):
                 if marker.is_file() and leftover.stat().st_mtime < cutoff:
                     _remove_attempt_home(leftover)
-        attempt_home = Path(tempfile.mkdtemp(prefix="caliper-", dir=profiles))
+        home = Path(tempfile.mkdtemp(prefix="caliper-", dir=profiles))
         link = self.attempt_config_home(ctx)
         try:
-            (attempt_home / _ATTEMPT_MARKER).write_text("")
-            (attempt_home / "config.yaml").write_text(YAML.dumps(_pinned_config()))
+            (home / _ATTEMPT_MARKER).write_text("")
+            (home / "config.yaml").write_text(YAML.dumps(HERMES_CONFIG.pinned()))
             link.parent.mkdir(parents=True, exist_ok=True)
-            _winapi.CreateJunction(str(attempt_home), str(link))
+            _winapi.CreateJunction(str(home), str(link))
         except BaseException:
-            shutil.rmtree(attempt_home, ignore_errors=True)
+            shutil.rmtree(home, ignore_errors=True)
             raise
         try:
             yield
         finally:
-            if (cli := self.cli_path()) and (attempt_home / "gateway.lock").exists():
-                env = self._environment(ctx)
+            if (cli := self.cli_path()) and (home / "gateway.lock").exists():
+                env, stop = self._environment(ctx), [cli, "gateway", "stop"]
                 with contextlib.suppress(Exception):
                     self._execute(
-                        [cli, "gateway", "stop"],
-                        env=env,
-                        cwd=ctx.workdir,
-                        timeout=30,
-                        stdin=None,
+                        stop, env=env, cwd=ctx.workdir, timeout=30, stdin=None
                     )
             if os.path.lexists(link):
                 link.rmdir()
-            _remove_attempt_home(attempt_home)
+            _remove_attempt_home(home)
 
-    def seed_files(self, ctx: base.RunContext) -> list[Path]:
-        # Auth only; omit SOUL.md/MEMORY.md to normalize hermes (docs/adr/0005).
-        home = self.attempt_config_home(ctx)
-        return [home / "auth.json", home / ".env"]
-
-    def _default_config_home(self) -> Path:
-        return user_hermes_home()
-
-    def bundled_skill_names(self, source: Path) -> set[str]:
-        manifest = source / ".bundled_manifest"
-        if not manifest.is_file():
-            return set()
-        lines = manifest.read_text().splitlines()
-        return {line.split(":", 1)[0].strip() for line in lines if line.strip()}
+    def user_config_home(self) -> Path:
+        return self.selected_config_home() or user_hermes_home()
 
     def _command(
         self, ctx: base.RunContext, planted: history.PlantedSession | None
-    ) -> tuple[list[str], str | None, None]:
+    ) -> base.CommandSpec:
         # Run oneshot to stderr, then export JSONL session to stdout (docs/adr/0013).
         flags = ' --model "$CALIPER_MODEL"' if ctx.model else ""
         flags += ' --reasoning "$CALIPER_EFFORT"' if self._effort else ""
@@ -162,7 +163,7 @@ class HermesHarness(CliHarness):
 
     def _environment(self, ctx: base.RunContext) -> dict[str, str]:
         extra = {
-            "CALIPER_HERMES": self.cli_path() or "hermes",
+            "CALIPER_HERMES": self._cli(),
             "CALIPER_PROMPT": ctx.prompt,
             "HERMES_DISABLE_LAZY_INSTALLS": "1",
         }
@@ -182,97 +183,38 @@ class HermesHarness(CliHarness):
     ) -> base.ProcessResult:
         cmd = [env["CALIPER_HERMES"], "sessions", "export", "-"]
         with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
-            exported = self._execute(
-                cmd, env=env, cwd=ctx.workdir, timeout=5, stdin=None
-            )
-            if exported.cancelled:
+            exp = self._execute(cmd, env=env, cwd=ctx.workdir, timeout=5, stdin=None)
+            if exp.cancelled:
                 return replace(proc, cancelled=True)  # docs/adr/0018
+            ok = exp.returncode == 0 and not exp.timed_out
             if (
-                exported.returncode == 0
-                and not exported.timed_out
-                and (record := _load_export(exported.stdout))
-                and _turns(record)[0]
+                ok
+                and (rec := _load_export(exp.stdout))
+                and _read_turns(rec, base.AgentReport())
             ):
-                return replace(proc, stdout=exported.stdout)
+                return replace(proc, stdout=exp.stdout)
         return proc
 
     def _prompt_command(self, prompt: str, model: str | None) -> base.PromptCall:
-        if not (hermes := self.cli_path()):
-            raise base.HarnessConfigurationError("hermes CLI not found")
-        cmd = [hermes, "-z"]
-        if self._effort:
-            cmd += ["--reasoning", self._effort]
-        if model:
-            cmd += ["--model", model]
-        return base.PromptCall([*cmd, prompt, "--ignore-rules"])
+        flags = self._model_flags(model, "--reasoning")
+        cmd = [self._cli(required=True), "-z", *flags, prompt, "--ignore-rules"]
+        return base.PromptCall(cmd)
 
     def _read(self, proc: base.ProcessResult, ctx: base.RunContext) -> base.AgentReport:
         home = self.attempt_config_home(ctx)
         report = base.AgentReport(read_mcp_servers=lambda: HERMES_CONFIG.servers(home))
-        if (record := _load_export(proc.stdout)) is None:
+        if (rec := _load_export(proc.stdout)) is None:
             return report
-        report.transcript, report.final_output = _turns(record)
-        vals = {
-            "input_tokens": record.get("input_tokens"),
-            "output_tokens": record.get("output_tokens"),
-            "cache_read_tokens": record.get("cache_read_tokens"),
-            "cache_creation_tokens": record.get("cache_write_tokens"),
-        }
-        if any(val is not None for val in vals.values()):
-            report.read_usage = lambda: TokenUsage(**vals)
-        if isinstance(model := record.get("model"), str) and model:
+        _read_turns(rec, report)
+        cache = ("cache_read_tokens", "cache_write_tokens")
+        report.read_usage = partial(base.sum_usage, [rec], cache=cache)
+        if isinstance(model := rec.get("model"), str) and model:
             report.resolved_model = model
         with contextlib.suppress(TypeError, ValueError):
-            match json.loads(record.get("model_config") or "{}"):
+            match json.loads(rec.get("model_config") or "{}"):
                 case {"reasoning_config": {"effort": str(effort)}} if effort:
                     report.resolved_effort = effort
         return report
-
-    def _error_field(self, proc: base.ProcessResult, final_output: str) -> str | None:
-        if proc.timed_out:
-            return "timeout"
-        return (proc.stderr or None) if proc.returncode != 0 else None
-
-    config_signals = (
-        _signal(
-            (
-                "no access token found",
-                "nous portal login",
-                "relogin",
-                "no active model",
-                "no model selected",
-                "no default model",
-                "no anthropic credentials found",
-            ),
-            "hermes has no usable model/provider configured.",
-            "Pick and authenticate a provider with `{login}` (or pass `--model hermes:<model>`)",
-            login=True,
-        ),
-        # Bare "quota" is left to spending-cap handling (docs/adr/0030).
-        _signal(
-            (
-                "no api key",
-                "missing api key",
-                "no credentials",
-                "auth is missing",
-                "access_token",
-                "out of extra usage",
-                "insufficient credits",
-                "no credits",
-            ),
-            "hermes cannot run with the current provider/credential configuration.",
-            "Point `config.yaml` at a funded provider",
-        ),
-        _signal(
-            refusal.AUTH_MARKERS,
-            "hermes cannot run with the current authentication configuration.",
-            "Authenticate via `hermes auth add <provider>` or `{login}`",
-            login=True,
-        ),
-    )
-
-    def login_command(self) -> list[str]:
-        return [self.cli_path() or "hermes", "model"]
 
     def _cli_text(self, proc: base.ProcessResult, report: base.AgentReport) -> str:
         # Oneshot prints replies to stderr; ignore stderr once a real answer exists.
@@ -281,45 +223,16 @@ class HermesHarness(CliHarness):
             return ""
         return super()._cli_text(proc, base.AgentReport())
 
-    def _diagnose(
-        self, proc: base.ProcessResult, report: base.AgentReport, cli_text: str
-    ) -> str | None:
-        lowered = cli_text.lower()
-        if "model" not in lowered or not re.search(
-            r"404|not found|does not exist|unknown model|invalid model", lowered
-        ):
-            return None
-        return (
-            "hermes could not run the requested model.\n\n"
-            f"Caliper ran {{cli}}, which returned:\n  {cli_text.strip()[:500]}\n\n"
-            "Check `--model hermes:<provider>/<model>` (`hermes -z 'Reply OK' --model <model>`), "
-            "then rerun caliper."
-        )
-
 
 def _load_export(stdout: str) -> dict | None:
     if not (stripped := stdout.strip()):
         return None
-    with contextlib.suppress(json.JSONDecodeError):
-        if isinstance(obj := json.loads(stripped), dict):
-            return obj
-    return next((obj for obj in stream_events(stripped) if "messages" in obj), None)
+    return base.json_dict(stripped) or next(
+        (obj for obj in stream_events(stripped) if "messages" in obj), None
+    )
 
 
-def _parse_arguments(raw: object) -> dict | None:
-    if isinstance(raw, dict):
-        return raw
-    if not (isinstance(raw, str) and raw.strip()):
-        return None
-    with contextlib.suppress(json.JSONDecodeError):
-        if isinstance(parsed := json.loads(raw), dict):
-            return parsed
-    return {"raw": raw}
-
-
-def _turns(record: dict) -> tuple[list[ConversationTurn], str]:
-    transcript: list[ConversationTurn] = []
-    final_output = ""
+def _read_turns(record: dict, report: base.AgentReport) -> bool:
     for msg in record.get("messages", []):
         if not isinstance(msg, dict):
             continue
@@ -327,25 +240,22 @@ def _turns(record: dict) -> tuple[list[ConversationTurn], str]:
         text = msg["content"] if isinstance(msg.get("content"), str) else ""
         if role == "assistant":
             if text.strip():
-                transcript.append(ConversationTurn("assistant", text))
-                final_output = text
-            for call in msg.get("tool_calls") or []:
-                if isinstance(call, dict) and isinstance(
+                report.say(text)
+            for call in msg.get("tool_calls") or ():
+                if not isinstance(call, dict) or not isinstance(
                     fn := call.get("function"), dict
                 ):
-                    name = fn.get("name") or "tool"
-                    args = _parse_arguments(fn.get("arguments"))
-                    transcript.append(
-                        ConversationTurn("tool_use", f"[tool: {name}]", name, args)
-                    )
+                    continue
+                raw = fn.get("arguments")
+                args = raw if isinstance(raw, dict) else None
+                if isinstance(raw, str) and raw.strip():
+                    args = base.json_dict(raw) or {"raw": raw}
+                report.tool(fn.get("name") or "tool", args)
         elif role == "tool":
-            tool_name = msg.get("tool_name")
-            transcript.append(
-                ConversationTurn("tool_result", text, tool_name, tool_output=text)
-            )
+            report.tool_result(text, msg.get("tool_name"))
         elif role == "user" and text.strip():
-            transcript.append(ConversationTurn("user", text))
-    return transcript, final_output
+            report.transcript.append(ConversationTurn("user", text))
+    return bool(report.transcript)
 
 
 def _remove_attempt_home(home: Path) -> None:

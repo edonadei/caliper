@@ -3,6 +3,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -15,13 +16,13 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import IO, TYPE_CHECKING, TypeVar
+from typing import IO, TYPE_CHECKING
 
 from caliper import cancel
 from caliper.harness.refusal import CliRefusal, ConfigSignal, RefusalKind, classify
 from caliper.schema.results import EffortSource, TokenUsage
 from caliper.schema.spec import McpServer, PlantedTurn
-from caliper.skills import SkillRef, frontmatter_name, install_skills
+from caliper.skills import SkillRef, install_skills
 from caliper.workdir import StepCancelled
 
 if TYPE_CHECKING:
@@ -29,9 +30,15 @@ if TYPE_CHECKING:
     from caliper.harness.history import PlantedSession, SessionFormat
     from caliper.harness.user_layer import StagedUserLayer
 
-_POST_KILL_DRAIN_TIMEOUT = 1
+_DRAIN_TIMEOUT = 1
 _REAL_POPEN = subprocess.Popen
-_Fact = TypeVar("_Fact")
+_UNSET = object()
+_REJECTED_OPT = re.compile(
+    r"error: (?:unknown option|unexpected argument|unrecognized arguments)|provided but not defined",
+    re.IGNORECASE,
+)
+_Env = dict[str, str]
+_IoBuf = bytes | bytearray | str | None
 CommandSpec = tuple[list[str], str | None, Callable[[], None] | None]
 
 
@@ -52,17 +59,6 @@ class ConversationTurn:
     tool_name: str | None = None
     tool_input: dict | None = None
     tool_output: str | None = None
-
-    @classmethod
-    def tool_use(
-        cls, name: str | None, args: dict | None = None, content: str | None = None
-    ) -> ConversationTurn:
-        text = f"[tool: {name}]" if content is None else content
-        return cls("tool_use", text, name, args)
-
-    @classmethod
-    def tool_result(cls, output: str) -> ConversationTurn:
-        return cls("tool_result", output, tool_output=output)
 
 
 @dataclass
@@ -110,8 +106,8 @@ class RunContext:
         self.forbidden_files = list(self.forbidden_files or ())
         names = {ref.name for ref in self.skill_refs}
         self.spec_skill_names = frozenset(self.spec_skill_names) | names
-        mcp = set(self.mcp_servers or ())
-        self.spec_mcp_names = frozenset(self.spec_mcp_names) | mcp
+        mcps = set(self.mcp_servers or ())
+        self.spec_mcp_names = frozenset(self.spec_mcp_names) | mcps
 
 
 @dataclass
@@ -121,10 +117,6 @@ class ProcessResult:
     returncode: int
     timed_out: bool
     cancelled: bool = False  # docs/adr/0018
-
-    @property
-    def error(self) -> str | None:
-        return "timeout" if self.timed_out else (self.stderr or None)
 
 
 @dataclass
@@ -139,20 +131,41 @@ class AgentReport:
     read_usage: Callable[[], TokenUsage | None] | None = None
     read_mcp_servers: Callable[[], Iterable[str] | None] | None = None
 
-    @staticmethod
-    def _opt(read: Callable[[], _Fact | None] | None) -> _Fact | None:
-        try:
-            return read() if read else None
-        except Exception:  # noqa: BLE001 - optional provenance must not fail attempt
-            return None
+    def say(self, text: str, *, final: bool = True) -> None:
+        self.transcript.append(ConversationTurn("assistant", text))
+        if final:
+            self.final_output = text
+
+    def tool(
+        self,
+        name: str | None,
+        args: object = None,
+        out: object = _UNSET,
+        text: str = "",
+    ) -> None:
+        inp = args if isinstance(args, dict) else None
+        msg = text or f"[tool: {name}]"
+        self.transcript.append(ConversationTurn("tool_use", msg, name, inp))
+        if out is not _UNSET:
+            self.tool_result(out)
+
+    def tool_result(self, output: object, tool_name: str | None = None) -> None:
+        out = output if isinstance(output, str) else ""
+        self.transcript.append(
+            ConversationTurn("tool_result", out, tool_name, tool_output=out)
+        )
 
     @property
     def usage(self) -> TokenUsage | None:
-        return self._opt(self.read_usage)
+        with contextlib.suppress(Exception):
+            return self.read_usage() if self.read_usage else None
+        return None
 
     @property
     def mcp_servers(self) -> Iterable[str] | None:
-        return self._opt(self.read_mcp_servers)
+        with contextlib.suppress(Exception):
+            return self.read_mcp_servers() if self.read_mcp_servers else None
+        return None
 
     @property
     def answer(self) -> str:
@@ -174,22 +187,20 @@ class PromptCall:
     stdin: str | None = None
     read: Callable[[ProcessResult], AgentReport] | None = None
     cleanup: Callable[[], None] | None = None
+    cli_errors_only: bool = False
 
 
 def last_assistant(transcript: list[ConversationTurn]) -> str:
-    for turn in reversed(transcript):
-        if turn.role == "assistant" and turn.content:
-            return turn.content
-    return ""
+    hits = (t.content for t in reversed(transcript) if t.role == "assistant")
+    return next((text for text in hits if text), "")
 
 
 def json_dict(raw: str | Path) -> dict | None:
-    try:
-        text = raw.read_text(encoding="utf-8") if isinstance(raw, Path) else raw
-        data = json.loads(text)
-    except (OSError, ValueError):
-        return None
-    return data if isinstance(data, dict) else None
+    with contextlib.suppress(OSError, ValueError):
+        text = raw.read_text("utf-8-sig") if isinstance(raw, Path) else raw
+        if isinstance(data := json.loads(text), dict):
+            return data
+    return None
 
 
 def write_private(path: Path, text: str) -> None:
@@ -199,27 +210,55 @@ def write_private(path: Path, text: str) -> None:
 
 
 def stream_events(stdout: str) -> Iterator[dict]:
-    for line in stdout.splitlines():
-        if (event := json_dict(line)) is not None:
-            yield event
+    return (ev for line in stdout.splitlines() if (ev := json_dict(line)) is not None)
 
 
-def _norm(
-    part: bytes | bytearray | str | None, drained: bytes | str | None = None
-) -> str:
-    out = drained or part or ""
+def env_dir(var: str, default: str) -> Path:
+    raw = os.environ.get(var, "").strip()
+    return Path(raw).expanduser() if raw else Path.home() / default
+
+
+def sum_usage(
+    rows: list[dict],
+    keys: tuple[str, str | tuple[str, ...]] = ("input_tokens", "output_tokens"),
+    cache: tuple[str | None, str | None] = ("cache_read_tokens", None),
+    cache_key: str | None = None,
+    *,
+    subtract_cached: bool = False,
+) -> TokenUsage | None:
+    def add(seq: list[dict], key: str | None) -> int | None:
+        vals = [row[key] for row in seq if key and row.get(key) is not None]
+        return sum(vals) if vals else None
+
+    okeys = (keys[1],) if isinstance(keys[1], str) else keys[1]
+    outs = [v for k in okeys if (v := add(rows, k)) is not None]
+    cs = (
+        [c for r in rows if isinstance(c := r.get(cache_key), dict)]
+        if cache_key
+        else rows
+    )
+    inp, out = add(rows, keys[0]), (sum(outs) if outs else None)
+    cr, cw = add(cs, cache[0]), add(cs, cache[1])
+    if subtract_cached and inp is not None:
+        inp -= cr or 0
+    if inp is out is cr is cw is None:
+        return None
+    return TokenUsage(
+        input_tokens=inp,
+        output_tokens=out,
+        cache_read_tokens=cr,
+        cache_creation_tokens=cw,
+    )
+
+
+def _norm(val: _IoBuf, alt: _IoBuf = None) -> str:
+    out = alt or val or ""
     if isinstance(out, (bytes, bytearray)):
-        out = out.decode("utf-8", errors="replace")
+        out = out.decode("utf-8", "replace")
     return out.replace("\r\n", "\n").replace("\r", "\n").strip()
 
 
-def _killed_result(interrupted: bool, stdout: str, stderr: str) -> ProcessResult:
-    if interrupted:
-        return ProcessResult("", "interrupted", -9, False, cancelled=True)
-    return ProcessResult(stdout, stderr, 124, True)
-
-
-def _run_probe(cmd: list[str], *, timeout: int, env: dict[str, str] | None = None):
+def _run_probe(cmd: list[str], *, timeout: int, env: _Env | None = None):
     with contextlib.suppress(OSError, subprocess.TimeoutExpired):
         return subprocess.run(
             cmd, capture_output=True, text=True, timeout=timeout, env=env
@@ -227,71 +266,61 @@ def _run_probe(cmd: list[str], *, timeout: int, env: dict[str, str] | None = Non
     return None
 
 
-def _communicate_windows(proc: subprocess.Popen, deadline: float) -> ProcessResult:
-    """Chunk-read Windows pipes so CancelSynchronousIo can release stuck readers."""
-    stopped = threading.Event()
-    bufs = (bytearray(), bytearray())
+def _communicate(proc: subprocess.Popen, deadline: float) -> ProcessResult:
+    """Wait with timeout/cancel; chunk-read pipes on Windows for CancelSynchronousIo."""
+    win = os.name == "nt" and isinstance(proc, _REAL_POPEN)
+    stopped, bufs = threading.Event(), (bytearray(), bytearray())
     readers: list[tuple[threading.Thread, IO[str]]] = []
 
-    def _drain(fd: int, out: bytearray) -> None:
+    def drain(fd: int, out: bytearray) -> None:
         with contextlib.suppress(OSError):
             while not stopped.is_set() and (chunk := os.read(fd, 8192)):
                 out.extend(chunk)
 
-    for stream, buf, label in (
-        (proc.stdout, bufs[0], "stdout"),
-        (proc.stderr, bufs[1], "stderr"),
-    ):
-        if stream is not None:
-            args, name = (stream.fileno(), buf), f"caliper-agent-{label}"
-            reader = threading.Thread(target=_drain, args=args, name=name, daemon=True)
-            reader.start()
-            readers.append((reader, stream))
-
-    def _join(until: float) -> bool:
+    def step(secs: float) -> tuple[bool, _IoBuf, _IoBuf]:
+        if not win:
+            try:
+                return True, *proc.communicate(timeout=secs)
+            except subprocess.TimeoutExpired as exc:
+                return False, exc.stdout, exc.stderr
+        until = time.monotonic() + secs
         with contextlib.suppress(subprocess.TimeoutExpired):
             proc.wait(timeout=max(0.0, until - time.monotonic()))
-            for reader, _ in readers:
-                reader.join(timeout=max(0.0, until - time.monotonic()))
-            return not any(reader.is_alive() for reader, _ in readers)
-        return False
+            for t, _ in readers:
+                t.join(timeout=max(0.0, until - time.monotonic()))
+            return not any(t.is_alive() for t, _ in readers), *bufs
+        return False, *bufs
 
+    pairs = zip((proc.stdout, proc.stderr), bufs, strict=True) if win else ()
+    for s, buf in pairs:
+        if s is not None:
+            t = threading.Thread(target=drain, args=(s.fileno(), buf), daemon=True)
+            t.start()
+            readers.append((t, s))
     while True:
-        wait = max(0.001, min(0.1, deadline - time.monotonic()))
-        if _join(time.monotonic() + wait):
-            out, err = _norm(bufs[0]), _norm(bufs[1])
-            return ProcessResult(
-                out, err, proc.returncode, False, cancel.was_killed(proc)
-            )
+        done, out, err = step(max(0.001, min(0.1, deadline - time.monotonic())))
+        if done:
+            killed = cancel.was_killed(proc)
+            return ProcessResult(_norm(out), _norm(err), proc.returncode, False, killed)
         interrupted = cancel.requested()
         if not interrupted and time.monotonic() < deadline:
             continue
         cancel.kill(proc)
-        if not _join(time.monotonic() + _POST_KILL_DRAIN_TIMEOUT):
+        drained, dout, derr = step(_DRAIN_TIMEOUT)
+        if not drained:
             stopped.set()
-            for reader, stream in readers:
-                if reader.is_alive():
-                    cancel.cancel_synchronous_io(reader)
-                stream.close()
-            for reader, _ in readers:
-                reader.join(timeout=1)
-        return _killed_result(interrupted, _norm(bufs[0]), _norm(bufs[1]))
-
-
-def _stage_prompt(text: str, cwd: str | None) -> IO[bytes]:
-    staged = None
-    try:
-        staged = tempfile.TemporaryFile(dir=cwd)  # noqa: SIM115 - caller owns it
-        staged.write(text.encode("utf-8"))
-        staged.flush()
-        staged.seek(0)
-        return staged
-    except BaseException as exc:
-        if staged is not None:
-            staged.close()
-        if isinstance(exc, OSError) and cwd is not None:
-            return _stage_prompt(text, None)
-        raise
+            for t, s in readers:
+                if t.is_alive():
+                    cancel.cancel_synchronous_io(t)
+                s.close()
+            for t, _ in readers:
+                t.join(timeout=1)
+            for pipe in () if win else (proc.stdout, proc.stderr):
+                if pipe:
+                    pipe.close()
+        if interrupted:
+            return ProcessResult("", "interrupted", -9, False, cancelled=True)
+        return ProcessResult(_norm(out, dout), _norm(err, derr), 124, True)
 
 
 class HarnessBackend(ABC):
@@ -308,6 +337,8 @@ class HarnessBackend(ABC):
     @property
     @abstractmethod
     def name(self) -> str: ...
+    @abstractmethod
+    def run(self, ctx: RunContext) -> AttemptResult: ...
 
     @property
     def model(self) -> str | None:
@@ -320,9 +351,6 @@ class HarnessBackend(ABC):
     @property
     def supports_history(self) -> bool:
         return False
-
-    @abstractmethod
-    def run(self, ctx: RunContext) -> AttemptResult: ...
 
     def run_prompt(
         self, prompt: str, *, model: str | None = None, cwd: str, timeout: int = 60
@@ -346,9 +374,13 @@ class CliHarness(HarnessBackend):
     salvages_raw_stdout: bool = True
     cli_config: CliConfig | None = None
     user_rules: tuple[str, ...] = ()
-    user_settings_file: str | None = None
     user_settings_files: tuple[str, ...] = ()
     recursive_user_skills: bool = True
+    skill_name_from_dir: bool = False
+    bundled_manifest: str | None = None
+    skills_subdir: str = "skills"
+    extra_skill_dirs: tuple[str, ...] = ()
+    seed_names: tuple[str, ...] = ()
     synced_skill_prefix: str | None = None
     config_home_env: str | None = None  # docs/adr/0038
     config_home: str
@@ -358,12 +390,13 @@ class CliHarness(HarnessBackend):
     cli_unavailable_message: str | None = None
     cli_version_timeout: int = 10
     env_passthrough: tuple[str, ...] = ("LANG", "LC_ALL", "TERM", "TMPDIR")
-    _REJECTED_OPTION_MARKERS = (
-        "error: unknown option",
-        "error: unexpected argument",
-        "error: unrecognized arguments",
-        "provided but not defined",
-    )
+    env_extra: tuple[tuple[str, str], ...] = ()
+    login_args: tuple[str, ...] = ()
+    model_error: tuple[str, str, str] | None = None
+    effort_setting: tuple[str, str] | None = None
+    stderr_mode: str = "always"
+    session_format: SessionFormat | None = None
+    config_signals: tuple[ConfigSignal, ...] = ()
 
     def __init__(self, model: str | None = None, effort: str | None = None) -> None:
         self._model, self._effort = model, effort
@@ -373,17 +406,17 @@ class CliHarness(HarnessBackend):
         self._ensure_ready(ctx)
         with self._attempt_scope(ctx):
             staged = self.stage_home(ctx)
+            home, fmt = self.attempt_config_home(ctx), self.session_format
             planted = None
-            if ctx.history and self.session_format is not None:
-                home = self.attempt_config_home(ctx)
-                planted = self.session_format.plant(ctx, home, self.skills_root(ctx))
+            if ctx.history and fmt:
+                planted = fmt.plant(ctx, home, self.skills_root(ctx))
             cmd, stdin, cleanup = self._command(ctx, planted)
             env = self._environment(ctx)
             try:
                 if ctx.mcp_servers:
-                    from caliper.harness.mcp import preflight_stdio_servers
+                    from caliper.harness import mcp
 
-                    preflight_stdio_servers(
+                    mcp.preflight_stdio_servers(
                         ctx.mcp_servers,
                         env=env,
                         cwd=ctx.workdir,
@@ -401,32 +434,34 @@ class CliHarness(HarnessBackend):
             if proc.timed_out:
                 proc = self._recover_timed_out(proc, ctx, env)
             report = self._read(proc, ctx)
-            transcript, final_output = report.transcript, report.answer
             refusal = None if proc.timed_out else self._refusal(proc, report)
             if refusal and refusal.kind is RefusalKind.CONFIG:
                 raise self._configuration_error(refusal.message, refusal)
-            parsed = bool(transcript)
+            parsed = bool(report.transcript)
             if not parsed and proc.stdout and self.salvages_raw_stdout:
-                transcript = [ConversationTurn("assistant", proc.stdout)]
-                final_output = proc.stdout
-            effort: str | None = None
-            effort_source: EffortSource | None = None
-            if effort := report.resolved_effort:
-                effort_source = "reported"
-            elif effort := self._effort:
-                effort_source = "named"
-            elif ctx.user_customizations and (effort := self.configured_effort(ctx)):
-                effort_source = "config"
+                report.say(proc.stdout)
+            effort = report.resolved_effort or self._effort
+            src: EffortSource | None = "reported" if report.resolved_effort else None
+            if not src and self._effort:
+                src = "named"
+            if not effort and ctx.user_customizations and self.effort_setting:
+                cfg = json_dict(home / self.effort_setting[0]) or {}
+                if isinstance(val := cfg.get(self.effort_setting[1]), str) and val:
+                    effort, src = val, "config"
+            err = "timeout" if proc.timed_out else (proc.stderr or None)
+            if not proc.timed_out and self.stderr_mode != "always":
+                ok = self.stderr_mode == "nonzero" or not report.answer
+                err = (proc.stderr or None) if proc.returncode and ok else None
             return AttemptResult(
-                transcript,
-                final_output,
+                report.transcript,
+                report.answer,
                 proc.returncode,
                 duration,
-                error=self._error_field(proc, final_output),
+                error=err,
                 timed_out=proc.timed_out,
                 resolved_model=report.resolved_model or ctx.model,
                 effort=effort,
-                effort_source=effort_source,
+                effort_source=src,
                 usage=report.usage,
                 cancelled=proc.cancelled,
                 salvaged=not parsed,
@@ -451,8 +486,7 @@ class CliHarness(HarnessBackend):
             except HarnessConfigurationError as exc:
                 return PromptResult("", req, str(exc))
             try:
-                start = time.monotonic()
-                env = self._prompt_environment()
+                start, env = time.monotonic(), self._prompt_environment()
                 proc = self._execute(
                     call.argv, env=env, cwd=cwd, timeout=timeout, stdin=call.stdin
                 )
@@ -463,7 +497,9 @@ class CliHarness(HarnessBackend):
                 if proc.cancelled:
                     raise StepCancelled("judge")
                 report = (call.read or self._read_prompt)(proc)
-                cli_text = self._prompt_cli_text(proc, report)
+                cli_text = self._cli_text(proc, report)
+                if call.cli_errors_only:
+                    cli_text = "\n".join(report.cli_errors)
                 resolved = report.resolved_model or req
                 if refusal := self._refusal(proc, report, cli_text):
                     if refusal.kind is RefusalKind.CONFIG:
@@ -475,10 +511,10 @@ class CliHarness(HarnessBackend):
                         err = f"The {self.name} judge was rate limited: {err}"
                     return PromptResult("", resolved, err, refusal, secs)
                 if proc.returncode != 0:
-                    suffix = f": {cli_text[:200]}" if cli_text else ""
-                    fallback = f"{self.name} judge exited {proc.returncode}{suffix}"
-                    detail = next(iter(report.cli_errors), fallback)
-                    return PromptResult("", resolved, detail, seconds=secs)
+                    sfx = f": {cli_text[:200]}" if cli_text else ""
+                    fb = f"{self.name} judge exited {proc.returncode}{sfx}"
+                    err = next(iter(report.cli_errors), fb)
+                    return PromptResult("", resolved, err, seconds=secs)
                 return PromptResult(report.answer, resolved, seconds=secs)
             finally:
                 if call.cleanup:
@@ -488,7 +524,7 @@ class CliHarness(HarnessBackend):
         last = calls[-1]
         if last.refusal is not None and cancel.requested():
             raise StepCancelled("judge")
-        spawned = [call.seconds for call in calls if call.seconds is not None]
+        spawned = [c.seconds for c in calls if c.seconds is not None]
         return replace(last, seconds=sum(spawned) if spawned else None)
 
     def stage_home(self, ctx: RunContext) -> StagedUserLayer:
@@ -510,22 +546,11 @@ class CliHarness(HarnessBackend):
         return staged
 
     @property
-    def session_format(self) -> SessionFormat | None:
-        return None
-
-    @property
     def supports_history(self) -> bool:
         return self.session_format is not None
 
-    @property
-    def config_signals(self) -> tuple[ConfigSignal, ...]:
-        return ()
-
-    def configured_effort(self, ctx: RunContext) -> str | None:
-        return None
-
     def seed_files(self, ctx: RunContext) -> list[Path]:
-        return []
+        return [self.attempt_config_home(ctx) / n for n in self.seed_names]
 
     def _attempt_scope(self, ctx: RunContext) -> contextlib.AbstractContextManager:
         return contextlib.nullcontext()
@@ -533,57 +558,55 @@ class CliHarness(HarnessBackend):
     def _prepare(self, ctx: RunContext) -> None: ...
 
     def skills_root(self, ctx: RunContext) -> Path:
-        return self.attempt_config_home(ctx) / "skills"
+        return self.attempt_config_home(ctx) / self.skills_subdir
 
     def attempt_config_home(self, ctx: RunContext) -> Path:
         return Path(ctx.isolated_home) / self.config_home
 
     def user_config_home(self) -> Path:
-        return self.selected_config_home() or self._default_config_home()
+        return self.selected_config_home() or Path.home() / self.config_home
 
     def selected_config_home(self) -> Path | None:
-        if not self.config_home_env:
-            return None
-        raw = os.environ.get(self.config_home_env, "").strip()
+        raw = os.environ.get(self.config_home_env or "", "").strip()
         return Path(raw).expanduser() if raw else None
 
-    def _default_config_home(self) -> Path:
-        return Path.home() / self.config_home
-
     def user_path(self, isolated: Path, ctx: RunContext) -> Path:
-        try:
-            rel = isolated.relative_to(self.attempt_config_home(ctx))
-            return self.user_config_home() / rel
-        except ValueError:
-            return Path.home() / isolated.relative_to(ctx.isolated_home)
+        home = self.attempt_config_home(ctx)
+        with contextlib.suppress(ValueError):
+            return self.user_config_home() / isolated.relative_to(home)
+        return Path.home() / isolated.relative_to(ctx.isolated_home)
 
     def user_skill_sources(self, ctx: RunContext) -> list[Path]:
-        return [self.user_path(self.skills_root(ctx), ctx)]
+        root = self.user_path(self.skills_root(ctx), ctx)
+        return [root, *(self.user_config_home() / d for d in self.extra_skill_dirs)]
 
     def stage_plugins(self, ctx: RunContext) -> tuple[list[str], dict[str, str]]:
         return [], {}
-
-    def user_skill_name(self, path: Path) -> str | None:
-        return frontmatter_name(path.read_text())
-
-    def bundled_skill_names(self, source: Path) -> set[str]:
-        return set()
 
     @abstractmethod
     def _command(
         self, ctx: RunContext, planted: PlantedSession | None
     ) -> CommandSpec: ...
-
-    @abstractmethod
-    def _environment(self, ctx: RunContext) -> dict[str, str]: ...
-
     @abstractmethod
     def _read(self, proc: ProcessResult, ctx: RunContext) -> AgentReport: ...
 
+    def _environment(self, ctx: RunContext) -> _Env:
+        return self._isolated_env(ctx)
+
+    def _path_prefixes(self) -> list[str]:
+        return []
+
     def _recover_timed_out(
-        self, proc: ProcessResult, ctx: RunContext, env: dict[str, str]
+        self, proc: ProcessResult, ctx: RunContext, env: _Env
     ) -> ProcessResult:
         return proc
+
+    def _model_flags(self, model: str | None, flag: str = "--effort") -> list[str]:
+        out = ["--model", model] if model else []
+        return [*out, flag, self._effort] if self._effort else out
+
+    def _cli_error(self, head: str, detail: str, hint: str) -> str:
+        return f"{head}\n\nCaliper ran {{cli}}, which returned:\n  {detail.strip()}\n\n{hint}"
 
     def _refusal(
         self, proc: ProcessResult, report: AgentReport, cli_text: str | None = None
@@ -591,18 +614,23 @@ class CliHarness(HarnessBackend):
         def diag(txt: str) -> str | None:
             if hit := self._diagnose(proc, report, txt):
                 return hit
+            if self.model_error:
+                pat, head, hint = self.model_error
+                if match := re.search(pat, txt, re.IGNORECASE | re.MULTILINE):
+                    return self._cli_error(head, match[0], hint)
             if proc.returncode == 0:
                 return None
-            for raw in txt.splitlines():
-                if any(m in raw.lower() for m in self._REJECTED_OPTION_MARKERS):
-                    var = self.cli_path_env_var
-                    alt = f", or set {var} to a newer one" if var else ""
-                    return (
-                        f"The {self.name} CLI does not accept an option Caliper passed.\n\n"
-                        f"Caliper ran {{cli}}, which returned:\n  {raw.strip()}\n\n"
-                        f"Update the CLI{alt}, then rerun caliper."
-                    )
-            return None
+            bad = next(
+                (ln for ln in txt.splitlines() if _REJECTED_OPT.search(ln)), None
+            )
+            if not bad:
+                return None
+            var = self.cli_path_env_var
+            alt = f", or set {var} to a newer one" if var else ""
+            head = f"The {self.name} CLI does not accept an option Caliper passed."
+            return self._cli_error(
+                head, bad, f"Update the CLI{alt}, then rerun caliper."
+            )
 
         text = self._cli_text(proc, report) if cli_text is None else cli_text
         return classify(text, self.config_signals, diagnose=diag)
@@ -632,26 +660,23 @@ class CliHarness(HarnessBackend):
         if proc.returncode != 0 or not last_assistant(report.transcript):
             parts.append(proc.stderr)
         if not report.transcript:
-            parts.extend(
-                line for line in proc.stdout.splitlines() if json_dict(line) is None
-            )
+            parts.extend(ln for ln in proc.stdout.splitlines() if json_dict(ln) is None)
         return "\n".join(part.strip() for part in parts if part and part.strip())
-
-    def _error_field(self, proc: ProcessResult, final_output: str) -> str | None:
-        return proc.error
 
     def _prompt_command(self, prompt: str, model: str | None) -> PromptCall:
         raise NotImplementedError(f"{self.name} does not implement _prompt_command")
 
-    def _prompt_environment(self) -> dict[str, str]:
-        return dict(os.environ)
+    def _prompt_environment(self) -> _Env:
+        return {**os.environ, **dict(self.env_extra)}
 
     def _read_prompt(self, proc: ProcessResult) -> AgentReport:
         answer = proc.stdout.strip() if proc.returncode == 0 else ""
         return AgentReport([ConversationTurn("assistant", answer)] if answer else [])
 
-    def _prompt_cli_text(self, proc: ProcessResult, report: AgentReport) -> str:
-        return self._cli_text(proc, report)
+    def login_command(self) -> list[str] | None:
+        if not self.login_args:
+            return None
+        return [self.spawned_cli() or self.cli_name or self.name, *self.login_args]
 
     def cli_candidates(self) -> tuple[Path, ...]:
         return ()
@@ -663,6 +688,11 @@ class CliHarness(HarnessBackend):
         if self.cli_name and (on_path := shutil.which(self.cli_name)):
             return on_path
         return next((str(p) for p in self.cli_candidates() if p.exists()), None)
+
+    def _cli(self, *, required: bool = False) -> str:
+        if (cli := self.cli_path()) or not required:
+            return cli or self.cli_name or self.name
+        raise HarnessConfigurationError(f"{self.cli_name or self.name} CLI not found")
 
     def spawned_cli(self, *, prompt: bool = False) -> str | None:
         if (path := self._spawn_path(prompt=prompt)) is not None and self.cli_name:
@@ -685,13 +715,13 @@ class CliHarness(HarnessBackend):
         return self.cli_name is not None and self.spawned_cli(prompt=True) is None
 
     def _ensure_ready(self, ctx: RunContext) -> None:
-        if (selected := self.selected_config_home()) and not selected.is_dir():
+        if (sel := self.selected_config_home()) and not sel.is_dir():
+            var = self.config_home_env
             raise HarnessConfigurationError(
-                f"{self.config_home_env} is set to {selected}, which is not a "
-                f"directory.\n\ncaliper reads {self.name}'s login and config from "
-                f"there, as {self.name} itself does. Point {self.config_home_env} "
-                f"at your {self.name} config home, or unset it to use the default, "
-                "then rerun caliper."
+                f"{var} is set to {sel}, which is not a directory.\n\n"
+                f"caliper reads {self.name}'s login and config from there, as {self.name} "
+                f"itself does. Point {var} at your {self.name} config home, or unset it "
+                "to use the default, then rerun caliper."
             )
         if not (msg := self.cli_unavailable_message):
             return
@@ -701,18 +731,14 @@ class CliHarness(HarnessBackend):
         if not probe or probe.returncode != 0:
             raise HarnessConfigurationError(f"{msg}\n\nCaliper ran {cli}.")
 
-    def _isolated_env(
-        self,
-        ctx: RunContext,
-        *,
-        extra: dict[str, str] | None = None,
-        path_prefixes: list[str] | None = None,
-    ) -> dict[str, str]:
-        prefixes = list(dict.fromkeys([*ctx.extra_path, *(path_prefixes or ())]))
-        raw_path = os.environ.get("PATH", "").split(os.pathsep)
-        rest = [part for part in raw_path if part and part not in prefixes]
-        path_val = os.pathsep.join(prefixes + rest)
-        env = {"HOME": ctx.isolated_home, "PATH": path_val, **(extra or {})}
+    def _isolated_env(self, ctx: RunContext, *, extra: _Env | None = None) -> _Env:
+        pfx = list(dict.fromkeys([*ctx.extra_path, *self._path_prefixes()]))
+        raw = os.environ.get("PATH", "").split(os.pathsep)
+        rest = [p for p in raw if p and p not in pfx]
+        env = {"HOME": ctx.isolated_home, "PATH": os.pathsep.join(pfx + rest)}
+        env.update(self.env_extra)
+        if extra:
+            env.update(extra)
         if self.config_home_env and self.exports_config_home:
             env.setdefault(self.config_home_env, str(self.attempt_config_home(ctx)))
         if sys.platform == "win32":  # #112
@@ -724,69 +750,53 @@ class CliHarness(HarnessBackend):
         self,
         cmd: list[str],
         *,
-        env: dict[str, str],
+        env: _Env,
         cwd: str,
         timeout: int,
-        stdin: str | None,
+        stdin: str | None = None,
     ) -> ProcessResult:
         tag = uuid.uuid4().hex
-        prompt_file = None
         try:
-            prompt_file = _stage_prompt(stdin, cwd) if stdin is not None else None
-            popen = subprocess.Popen(
-                cmd,
-                stdin=prompt_file or subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                encoding="utf-8",
-                text=True,
-                env={**env, cancel.PROCESS_TAG: tag},
-                cwd=cwd,
-                start_new_session=True,
-            )
-            with popen as proc, cancel.track(proc, process_tag=tag):
-                deadline = time.monotonic() + timeout
-                if os.name == "nt" and isinstance(proc, _REAL_POPEN):
-                    return _communicate_windows(proc, deadline)
-                while True:
-                    try:
-                        wait = max(0.001, min(0.1, deadline - time.monotonic()))
-                        out, err = proc.communicate(timeout=wait)
-                        out_s, err_s = _norm(out), _norm(err)
-                        return ProcessResult(
-                            out_s,
-                            err_s,
-                            proc.returncode,
-                            False,
-                            cancel.was_killed(proc),
-                        )
-                    except subprocess.TimeoutExpired as exc:
-                        interrupted = cancel.requested()
-                        if not interrupted and time.monotonic() < deadline:
-                            continue
-                        cancel.kill(proc)
+            with contextlib.ExitStack() as stack:
+                stdin_io: IO[bytes] | int = subprocess.DEVNULL
+                if stdin is not None:
+                    for tmp_dir in (cwd, None):
                         try:
-                            out, err = proc.communicate(
-                                timeout=_POST_KILL_DRAIN_TIMEOUT
+                            pf = stack.enter_context(
+                                tempfile.TemporaryFile(dir=tmp_dir)
                             )
-                        except subprocess.TimeoutExpired as drain:
-                            out, err = drain.stdout, drain.stderr
-                            for pipe in (proc.stdout, proc.stderr):
-                                if pipe:
-                                    pipe.close()
-                        out_s, err_s = _norm(exc.stdout, out), _norm(exc.stderr, err)
-                        return _killed_result(interrupted, out_s, err_s)
+                            pf.write(stdin.encode("utf-8"))
+                            pf.flush()
+                            pf.seek(0)
+                            stdin_io = pf
+                            break
+                        except OSError:
+                            if tmp_dir is None:
+                                raise
+                pipe = subprocess.PIPE
+                proc = stack.enter_context(
+                    subprocess.Popen(
+                        cmd,
+                        stdin=stdin_io,
+                        stdout=pipe,
+                        stderr=pipe,
+                        encoding="utf-8",
+                        text=True,
+                        env={**env, cancel.PROCESS_TAG: tag},
+                        cwd=cwd,
+                        start_new_session=True,
+                    )
+                )
+                stack.enter_context(cancel.track(proc, process_tag=tag))
+                return _communicate(proc, time.monotonic() + timeout)
         except OSError as exc:
             return ProcessResult("", f"{self.name} CLI failed: {exc}", 1, False)
-        finally:
-            if prompt_file:
-                prompt_file.close()
 
     def _capture_output(self, cmd: list[str], *, timeout: int) -> str | None:
         res = _run_probe(cmd, timeout=timeout)
         return (res.stdout.strip() or None) if res and res.returncode == 0 else None
 
     @staticmethod
-    def _passthrough(env: dict[str, str], keys: tuple[str, ...]) -> dict[str, str]:
+    def _passthrough(env: _Env, keys: tuple[str, ...]) -> _Env:
         env.update((key, os.environ[key]) for key in keys if key in os.environ)
         return env

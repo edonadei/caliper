@@ -19,7 +19,7 @@ if sys.version_info >= (3, 11):
 else:
     import tomli as tomllib
 
-from caliper.harness.base import HarnessConfigurationError
+from caliper.harness.base import HarnessConfigurationError, write_private
 from caliper.harness.mcp import ResolvedMcpServer, merge_user_servers, resolve_servers
 
 if TYPE_CHECKING:
@@ -34,42 +34,33 @@ class Codec:
     error: type[Exception]
 
 
-def _loads_json(text: str) -> object:
-    return json.loads(text) if text.strip() else {}
-
-
 def _loads_jsonc(text: str) -> object:
     if not (text := text.removeprefix("\ufeff")):
         return {}
     for pat in (r"//[^\n]*|/\*.*?\*/", r",(?=\s*[}\]])"):
+        rx = r'"(?:\\.|[^"\\])*"|' + pat
         text = re.sub(
-            r'"(?:\\.|[^"\\])*"|' + pat,
-            lambda m: m[0] if m[0].startswith('"') else "",
-            text,
-            flags=re.DOTALL,
+            rx, lambda m: m[0] if m[0].startswith('"') else "", text, flags=re.DOTALL
         )
     return json.loads(text)
 
 
-_DUMP_JSON = partial(json.dumps, indent=2)
+_DJ = partial(json.dumps, indent=2)
+_DY = partial(yaml.safe_dump, sort_keys=False)
+_JE = json.JSONDecodeError
 TOML = Codec("TOML", tomllib.loads, tomli_w.dumps, tomllib.TOMLDecodeError)
-JSON = Codec("JSON", _loads_json, _DUMP_JSON, json.JSONDecodeError)
-JSONC = Codec("JSONC", _loads_jsonc, _DUMP_JSON, json.JSONDecodeError)
-YAML = Codec(
-    "YAML", yaml.safe_load, partial(yaml.safe_dump, sort_keys=False), yaml.YAMLError
-)
+JSON = Codec("JSON", lambda s: json.loads(s) if s.strip() else {}, _DJ, _JE)
+JSONC = Codec("JSONC", _loads_jsonc, _DJ, _JE)
+YAML = Codec("YAML", yaml.safe_load, _DY, yaml.YAMLError)
 
 
 def _deep_merge(earlier: dict, later: dict) -> dict:
-    merged = dict(earlier)
+    out = dict(earlier)
     for k, v in later.items():
-        prev = merged.get(k)
-        merged[k] = (
-            _deep_merge(prev, v)
-            if isinstance(prev, dict) and isinstance(v, dict)
-            else v
-        )
-    return merged
+        prev = out.get(k)
+        both = isinstance(prev, dict) and isinstance(v, dict)
+        out[k] = _deep_merge(prev, v) if both else v
+    return out
 
 
 @dataclass(frozen=True)
@@ -93,32 +84,27 @@ class CliConfig:
 
     def write(self, ctx: RunContext, home: Path, *, backend: str, real: Path) -> None:
         """Write the 0600 attempt config copy into ``home`` (docs/adr/0009)."""
-        declared = {
-            n: self.entry(s) for n, s in resolve_servers(ctx.mcp_servers).items()
-        }
+        resolved = resolve_servers(ctx.mcp_servers)
+        declared = {n: self.entry(s) for n, s in resolved.items()}
         pinned, sources = self.pinned(), self.sources(real)
         if not (sources or declared or pinned):
             return
-        config: dict = {}
+        cfg: dict = {}
         for src in sources:
-            config = _deep_merge(config, self.normalize(self._read_file(src, backend)))
-        servers = merge_user_servers(config.get(self.servers_key), declared, ctx)
-        if not ctx.user_customizations:
-            config = {k: v for k, v in config.items() if k in self.connection_keys}
-        config = {k: v for k, v in config.items() if k not in self.dropped_keys}
+            cfg = _deep_merge(cfg, self.normalize(self._read_file(src, backend)))
+        servers = merge_user_servers(cfg.get(self.servers_key), declared, ctx)
+        keep = cfg.keys() if ctx.user_customizations else self.connection_keys
+        cfg = {k: v for k, v in cfg.items() if k in keep and k not in self.dropped_keys}
         if pinned:
-            config = _deep_merge(config, pinned)
-        config.pop(self.servers_key, None)
+            cfg = _deep_merge(cfg, pinned)
+        cfg.pop(self.servers_key, None)
         if servers:
-            config[self.servers_key] = servers
-        target = home / self.path
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(self.codec.dumps(config), encoding="utf-8")
-        target.chmod(0o600)
+            cfg[self.servers_key] = servers
+        write_private(home / self.path, self.codec.dumps(cfg))
 
     def _read_file(self, path: Path, backend: str | None = None) -> dict:
         try:
-            loaded = self.codec.loads(path.read_text(encoding="utf-8"))
+            loaded = self.codec.loads(path.read_text("utf-8"))
         except self.codec.error as exc:
             if backend is None:
                 raise
@@ -130,9 +116,8 @@ class CliConfig:
         return loaded if isinstance(loaded, dict) else {}
 
     def read(self, home: Path) -> dict:
-        target = home / self.path
-        return self._read_file(target) if target.exists() else {}
+        return self._read_file(p) if (p := home / self.path).exists() else {}
 
     def servers(self, home: Path) -> set[str]:
-        servers = self.read(home).get(self.servers_key)
-        return set(servers) if isinstance(servers, dict) else set()
+        s = self.read(home).get(self.servers_key)
+        return set(s) if isinstance(s, dict) else set()
