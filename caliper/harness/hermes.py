@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import contextlib
 import json
-import math
 import os
 import re
 import shutil
@@ -294,18 +293,11 @@ def _normalize_mcp_name(name: str, prefixes: list[tuple[str, str]]) -> str:
     return name
 
 
-def _epoch(msg: dict) -> float | None:
-    ts = msg.get("timestamp")
-    if isinstance(ts, (int, float)) and not isinstance(ts, bool) and math.isfinite(ts):
-        return float(ts)
-    return None
-
-
 def _read_turns(
     record: dict, report: base.AgentReport, servers: Iterable[str] = ()
 ) -> bool:
     prefixes = _mcp_name_prefixes(servers)
-    # Gate on modern incremental persistence; legacy exports batch-flush timestamps.
+    # Gate on incremental persistence; legacy exports batch-flush (docs/adr/0050).
     timings_available = (
         isinstance(timings := record.get("timings"), dict)
         and timings.get("available") is True
@@ -343,11 +335,11 @@ def _read_turns(
             if (
                 timings_available
                 and round_turns
-                and (end_ts := _epoch(msg)) is not None
+                and (end_ts := base.finite_number(msg.get("timestamp"))) is not None
             ):
                 round_ends.append(end_ts)
             continue
-        if timings_available:
+        if timings_available and role in ("assistant", "user"):
             close_round()
         if role == "assistant":
             if text.strip():
@@ -370,7 +362,7 @@ def _read_turns(
             if turns:
                 seen_tool = True
                 if timings_available:
-                    round_start = _epoch(msg)
+                    round_start = base.finite_number(msg.get("timestamp"))
                     round_turns.extend(turns)
         elif role == "user" and text.strip():
             report.transcript.append(ConversationTurn("user", text))
@@ -378,7 +370,7 @@ def _read_turns(
         close_round()
         if intervals:
             report.read_tool_seconds = partial(base.merge_intervals, intervals)
-        elif not seen_tool and bool(report.transcript):
+        elif not seen_tool and any(t.role != "user" for t in report.transcript):
             report.read_tool_seconds = lambda: 0.0
     return bool(report.transcript)
 

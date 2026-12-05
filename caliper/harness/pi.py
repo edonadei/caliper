@@ -217,13 +217,14 @@ class PiHarness(CliHarness):
             else ((None, ev) for ev in stream_events(proc.stdout))
         )
         for ts, ev in events:
+            ts_f = base.finite_number(ts)
             etype = ev.get("type")
             is_top = not ev.get("parentToolCallId")
             if etype == "tool_execution_start":
                 raw_tool = ev.get("toolName")
                 turn = report.tool(norm_tool(raw_tool) or raw_tool, ev.get("args"))
                 if isinstance(cid := ev.get("toolCallId"), str) and cid:
-                    pending[cid] = (ts, turn, is_top)
+                    pending.setdefault(cid, (ts_f, turn, is_top))
                 if is_top:
                     seen_top_tool = True
             elif etype == "tool_execution_end":
@@ -232,11 +233,9 @@ class PiHarness(CliHarness):
                     _flatten_text(res.get("content")) if isinstance(res, dict) else res
                 )
                 report.tool_result(out, norm_tool(ev.get("toolName")))
-                dur_ms = ev.get("durationMs")
+                dur_ms = base.finite_number(ev.get("durationMs"))
                 native_s = (
-                    base.valid_seconds(dur_ms / 1000.0)
-                    if isinstance(dur_ms, (int, float)) and not isinstance(dur_ms, bool)
-                    else None
+                    base.valid_seconds(dur_ms / 1000.0) if dur_ms is not None else None
                 )
                 cid = ev.get("toolCallId")
                 entry = pending.pop(cid, None) if isinstance(cid, str) else None
@@ -246,16 +245,24 @@ class PiHarness(CliHarness):
                     start_ts, turn, started_top = entry
                     entry_top = started_top and is_top
                     live_s = (
-                        base.valid_seconds(ts - start_ts)
-                        if start_ts is not None and ts is not None and ts >= start_ts
+                        base.valid_seconds(ts_f - start_ts)
+                        if start_ts is not None
+                        and ts_f is not None
+                        and ts_f >= start_ts
                         else None
                     )
                     turn.duration_seconds = native_s if native_s is not None else live_s
                 elif is_top:
                     seen_top_tool = True
                 if entry_top:
-                    if start_ts is not None and ts is not None and ts >= start_ts:
-                        live_intervals.append((start_ts, ts))
+                    if (
+                        native_s is not None
+                        and ts_f is not None
+                        and (start_ts is None or ts_f <= start_ts)
+                    ):
+                        live_intervals.append((ts_f - native_s, ts_f))
+                    elif start_ts is not None and ts_f is not None and ts_f >= start_ts:
+                        live_intervals.append((start_ts, ts_f))
                     if native_s is not None:
                         native_top_durations.append(native_s)
             elif etype == "message_end" and isinstance(msg := ev.get("message"), dict):
@@ -272,14 +279,15 @@ class PiHarness(CliHarness):
                     report.cli_errors.append(err.split("; stack=", 1)[0].strip())
                 if text := _flatten_text(msg.get("content")):
                     report.say(text)
-        if proc.timed_out and proc.end_monotonic is not None:
+        if (
+            proc.timed_out
+            and (end := base.finite_number(proc.end_monotonic)) is not None
+        ):
             for start_ts, turn, entry_top in pending.values():
-                if start_ts is not None and proc.end_monotonic >= start_ts:
-                    turn.duration_seconds = base.valid_seconds(
-                        proc.end_monotonic - start_ts
-                    )
+                if start_ts is not None and end >= start_ts:
+                    turn.duration_seconds = base.valid_seconds(end - start_ts)
                     if entry_top:
-                        live_intervals.append((start_ts, proc.end_monotonic))
+                        live_intervals.append((start_ts, end))
         if live_intervals:
             report.read_tool_seconds = partial(base.merge_intervals, live_intervals)
         elif native_top_durations:

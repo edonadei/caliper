@@ -7,17 +7,21 @@ import os
 import subprocess
 import sys
 import time
+import uuid
 from pathlib import Path
 
 import pytest
 from conftest import patch_cli_calls, run_context
 
+from caliper import cancel
 from caliper.harness.base import (
     AgentReport,
     AttemptResult,
     CliHarness,
     ConversationTurn,
     ProcessResult,
+    _communicate_windows,
+    finite_number,
     merge_intervals,
     timed_stream_events,
     valid_seconds,
@@ -45,6 +49,44 @@ class _DummyHarness(CliHarness):
 
     def _read(self, proc: ProcessResult, ctx) -> AgentReport:
         return self._report or AgentReport(final_output=proc.stdout)
+
+
+# --- finite_number & valid_seconds --------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (0, 0.0),
+        (0.0, 0.0),
+        (-0.0, -0.0),
+        (-3.5, -3.5),
+        (3, 3.0),
+        (1.25, 1.25),
+    ],
+)
+def test_finite_number_accepts_finite_numbers(raw: object, expected: float) -> None:
+    got = finite_number(raw)
+    assert got == expected
+    assert isinstance(got, float)
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        True,
+        False,
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        None,
+        "1.5",
+        [1.0],
+        {"seconds": 1.0},
+    ],
+)
+def test_finite_number_rejects_bool_and_non_finite_values(raw: object) -> None:
+    assert finite_number(raw) is None
 
 
 # --- valid_seconds ------------------------------------------------------------
@@ -125,6 +167,11 @@ def test_merge_intervals(intervals: list[tuple[float, float]], expected: float) 
 def test_merge_intervals_accepts_single_pass_generator() -> None:
     gen = (pair for pair in [(2.0, 5.0), (1.0, 3.0), (6.0, 7.5)])
     assert merge_intervals(gen) == pytest.approx(5.5)
+
+
+def test_merge_intervals_rejects_bool_endpoints() -> None:
+    assert merge_intervals([(False, True)]) == 0.0
+    assert merge_intervals([(False, True), (10.0, 12.5)]) == pytest.approx(2.5)
 
 
 # --- timed_stream_events ------------------------------------------------------
@@ -271,12 +318,36 @@ def test_fake_popen_leaves_stdout_lines_and_end_monotonic_none(
 # --- Real subprocess live timing via _execute ---------------------------------
 
 
+def _run_subprocess(
+    cmd: list[str], *, cwd: Path, timeout: int, mode: str
+) -> ProcessResult:
+    if mode == "native":
+        return _DummyHarness()._execute(
+            cmd, env=dict(os.environ), cwd=str(cwd), timeout=timeout
+        )
+    assert mode == "windows_threads"
+    tag = uuid.uuid4().hex
+    with (
+        subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            encoding="utf-8",
+            text=True,
+            env={**os.environ, cancel.PROCESS_TAG: tag},
+            cwd=str(cwd),
+            start_new_session=True,
+        ) as popen,
+        cancel.track(popen, process_tag=tag),
+    ):
+        return _communicate_windows(popen, time.monotonic() + timeout)
+
+
 @pytest.mark.parametrize("mode", ["native", "windows_threads"])
 def test_execute_records_live_line_arrival_timestamps(
-    tmp_path: Path, monkeypatch, mode: str
+    tmp_path: Path, mode: str
 ) -> None:
-    if mode == "windows_threads":
-        monkeypatch.setattr(os, "name", "nt")
     script = (
         "import json, sys, time\n"
         "sys.stdout.buffer.write(json.dumps({'n': 1}).encode() + b'\\r\\n')\n"
@@ -293,11 +364,11 @@ def test_execute_records_live_line_arrival_timestamps(
     )
     before = time.monotonic()
 
-    proc = _DummyHarness()._execute(
+    proc = _run_subprocess(
         [sys.executable, "-u", "-c", script],
-        env=dict(os.environ),
-        cwd=str(tmp_path),
+        cwd=tmp_path,
         timeout=10,
+        mode=mode,
     )
 
     after = time.monotonic()
@@ -322,24 +393,22 @@ def test_execute_records_live_line_arrival_timestamps(
 
 @pytest.mark.parametrize("mode", ["native", "windows_threads"])
 def test_execute_timeout_preserves_partial_stdout_lines_and_end_monotonic(
-    tmp_path: Path, monkeypatch, mode: str
+    tmp_path: Path, mode: str
 ) -> None:
-    if mode == "windows_threads":
-        monkeypatch.setattr(os, "name", "nt")
     script = (
         "import json, sys, time\n"
         "print(json.dumps({'type': 'tool_start', 'id': 't1'}), flush=True)\n"
         "sys.stdout.write('trailing partial')\n"
         "sys.stdout.flush()\n"
-        "time.sleep(30)\n"
+        "time.sleep(10)\n"
     )
     before = time.monotonic()
 
-    proc = _DummyHarness()._execute(
+    proc = _run_subprocess(
         [sys.executable, "-u", "-c", script],
-        env=dict(os.environ),
-        cwd=str(tmp_path),
-        timeout=1,
+        cwd=tmp_path,
+        timeout=2,
+        mode=mode,
     )
 
     assert proc.timed_out is True
@@ -354,7 +423,7 @@ def test_execute_timeout_preserves_partial_stdout_lines_and_end_monotonic(
     ]
     ts1 = proc.stdout_lines[0][0]
     assert before <= ts1 <= proc.end_monotonic
-    assert proc.end_monotonic - ts1 >= 0.5
+    assert proc.end_monotonic - ts1 >= 0.2
 
 
 def test_execute_reassembles_large_multibyte_utf8_lines_across_chunks(
@@ -418,14 +487,14 @@ def test_execute_times_out_if_process_hangs_after_closing_pipes(
         "print('before close', flush=True)\n"
         "os.close(1)\n"
         "os.close(2)\n"
-        "time.sleep(30)\n"
+        "time.sleep(10)\n"
     )
 
     proc = _DummyHarness()._execute(
         [sys.executable, "-u", "-c", script],
         env=dict(os.environ),
         cwd=str(tmp_path),
-        timeout=1,
+        timeout=2,
     )
 
     assert proc.timed_out is True

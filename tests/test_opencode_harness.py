@@ -1200,14 +1200,40 @@ def test_opencode_dedupes_compaction_pruned_tool_parts(monkeypatch, tmp_path) ->
 
     _, res = _spawned(monkeypatch, tmp_path, stdout=_stdout(events))
 
+    # Compacted re-emissions must be skipped before emitting duplicate turns.
     tool_uses = [t for t in res.transcript if t.role == "tool_use"]
+    tool_results = [t for t in res.transcript if t.role == "tool_result"]
+    assert [t.tool_name for t in tool_uses] == ["bash", "read"]
     assert [t.duration_seconds for t in tool_uses] == [
         pytest.approx(1.5),
-        None,
         pytest.approx(0.5),
-        None,
     ]
+    assert len(tool_results) == 2
     assert res.tool_seconds == pytest.approx(2.0)
+
+    # Duplicate part.id without compacted or without timing is still deduplicated;
+    # separate non-compacted events without part.id keep both turns.
+    extra_events = [
+        _tool_event("read", part_id="prt_untimed", start_ms=None, end_ms=None),
+        _tool_event(
+            "read",
+            part_id="prt_untimed",
+            start_ms=None,
+            end_ms=None,
+            compacted=base_ms + 20000,
+        ),
+        _tool_event("bash", call_id="shared", start_ms=base_ms, end_ms=base_ms + 500),
+        _tool_event(
+            "bash",
+            call_id="shared",
+            start_ms=base_ms + 1000,
+            end_ms=base_ms + 1500,
+        ),
+    ]
+    _, extra_res = _spawned(monkeypatch, tmp_path, stdout=_stdout(extra_events))
+    extra_uses = [t for t in extra_res.transcript if t.role == "tool_use"]
+    assert [t.tool_name for t in extra_uses] == ["read", "bash", "bash"]
+    assert extra_res.tool_seconds == pytest.approx(1.0)
 
 
 def test_opencode_distinguishes_zero_tool_runs_from_untimed_streams(

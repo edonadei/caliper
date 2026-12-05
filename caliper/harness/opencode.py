@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import contextlib
 import json
-import math
 import os
 import re
 import secrets
@@ -278,7 +277,7 @@ class OpenCodeHarness(CliHarness):
             else ((None, ev) for ev in stream_events(proc.stdout))
         )
         for _, ev in events:
-            if _finite_num(ev.get("timestamp")) is not None:
+            if base.finite_number(ev.get("timestamp")) is not None:
                 saw_ts = True
             etype = ev.get("type")
             part = raw if isinstance(raw := ev.get("part"), dict) else {}
@@ -298,33 +297,49 @@ class OpenCodeHarness(CliHarness):
                     report.say(text)
             elif etype == "tool_use":
                 seen_tool = True
+                st = raw_s if isinstance(raw_s := part.get("state"), dict) else {}
+                tm = raw_t if isinstance(raw_t := st.get("time"), dict) else {}
+                pid = (
+                    raw_pid
+                    if isinstance(raw_pid := part.get("id"), str) and raw_pid
+                    else None
+                )
+                cid = (
+                    raw_cid
+                    if isinstance(raw_cid := part.get("callID"), str) and raw_cid
+                    else None
+                )
+                # SessionCompaction.prune re-emits completed parts; skip duplicates.
+                if (pid is not None and f"id:{pid}" in seen_parts) or (
+                    cid is not None
+                    and tm.get("compacted") is not None
+                    and f"call:{cid}" in seen_parts
+                ):
+                    continue
+                if pid is not None:
+                    seen_parts.add(f"id:{pid}")
+                if cid is not None:
+                    seen_parts.add(f"call:{cid}")
                 tool = part.get("tool")
                 if isinstance(tool, str):
                     for srv, pfx in ordered:
                         if tool.startswith(pfx):
                             tool = mcp_tool_name(self.name, srv, tool[len(pfx) :])
                             break
-                st = raw_s if isinstance(raw_s := part.get("state"), dict) else {}
                 raw_out = st.get("output")
                 out = raw_out if isinstance(raw_out, str) else st.get("error")
-                # SessionCompaction.prune re-emits completed parts; dedupe intervals.
-                key = _part_key(part)
-                duplicate = key is not None and key in seen_parts
                 dur: float | None = None
-                if isinstance(tm := st.get("time"), dict):
-                    start_ms = _finite_num(tm.get("start"))
-                    end_ms = _finite_num(tm.get("end"))
-                    if (
-                        start_ms is not None
-                        and end_ms is not None
-                        and end_ms >= start_ms
-                    ):
-                        span_dur = base.valid_seconds((end_ms - start_ms) / 1000.0)
-                        if not duplicate and span_dur is not None:
-                            dur = span_dur
-                            intervals.append((start_ms / 1000.0, end_ms / 1000.0))
-                            if key is not None:
-                                seen_parts.add(key)
+                start_ms = base.finite_number(tm.get("start"))
+                end_ms = base.finite_number(tm.get("end"))
+                if (
+                    start_ms is not None
+                    and end_ms is not None
+                    and end_ms >= start_ms
+                    and (span_dur := base.valid_seconds((end_ms - start_ms) / 1000.0))
+                    is not None
+                ):
+                    dur = span_dur
+                    intervals.append((start_ms / 1000.0, end_ms / 1000.0))
                 report.tool(tool, st.get("input"), out, duration_seconds=dur)
             elif etype == "step_finish" and isinstance(tok := part.get("tokens"), dict):
                 usages.append(tok)
@@ -350,23 +365,6 @@ class OpenCodeHarness(CliHarness):
         return report
 
     _read_prompt = _read
-
-
-def _finite_num(val: object) -> float | None:
-    if (
-        isinstance(val, (int, float))
-        and not isinstance(val, bool)
-        and math.isfinite(val)
-    ):
-        return float(val)
-    return None
-
-
-def _part_key(part: dict) -> str | None:
-    for key in ("id", "callID"):
-        if isinstance(val := part.get(key), str) and val:
-            return val
-    return None
 
 
 def _db_model(db: Path, *, session_id: str | None = None) -> str | None:

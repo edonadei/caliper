@@ -1961,3 +1961,122 @@ def test_pi_tool_time_closes_hung_tool_on_timeout() -> None:
     ]
     # Top-level [10.0, 11.5] + [13.0, 20.0] = 8.5s (nested c2/1 excluded).
     assert report.tool_seconds == pytest.approx(8.5)
+
+
+def test_pi_tool_time_rescues_same_chunk_and_end_only_duration_ms() -> None:
+    # Start and end arriving in the same stdout read chunk share a timestamp;
+    # durationMs must anchor [ts - native_s, ts] instead of collapsing to 0.0.
+    proc = _pi_timed_proc(
+        [
+            (
+                10.0,
+                {
+                    "type": "tool_execution_start",
+                    "toolCallId": "c1",
+                    "toolName": "bash",
+                    "args": {},
+                },
+            ),
+            (
+                10.0,
+                {
+                    "type": "tool_execution_end",
+                    "toolCallId": "c1",
+                    "toolName": "bash",
+                    "result": "ok",
+                    "durationMs": 450,
+                },
+            ),
+            # End-only event (missing start) with durationMs is also anchored.
+            (
+                15.0,
+                {
+                    "type": "tool_execution_end",
+                    "toolCallId": "c_end_only",
+                    "toolName": "read",
+                    "result": "ok",
+                    "durationMs": 300,
+                },
+            ),
+            (15.5, _pi_message_end(text="done")),
+        ]
+    )
+    report = PiHarness()._read(proc, run_context())
+
+    tool_turns = [t for t in report.transcript if t.role == "tool_use"]
+    assert [t.duration_seconds for t in tool_turns] == [pytest.approx(0.45)]
+    # [9.55, 10.0] + [14.7, 15.0] = 0.75s.
+    assert report.tool_seconds == pytest.approx(0.75)
+
+
+def test_pi_tool_time_preserves_first_start_ts_and_guards_non_finite() -> None:
+    proc = ProcessResult(
+        stdout="",
+        stderr="",
+        returncode=0,
+        timed_out=False,
+        stdout_lines=[
+            (
+                10.0,
+                json.dumps(
+                    {
+                        "type": "tool_execution_start",
+                        "toolCallId": "c1",
+                        "toolName": "bash",
+                        "args": {},
+                    }
+                ),
+            ),
+            # Duplicate start must not overwrite 10.0.
+            (
+                12.0,
+                json.dumps(
+                    {
+                        "type": "tool_execution_start",
+                        "toolCallId": "c1",
+                        "toolName": "bash",
+                        "args": {},
+                    }
+                ),
+            ),
+            (
+                13.5,
+                json.dumps(
+                    {
+                        "type": "tool_execution_end",
+                        "toolCallId": "c1",
+                        "toolName": "bash",
+                        "result": "ok",
+                    }
+                ),
+            ),
+            (
+                float("nan"),
+                json.dumps(
+                    {
+                        "type": "tool_execution_start",
+                        "toolCallId": "c_bad",
+                        "toolName": "read",
+                        "args": {},
+                    }
+                ),
+            ),
+            (
+                True,
+                json.dumps(
+                    {
+                        "type": "tool_execution_end",
+                        "toolCallId": "c_bad",
+                        "toolName": "read",
+                        "result": "ok",
+                    }
+                ),
+            ),
+        ],
+    )
+    report = PiHarness()._read(proc, run_context())
+
+    tool_turns = [t for t in report.transcript if t.role == "tool_use"]
+    assert tool_turns[0].duration_seconds == pytest.approx(3.5)
+    assert tool_turns[2].duration_seconds is None
+    assert report.tool_seconds == pytest.approx(3.5)

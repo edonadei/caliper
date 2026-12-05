@@ -709,19 +709,36 @@ def test_antigravity_merges_live_parallel_tool_intervals_and_handles_fast_tools(
                 tool_info={"name": "grep", "parameters": {}, "output": "hit"},
             ),
         ),
+        (18.0, _agy_step(6, "ACTIVE", "tool", tool_name="bash")),
+        (
+            18.6,
+            _agy_step(
+                6,
+                "ERROR",
+                "tool",
+                tool_info={"name": "bash", "parameters": {}, "error": "boom"},
+            ),
+        ),
     ]
 
     report = AntigravityHarness()._read(_live_proc(events))
 
     tool_uses = [t for t in report.transcript if t.role == "tool_use"]
-    assert [t.tool_name for t in tool_uses] == ["bash", "read_file", "stat", "grep"]
+    assert [t.tool_name for t in tool_uses] == [
+        "bash",
+        "read_file",
+        "stat",
+        "grep",
+        "bash",
+    ]
     assert [t.duration_seconds for t in tool_uses] == [
         pytest.approx(2.0),
         pytest.approx(1.5),
         pytest.approx(0.015),
-        None,
+        pytest.approx(1.4),
+        pytest.approx(0.6),
     ]
-    assert report.tool_seconds == pytest.approx(2.5 + 0.015 + 1.4)
+    assert report.tool_seconds == pytest.approx(2.5 + 0.015 + 1.4 + 0.6)
 
 
 def test_antigravity_times_errored_tool_steps(monkeypatch, tmp_path) -> None:
@@ -777,9 +794,37 @@ def test_antigravity_closes_hung_active_tool_on_timeout() -> None:
                 tool_info={"name": "read_file", "parameters": {}, "output": "ok"},
             ),
         ),
-        (4.0, _agy_step(2, "ACTIVE", "tool", tool_name="run_command")),
+        (
+            4.0,
+            _agy_step(
+                2,
+                "ACTIVE",
+                "tool",
+                tool_name="run_command",
+                tool_info={
+                    "name": "run_command",
+                    "parameters": {"CommandLine": "sleep 99"},
+                },
+            ),
+        ),
         # Active subagent on timeout must NOT be counted as tool time.
         (5.0, _agy_step(3, "ACTIVE", "subagent")),
+        (
+            6.0,
+            _agy_step(
+                4,
+                "ACTIVE",
+                "tool",
+                tool_info={
+                    "name": "call_mcp_tool",
+                    "parameters": {
+                        "ServerName": "echo",
+                        "ToolName": "slow",
+                        "Arguments": {"x": 1},
+                    },
+                },
+            ),
+        ),
     ]
 
     report = AntigravityHarness()._read(
@@ -787,8 +832,23 @@ def test_antigravity_closes_hung_active_tool_on_timeout() -> None:
     )
 
     assert report.tool_seconds == pytest.approx(1.5 + 6.0)
+    tool_uses = [t for t in report.transcript if t.role == "tool_use"]
+    assert [t.tool_name for t in tool_uses] == [
+        "read_file",
+        "run_command",
+        "mcp_echo_slow",
+    ]
+    assert [t.duration_seconds for t in tool_uses] == [
+        pytest.approx(1.5),
+        pytest.approx(6.0),
+        pytest.approx(4.0),
+    ]
+    assert tool_uses[1].tool_input == {"CommandLine": "sleep 99"}
+    assert tool_uses[2].tool_input == {"x": 1}
+    # Only the completed tool has a tool_result; hung tools emit tool_use only.
+    assert len([t for t in report.transcript if t.role == "tool_result"]) == 1
 
-    # A single hung tool with no completed tools still reports its active span.
+    # A single hung tool with no completed tools still reports its active span & turn.
     only_hung = AntigravityHarness()._read(
         _live_proc(
             [(3.0, _agy_step(1, "ACTIVE", "tool", tool_name="run_command"))],
@@ -797,6 +857,10 @@ def test_antigravity_closes_hung_active_tool_on_timeout() -> None:
         )
     )
     assert only_hung.tool_seconds == pytest.approx(5.0)
+    hung_turns = [t for t in only_hung.transcript if t.role == "tool_use"]
+    assert [(t.tool_name, t.duration_seconds) for t in hung_turns] == [
+        ("run_command", pytest.approx(5.0))
+    ]
 
 
 def test_antigravity_excludes_subagent_steps_from_tool_time(

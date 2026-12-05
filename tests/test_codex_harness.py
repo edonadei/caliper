@@ -1319,6 +1319,20 @@ def test_codex_tool_time_excludes_non_tool_items(tmp_path: Path) -> None:
                 },
             ),
             (
+                4.7,
+                {
+                    "type": "item.completed",
+                    "item": {"id": "u1", "type": "user_message", "text": "hi"},
+                },
+            ),
+            (
+                4.8,
+                {
+                    "type": "item.completed",
+                    "item": {"id": "h1", "type": "hook_prompt", "text": "hook"},
+                },
+            ),
+            (
                 5.0,
                 {
                     "type": "item.completed",
@@ -1331,6 +1345,54 @@ def test_codex_tool_time_excludes_non_tool_items(tmp_path: Path) -> None:
 
     assert [t.role for t in report.transcript] == ["assistant"]
     assert report.tool_seconds == 0.0
+
+
+def test_codex_tool_time_preserves_image_view_and_extension_tools(
+    tmp_path: Path,
+) -> None:
+    # image_view, extension, and future tool types stay in transcript and timing.
+    tools_proc = _codex_timed_proc(
+        [
+            (
+                1.0,
+                {
+                    "type": "item.started",
+                    "item": {"id": "img1", "type": "image_view", "path": "a.png"},
+                },
+            ),
+            (
+                2.25,
+                {
+                    "type": "item.completed",
+                    "item": {"id": "img1", "type": "image_view", "path": "a.png"},
+                },
+            ),
+            (
+                3.0,
+                {
+                    "type": "item.started",
+                    "item": {"id": "ext1", "type": "extension", "name": "lint"},
+                },
+            ),
+            (
+                3.75,
+                {
+                    "type": "item.completed",
+                    "item": {"id": "ext1", "type": "extension", "name": "lint"},
+                },
+            ),
+        ]
+    )
+    tools_report = CodexHarness()._read(
+        tools_proc, run_context(isolated_home=str(tmp_path))
+    )
+    tool_turns = [t for t in tools_report.transcript if t.role == "tool_use"]
+    assert [t.tool_name for t in tool_turns] == ["image_view", "extension"]
+    assert [t.duration_seconds for t in tool_turns] == [
+        pytest.approx(1.25),
+        pytest.approx(0.75),
+    ]
+    assert tools_report.tool_seconds == pytest.approx(2.0)
 
 
 def test_codex_tool_time_zero_tool_clean_run_vs_untimed_mock(tmp_path: Path) -> None:
@@ -1390,7 +1452,7 @@ def test_codex_tool_time_zero_tool_clean_run_vs_untimed_mock(tmp_path: Path) -> 
 def test_codex_tool_time_closes_hung_tool_on_timeout_without_mixing_clocks(
     tmp_path: Path,
 ) -> None:
-    # Root rollout has epoch ms for tool 1; tool 2 hangs until monotonic timeout.
+    # Root rollout has exact 1.8s duration for i0; live stream observed 2.0s + hung tools.
     _write_rollout(
         tmp_path,
         [
@@ -1400,7 +1462,7 @@ def test_codex_tool_time_closes_hung_tool_on_timeout_without_mixing_clocks(
                 "payload": {
                     "type": "item_completed",
                     "started_at_ms": 1_700_000_000_000,
-                    "completed_at_ms": 1_700_000_002_000,
+                    "completed_at_ms": 1_700_000_001_800,
                     "item": {"id": "i0", "type": "CommandExecution"},
                 },
             },
@@ -1438,14 +1500,43 @@ def test_codex_tool_time_closes_hung_tool_on_timeout_without_mixing_clocks(
                     },
                 },
             ),
+            (
+                16.0,
+                {
+                    "type": "item.started",
+                    "item": {
+                        "id": "i2",
+                        "type": "mcp_tool_call",
+                        "server": "echo",
+                        "tool": "slow",
+                        "arguments": {"sec": 99},
+                    },
+                },
+            ),
         ],
         timed_out=True,
         end_monotonic=21.0,
     )
     report = CodexHarness()._read(proc, run_context(isolated_home=str(tmp_path)))
 
-    # Pure monotonic union: [10.0, 12.0] + [14.0, 21.0] = 9.0s.
+    # Pure monotonic union: [10.0, 12.0] + [14.0, 21.0] (i2 overlaps) = 9.0s.
     assert report.tool_seconds == pytest.approx(9.0)
+    tool_turns = [t for t in report.transcript if t.role == "tool_use"]
+    assert [t.tool_name for t in tool_turns] == [
+        "shell",
+        "shell",
+        "mcp__echo__slow",
+    ]
+    # i0 prefers exact rollout duration (1.8s); hung i1/i2 emit turns with end-start.
+    assert [t.duration_seconds for t in tool_turns] == [
+        pytest.approx(1.8),
+        pytest.approx(7.0),
+        pytest.approx(5.0),
+    ]
+    assert tool_turns[1].tool_input == {"command": "hang"}
+    assert tool_turns[2].tool_input == {"sec": 99}
+    # Only the completed tool has a tool_result; hung tools do not fabricate results.
+    assert len([t for t in report.transcript if t.role == "tool_result"]) == 1
 
 
 def test_codex_tool_time_prefers_root_rollout_started_and_completed_ms(
@@ -1727,3 +1818,135 @@ def test_codex_tool_time_rollout_duration_fallback_and_zero_tool_rollout(
         zero_proc, run_context(isolated_home=str(zero_home))
     )
     assert zero_report.tool_seconds == 0.0
+
+
+def test_codex_rollout_exact_id_coverage_and_mixed_intervals_with_fallback(
+    tmp_path: Path,
+) -> None:
+    # Rollout has 2 intervals (i0 and an unrelated extra id), missing i1 from stdout.
+    # Exact ID coverage must reject rollout_covers_all and keep live union, while i0
+    # still prefers its exact rollout duration over the coarser live delta.
+    id_home = tmp_path / "id-mismatch"
+    _write_rollout(
+        id_home,
+        [
+            {"type": "session_meta", "payload": {"id": "root-id", "source": "exec"}},
+            {
+                "type": "event_msg",
+                "payload": {
+                    "type": "item_completed",
+                    "started_at_ms": 1_000,
+                    "completed_at_ms": 2_800,
+                    "item": {"id": "i0", "type": "CommandExecution"},
+                },
+            },
+            {
+                "type": "event_msg",
+                "payload": {
+                    "type": "item_completed",
+                    "started_at_ms": 3_000,
+                    "completed_at_ms": 3_200,
+                    "item": {"id": "i_other", "type": "FileChange"},
+                },
+            },
+        ],
+    )
+    live_proc = _codex_timed_proc(
+        [
+            (
+                10.0,
+                {
+                    "type": "item.started",
+                    "item": {"id": "i0", "type": "command_execution", "command": "a"},
+                },
+            ),
+            (
+                12.0,
+                {
+                    "type": "item.completed",
+                    "item": {"id": "i0", "type": "command_execution", "command": "a"},
+                },
+            ),
+            (
+                13.0,
+                {
+                    "type": "item.started",
+                    "item": {"id": "i1", "type": "command_execution", "command": "b"},
+                },
+            ),
+            (
+                17.0,
+                {
+                    "type": "item.completed",
+                    "item": {"id": "i1", "type": "command_execution", "command": "b"},
+                },
+            ),
+        ]
+    )
+    id_report = CodexHarness()._read(live_proc, run_context(isolated_home=str(id_home)))
+    # Live union [10, 12] + [13, 17] = 6.0s (not rollout's 2.0s).
+    assert id_report.tool_seconds == pytest.approx(6.0)
+    tool_turns = [t for t in id_report.transcript if t.role == "tool_use"]
+    # i0 prefers native 1.8s rollout duration; i1 keeps live 4.0s.
+    assert [t.duration_seconds for t in tool_turns] == [
+        pytest.approx(1.8),
+        pytest.approx(4.0),
+    ]
+
+    # Mixed offline rollout: one item has start/end intervals, another has Rust Duration.
+    mixed_home = tmp_path / "mixed"
+    _write_rollout(
+        mixed_home,
+        [
+            {"type": "session_meta", "payload": {"id": "root-mix", "source": "exec"}},
+            {
+                "type": "event_msg",
+                "payload": {
+                    "type": "item_completed",
+                    "started_at_ms": 1_000,
+                    "completed_at_ms": 3_500,
+                    "item": {"id": "m0", "type": "CommandExecution"},
+                },
+            },
+            {
+                "type": "event_msg",
+                "payload": {
+                    "type": "item_completed",
+                    "item": {
+                        "id": "m1",
+                        "type": "McpToolCall",
+                        "duration": {"secs": 0, "nanos": 750_000_000},
+                    },
+                },
+            },
+        ],
+    )
+    mixed_stdout = "\n".join(
+        json.dumps(ev)
+        for ev in [
+            {
+                "type": "item.completed",
+                "item": {"id": "m0", "type": "command_execution", "command": "ls"},
+            },
+            {
+                "type": "item.completed",
+                "item": {
+                    "id": "m1",
+                    "type": "mcp_tool_call",
+                    "server": "echo",
+                    "tool": "hi",
+                },
+            },
+        ]
+    )
+    mixed_proc = ProcessResult(
+        stdout=mixed_stdout, stderr="", returncode=0, timed_out=False
+    )
+    mixed_report = CodexHarness()._read(
+        mixed_proc, run_context(isolated_home=str(mixed_home))
+    )
+    # Must add merged intervals (2.5s) + fallback durations (0.75s) = 3.25s.
+    assert mixed_report.tool_seconds == pytest.approx(3.25)
+    assert [
+        t.duration_seconds for t in mixed_report.transcript if t.role == "tool_use"
+    ] == [pytest.approx(2.5), pytest.approx(0.75)]

@@ -1,10 +1,10 @@
 from __future__ import annotations
 
 import contextlib
+import glob
 import hashlib
 import json
 import logging
-import math
 import os
 import re
 import shutil
@@ -395,6 +395,7 @@ class ClaudeCodeHarness(base.CliHarness):
             else ((None, ev) for ev in stream_events(proc.stdout))
         )
         for ts, ev in events:
+            ts_f = base.finite_number(ts)
             if session_id is None:
                 raw_sid = ev.get("session_id") or ev.get("sessionId")
                 if isinstance(raw_sid, str) and raw_sid:
@@ -415,8 +416,8 @@ class ClaudeCodeHarness(base.CliHarness):
                         turn = report.tool(blk.get("name"), blk.get("input"))
                         seen_top_tool |= is_top
                         if isinstance(tid := blk.get("id"), str) and tid:
-                            pending[tid] = (ts, turn, is_top)
-                            turns_by_id[tid] = turn
+                            pending.setdefault(tid, (ts_f, turn, is_top))
+                            turns_by_id.setdefault(tid, turn)
             elif etype in ("user", "tool_result"):
                 msg = ev.get("message")
                 raw_c = msg.get("content") if isinstance(msg, dict) else None
@@ -435,10 +436,14 @@ class ClaudeCodeHarness(base.CliHarness):
                         and (entry := pending.pop(tid, None)) is not None
                     ):
                         start_ts, turn, entry_top = entry
-                        if start_ts is not None and ts is not None and ts >= start_ts:
-                            turn.duration_seconds = base.valid_seconds(ts - start_ts)
+                        if (
+                            start_ts is not None
+                            and ts_f is not None
+                            and ts_f >= start_ts
+                        ):
+                            turn.duration_seconds = base.valid_seconds(ts_f - start_ts)
                             if entry_top:
-                                top_intervals.append((start_ts, ts))
+                                top_intervals.append((start_ts, ts_f))
             elif etype == "result":
                 report.final_output = res = ev.get("result", "")
                 first_result = first_result or ev
@@ -451,14 +456,15 @@ class ClaudeCodeHarness(base.CliHarness):
                         msg = f"API error {code}: {msg}".strip()
                     if msg:
                         report.cli_errors.append(msg)
-        if proc.timed_out and proc.end_monotonic is not None:
+        if (
+            proc.timed_out
+            and (end := base.finite_number(proc.end_monotonic)) is not None
+        ):
             for start_ts, turn, entry_top in pending.values():
-                if start_ts is not None and proc.end_monotonic >= start_ts:
-                    turn.duration_seconds = base.valid_seconds(
-                        proc.end_monotonic - start_ts
-                    )
+                if start_ts is not None and end >= start_ts:
+                    turn.duration_seconds = base.valid_seconds(end - start_ts)
                     if entry_top:
-                        top_intervals.append((start_ts, proc.end_monotonic))
+                        top_intervals.append((start_ts, end))
         session_had_ts = False
         if proc.stdout_lines is None and ctx is not None and session_id is not None:
             sess_intervals, sess_seen_top, session_had_ts = _session_jsonl_timing(
@@ -466,12 +472,15 @@ class ClaudeCodeHarness(base.CliHarness):
             )
             top_intervals.extend(sess_intervals)
             seen_top_tool |= sess_seen_top
+        parsed_ok = bool(report.transcript) or (
+            first_result is not None and not first_result.get("is_error")
+        )
         if top_intervals:
             report.read_tool_seconds = partial(base.merge_intervals, top_intervals)
         elif (
             not seen_top_tool
             and (proc.stdout_lines is not None or session_had_ts)
-            and (bool(report.transcript) or first_result is not None)
+            and parsed_ok
         ):
             report.read_tool_seconds = lambda: 0.0
         if first_result and isinstance(u := first_result.get("usage"), dict):
@@ -492,13 +501,23 @@ class ClaudeCodeHarness(base.CliHarness):
         return report
 
 
+_ISO_FRAC_RE = re.compile(r"(\d{2}:\d{2}:\d{2})\.(\d+)")
+
+
+def _normalize_iso(raw: str) -> str:
+    # Python 3.10 fromisoformat only accepts 3 or 6 fractional digits and no Z.
+    normalized = f"{raw[:-1]}+00:00" if raw.endswith(("Z", "z")) else raw
+    return _ISO_FRAC_RE.sub(
+        lambda m: f"{m[1]}.{m[2][:6].ljust(6, '0')}", normalized, count=1
+    )
+
+
 def _iso_epoch(raw: object) -> float | None:
     if not isinstance(raw, str) or not raw:
         return None
-    normalized = f"{raw[:-1]}+00:00" if raw.endswith(("Z", "z")) else raw
     with contextlib.suppress(ValueError):
-        ts = datetime.fromisoformat(normalized).timestamp()
-        return ts if math.isfinite(ts) else None
+        ts = datetime.fromisoformat(_normalize_iso(raw)).timestamp()
+        return base.finite_number(ts)
     return None
 
 
@@ -515,7 +534,7 @@ def _session_jsonl_timing(
         or session_id in (".", "..")
     ):
         return [], False, False
-    matches = sorted(projects.glob(f"*/{session_id}.jsonl"))
+    matches = sorted(projects.glob(f"*/{glob.escape(session_id)}.jsonl"))
     if not matches:
         return [], False, False
     pending: dict[str, tuple[float, bool]] = {}
@@ -550,7 +569,7 @@ def _session_jsonl_timing(
                             continue
                         seen_top |= is_top
                         if isinstance(tid, str) and tid and row_ts is not None:
-                            pending[tid] = (row_ts, is_top)
+                            pending.setdefault(tid, (row_ts, is_top))
                 elif etype == "user":
                     for blk in content:
                         if not (

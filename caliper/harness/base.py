@@ -83,7 +83,7 @@ class AttemptResult:
     user_skill_names: list[str] = field(default_factory=list)
     user_skill_paths: dict[str, str] = field(default_factory=dict)
     builtin_skill_names: list[str] | None = None
-    tool_seconds: float | None = None
+    tool_seconds: float | None = None  # docs/adr/0050
 
 
 @dataclass
@@ -244,23 +244,30 @@ def write_private(path: Path, text: str) -> None:
         raise
 
 
-def valid_seconds(val: object) -> float | None:
+def finite_number(val: object) -> float | None:
     if (
         isinstance(val, (int, float))
         and not isinstance(val, bool)
         and math.isfinite(val)
-        and val >= 0
     ):
-        return 0.0 if val == 0 else float(val)
+        return float(val)
+    return None
+
+
+def valid_seconds(val: object) -> float | None:
+    num = finite_number(val)
+    if num is not None and num >= 0:
+        return 0.0 if num == 0 else num
     return None
 
 
 def merge_intervals(intervals: Iterable[tuple[float, float]]) -> float:
-    spans = sorted(
-        (float(lo), float(hi))
-        for lo, hi in intervals
-        if math.isfinite(lo) and math.isfinite(hi) and hi > lo
-    )
+    spans: list[tuple[float, float]] = []
+    for raw_lo, raw_hi in intervals:
+        lo, hi = finite_number(raw_lo), finite_number(raw_hi)
+        if lo is not None and hi is not None and hi > lo:
+            spans.append((lo, hi))
+    spans.sort()
     if not spans:
         return 0.0
     total = 0.0

@@ -1672,3 +1672,77 @@ def test_hermes_timeout_recovery_keeps_completed_tool_rounds_when_timings_availa
     tool_uses = [t for t in result.transcript if t.role == "tool_use"]
     assert [t.duration_seconds for t in tool_uses] == [pytest.approx(1.4), None]
     assert result.tool_seconds == pytest.approx(1.4)
+
+
+def test_hermes_user_only_export_stays_none_even_with_timings_available(
+    monkeypatch, tmp_path
+) -> None:
+    user_only = {
+        "source": "oneshot",
+        "timings": _TIMINGS,
+        "messages": [{"role": "user", "content": "Hello?", "timestamp": 7000.0}],
+    }
+    res = _run_hermes_export(monkeypatch, tmp_path, user_only)
+    assert [t.role for t in res.transcript] == ["user"]
+    assert res.tool_seconds is None
+
+
+def test_hermes_interleaved_system_message_does_not_close_tool_round(
+    monkeypatch, tmp_path
+) -> None:
+    export = {
+        "source": "oneshot",
+        "timings": _TIMINGS,
+        "messages": [
+            {"role": "user", "content": "Run tool.", "timestamp": 8000.0},
+            {
+                "role": "assistant",
+                "content": "",
+                "timestamp": 8001.0,
+                "tool_calls": [
+                    {"function": {"name": "terminal", "arguments": '{"command": "ls"}'}}
+                ],
+            },
+            # System/metadata row between assistant tool_calls and tool result must
+            # not prematurely close the open tool round.
+            {"role": "system", "content": "context notice", "timestamp": 8001.5},
+            {
+                "role": "tool",
+                "tool_name": "terminal",
+                "content": "a.txt",
+                "timestamp": 8003.25,
+            },
+            {
+                "role": "assistant",
+                "content": "",
+                "timestamp": 8005.0,
+                "tool_calls": [
+                    {"function": {"name": "terminal", "arguments": '{"command": "a"}'}},
+                    {"function": {"name": "terminal", "arguments": '{"command": "b"}'}},
+                ],
+            },
+            {
+                "role": "tool",
+                "tool_name": "terminal",
+                "content": "A",
+                "timestamp": 8006.0,
+            },
+            {"role": "system", "content": "mid-batch notice", "timestamp": 8006.5},
+            {
+                "role": "tool",
+                "tool_name": "terminal",
+                "content": "B",
+                "timestamp": 8008.0,
+            },
+            {"role": "assistant", "content": "Done.", "timestamp": 8009.0},
+        ],
+    }
+
+    res = _run_hermes_export(monkeypatch, tmp_path, export)
+    tool_uses = [t for t in res.transcript if t.role == "tool_use"]
+    assert [t.duration_seconds for t in tool_uses] == [
+        pytest.approx(2.25),
+        None,
+        None,
+    ]
+    assert res.tool_seconds == pytest.approx(2.25 + 3.0)

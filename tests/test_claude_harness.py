@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import subprocess
 import time
@@ -1567,3 +1568,136 @@ def test_claude_tool_time_session_jsonl_zero_tool_run(tmp_path: Path) -> None:
     report = ClaudeCodeHarness()._read(proc, run_context(isolated_home=str(tmp_path)))
 
     assert report.tool_seconds == 0.0
+
+
+def test_claude_tool_time_error_only_result_stays_none() -> None:
+    err_proc = _claude_timed_proc(
+        [
+            (
+                1.0,
+                {
+                    "type": "result",
+                    "is_error": True,
+                    "api_error_status": 500,
+                    "result": "server error",
+                },
+            )
+        ]
+    )
+    assert ClaudeCodeHarness()._read(err_proc, run_context()).tool_seconds is None
+
+    ok_proc = _claude_timed_proc([(1.0, {"type": "result", "result": "ok"})])
+    assert ClaudeCodeHarness()._read(ok_proc, run_context()).tool_seconds == 0.0
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected_norm"),
+    [
+        ("2026-12-05T15:00:00.5Z", "2026-12-05T15:00:00.500000+00:00"),
+        ("2026-12-05T15:00:00.12z", "2026-12-05T15:00:00.120000+00:00"),
+        ("2026-12-05T15:00:00.1234Z", "2026-12-05T15:00:00.123400+00:00"),
+        ("2026-12-05T15:00:00.12345+02:00", "2026-12-05T15:00:00.123450+02:00"),
+        ("2026-12-05T15:00:00.1234567Z", "2026-12-05T15:00:00.123456+00:00"),
+        ("2026-12-05T15:00:00.123456789Z", "2026-12-05T15:00:00.123456+00:00"),
+    ],
+)
+def test_claude_iso_epoch_normalizes_fractional_digits_for_py310(
+    raw: str, expected_norm: str
+) -> None:
+    from caliper.harness.claude_code import _iso_epoch, _normalize_iso
+
+    assert _normalize_iso(raw) == expected_norm
+    epoch = _iso_epoch(raw)
+    assert epoch is not None
+    assert math.isfinite(epoch)
+
+
+def test_claude_session_jsonl_escapes_glob_session_id_and_handles_nanos(
+    tmp_path: Path,
+) -> None:
+    proj = tmp_path / ".claude" / "projects" / "-work"
+    proj.mkdir(parents=True)
+    # Unrelated session that a wildcard session_id must NOT match.
+    (proj / "real-sess.jsonl").write_text(
+        json.dumps(
+            {
+                "type": "assistant",
+                "timestamp": "2026-12-05T15:00:00.0Z",
+                "message": {
+                    "content": [
+                        {"type": "tool_use", "id": "t1", "name": "Bash", "input": {}}
+                    ]
+                },
+            }
+        )
+        + "\n"
+        + json.dumps(
+            {
+                "type": "user",
+                "timestamp": "2026-12-05T15:00:02.500000000Z",
+                "message": {
+                    "content": [
+                        {"type": "tool_result", "tool_use_id": "t1", "content": "ok"}
+                    ]
+                },
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    wildcard_stdout = "\n".join(
+        json.dumps(ev)
+        for ev in [
+            {"type": "system", "subtype": "init", "session_id": "*"},
+            _claude_tool_use("t1", "Bash"),
+            _claude_tool_result("t1", "ok"),
+        ]
+    )
+    wildcard_proc = ProcessResult(
+        stdout=wildcard_stdout, stderr="", returncode=0, timed_out=False
+    )
+    wildcard_report = ClaudeCodeHarness()._read(
+        wildcard_proc, run_context(isolated_home=str(tmp_path))
+    )
+    assert wildcard_report.tool_seconds is None
+
+    # Matching session with 1-digit and 9-digit fractional seconds parses cleanly.
+    exact_stdout = "\n".join(
+        json.dumps(ev)
+        for ev in [
+            {"type": "system", "subtype": "init", "session_id": "real-sess"},
+            _claude_tool_use("t1", "Bash"),
+            _claude_tool_result("t1", "ok"),
+        ]
+    )
+    exact_proc = ProcessResult(
+        stdout=exact_stdout, stderr="", returncode=0, timed_out=False
+    )
+    exact_report = ClaudeCodeHarness()._read(
+        exact_proc, run_context(isolated_home=str(tmp_path))
+    )
+    assert exact_report.tool_seconds == pytest.approx(2.5)
+
+
+def test_claude_tool_time_preserves_first_start_ts_and_guards_non_finite() -> None:
+    proc = ProcessResult(
+        stdout="",
+        stderr="",
+        returncode=0,
+        timed_out=False,
+        stdout_lines=[
+            (10.0, json.dumps(_claude_tool_use("t1", "Bash"))),
+            # Duplicate start frame with later timestamp must not overwrite 10.0.
+            (12.0, json.dumps(_claude_tool_use("t1", "Bash"))),
+            (14.5, json.dumps(_claude_tool_result("t1", "ok"))),
+            # Malformed non-finite/bool live timestamps must be ignored safely.
+            (float("nan"), json.dumps(_claude_tool_use("t_bad", "Read"))),
+            (True, json.dumps(_claude_tool_result("t_bad", "ok"))),
+        ],
+    )
+    report = ClaudeCodeHarness()._read(proc, run_context())
+
+    tool_turns = [t for t in report.transcript if t.role == "tool_use"]
+    assert tool_turns[0].duration_seconds == pytest.approx(4.5)
+    assert tool_turns[2].duration_seconds is None
+    assert report.tool_seconds == pytest.approx(4.5)
