@@ -241,8 +241,12 @@ pi's config home, where pi discovers them.
   `--no-extensions`, `--no-prompt-templates`, `--no-themes`, and
   `--no-context-files`, keeping grading text-only without tools, MCP servers,
   skills, extensions, or context files.
-- It reuses your `~/.pi/agent` `auth.json`, `settings.json` and `models.json`,
-  so custom providers from `models.json` work in attempts. Caliper resolves
+- It reuses your `~/.pi/agent` `auth.json` and `models.json`, plus only the
+  connection and default-model keys (`defaultProvider`, `defaultModel`,
+  `httpProxy`) from `settings.json`, stripping behavioral and resource keys
+  (`defaultThinkingLevel`, `skills`, `extensions`, `packages`, etc.), so custom
+  providers from `models.json` work in attempts without leaking personal
+  settings. Caliper resolves
   `!command` and `$NAME` credentials in `models.json` (each `apiKey` and
   `headers` value) on the host before the attempt starts. It follows pi's own
   rules, so `!cat ~/.config/x/token` or `$MY_TOKEN` gets the value it has when
@@ -541,6 +545,7 @@ carrying new behavioral settings into an isolated run (ADR 0028):
 | Codex | `model_provider`, `model_providers`, `cli_auth_credentials_store`, `forced_login_method`, `forced_chatgpt_workspace_id`, `chatgpt_base_url`, `openai_base_url` |
 | Hermes | `model`, `provider`, `providers`, `custom_providers`, `terminal` |
 | opencode | `provider`, `enabled_providers`, `disabled_providers`, `model`, `small_model` |
+| pi | `defaultProvider`, `defaultModel`, `httpProxy` |
 
 Nested values in these sections are retained in full. Codex provider definitions
 therefore keep their endpoints and authentication options; Hermes keeps

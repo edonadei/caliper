@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -919,3 +921,227 @@ def test_pi_declares_mcp_unsupported_by_design() -> None:
     assert harness.supports_mcp is False
     assert harness.mcp_unsupported_hint is not None
     assert "by design" in harness.mcp_unsupported_hint
+
+
+def test_pi_isolated_settings_strips_behavioral_and_resource_keys(
+    monkeypatch, tmp_path
+) -> None:
+    """Isolated runs keep only connection/default-model keys from settings.json (#376)."""
+    real = tmp_path / "real" / ".pi" / "agent"
+    real.mkdir(parents=True)
+    (real / "settings.json").write_text(
+        json.dumps(
+            {
+                "defaultProvider": "anthropic",
+                "defaultModel": "claude-sonnet-4-6",
+                "httpProxy": "http://proxy.local:8080",
+                "defaultThinkingLevel": "high",
+                "modelThinkingLevels": {"anthropic/claude-sonnet-4-6": "max"},
+                "thinkingBudgets": {"high": 16000},
+                "enabledModels": ["sonnet:high"],
+                "skills": ["/tmp/personal-skill"],
+                "extensions": ["/tmp/ext.ts", "-builtin:mcp"],
+                "packages": ["npm:pi-extras"],
+                "prompts": ["/tmp/prompts"],
+                "themes": ["/tmp/themes"],
+                "enableSkillCommands": False,
+                "defaultTools": ["read", "+codemode"],
+                "codemode": {"mode": "only"},
+                "compaction": {"enabled": False},
+                "branchSummary": {"skipPrompt": True},
+                "retry": {"maxRetries": 0},
+                "steeringMode": "all",
+                "followUpMode": "all",
+                "shellPath": "/bin/zsh",
+                "shellCommandPrefix": "set -x;",
+                "images": {"blockImages": True},
+                "cacheWarming": "idle",
+                "sessionDir": "/tmp/sessions",
+                "unknownFutureSetting": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(Path, "home", lambda: tmp_path / "real")
+
+    ctx = run_context(isolated_home=str(tmp_path / "home"), user_customizations=False)
+    PiHarness().stage_home(ctx)
+
+    staged = tmp_path / "home" / ".pi" / "agent" / "settings.json"
+    assert json.loads(staged.read_text(encoding="utf-8")) == {
+        "defaultProvider": "anthropic",
+        "defaultModel": "claude-sonnet-4-6",
+        "httpProxy": "http://proxy.local:8080",
+    }
+    if os.name == "posix":
+        assert stat.S_IMODE(staged.stat().st_mode) == 0o600
+
+
+def test_pi_isolated_settings_reads_from_pi_coding_agent_dir(
+    monkeypatch, tmp_path
+) -> None:
+    default_agent = tmp_path / "real" / ".pi" / "agent"
+    default_agent.mkdir(parents=True)
+    (default_agent / "settings.json").write_text(
+        json.dumps({"defaultProvider": "default-prov", "defaultModel": "default-m"}),
+        encoding="utf-8",
+    )
+    selected = tmp_path / "selected"
+    selected.mkdir()
+    (selected / "settings.json").write_text(
+        json.dumps(
+            {
+                "defaultProvider": "selected-prov",
+                "defaultModel": "selected-m",
+                "defaultThinkingLevel": "high",
+                "skills": ["/tmp/undeclared"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(Path, "home", lambda: tmp_path / "real")
+    monkeypatch.setenv("PI_CODING_AGENT_DIR", str(selected))
+
+    ctx = run_context(isolated_home=str(tmp_path / "home"), user_customizations=False)
+    PiHarness().stage_home(ctx)
+
+    staged = tmp_path / "home" / ".pi" / "agent" / "settings.json"
+    assert json.loads(staged.read_text(encoding="utf-8")) == {
+        "defaultProvider": "selected-prov",
+        "defaultModel": "selected-m",
+    }
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "",
+        "   \n",
+        "[]",
+        "null",
+        json.dumps({"defaultThinkingLevel": "high", "skills": ["/tmp/s"]}),
+    ],
+    ids=["empty", "whitespace", "array", "null", "only-stripped-keys"],
+)
+def test_pi_isolated_settings_handles_empty_non_object_and_stripped_only(
+    monkeypatch, tmp_path, raw
+) -> None:
+    real = tmp_path / "real" / ".pi" / "agent"
+    real.mkdir(parents=True)
+    (real / "settings.json").write_text(raw, encoding="utf-8")
+    monkeypatch.setattr(Path, "home", lambda: tmp_path / "real")
+
+    ctx = run_context(isolated_home=str(tmp_path / "home"), user_customizations=False)
+    PiHarness().stage_home(ctx)
+
+    staged = tmp_path / "home" / ".pi" / "agent" / "settings.json"
+    assert json.loads(staged.read_text(encoding="utf-8")) == {}
+
+
+def test_pi_isolated_settings_missing_writes_nothing(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(Path, "home", lambda: tmp_path / "real")
+
+    ctx = run_context(isolated_home=str(tmp_path / "home"), user_customizations=False)
+    PiHarness().stage_home(ctx)
+
+    assert not (tmp_path / "home" / ".pi" / "agent" / "settings.json").exists()
+
+
+def test_pi_isolated_settings_handles_utf8_bom(monkeypatch, tmp_path) -> None:
+    real = tmp_path / "real" / ".pi" / "agent"
+    real.mkdir(parents=True)
+    (real / "settings.json").write_text(
+        "\ufeff"
+        + json.dumps(
+            {
+                "defaultProvider": "openai-codex",
+                "defaultModel": "gpt-6-luna",
+                "defaultThinkingLevel": "high",
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(Path, "home", lambda: tmp_path / "real")
+
+    ctx = run_context(isolated_home=str(tmp_path / "home"), user_customizations=False)
+    PiHarness().stage_home(ctx)
+
+    staged = tmp_path / "home" / ".pi" / "agent" / "settings.json"
+    assert json.loads(staged.read_text(encoding="utf-8")) == {
+        "defaultProvider": "openai-codex",
+        "defaultModel": "gpt-6-luna",
+    }
+
+
+def test_pi_isolated_settings_rejects_corrupt_json_cleanly(
+    monkeypatch, tmp_path
+) -> None:
+    real = tmp_path / "real" / ".pi" / "agent"
+    real.mkdir(parents=True)
+    (real / "settings.json").write_text("{not valid json", encoding="utf-8")
+    monkeypatch.setattr(Path, "home", lambda: tmp_path / "real")
+
+    ctx = run_context(isolated_home=str(tmp_path / "home"), user_customizations=False)
+    with pytest.raises(HarnessConfigurationError, match="not valid JSON") as exc:
+        PiHarness().stage_home(ctx)
+    assert "settings.json" in str(exc.value)
+
+
+def test_pi_explicit_effort_and_declared_skills_work_while_user_settings_strip(
+    monkeypatch, tmp_path
+) -> None:
+    real = tmp_path / "real" / ".pi" / "agent"
+    real.mkdir(parents=True)
+    (real / "settings.json").write_text(
+        json.dumps(
+            {
+                "defaultProvider": "openai-codex",
+                "defaultModel": "gpt-6-luna",
+                "defaultThinkingLevel": "high",
+                "skills": [str(tmp_path / "undeclared-skill")],
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(Path, "home", lambda: tmp_path / "real")
+
+    declared = tmp_path / "declared-skill"
+    declared.mkdir()
+    (declared / "SKILL.md").write_text(
+        "---\nname: declared\ndescription: test\n---\n\nFollow declared."
+    )
+    refs = resolve_skills([str(declared / "SKILL.md")], tmp_path)
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append((cmd, kwargs))
+        if cmd[1:] == ["--version"]:
+            return _version(cmd)
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr("caliper.harness.base.shutil.which", lambda _n, **_: "pi")
+    patch_cli_calls(monkeypatch, fake_run)
+
+    PiHarness(effort="low").run(
+        run_context(
+            prompt="Run with declared skill",
+            skill_refs=refs,
+            model=None,
+            timeout=12,
+            isolated_home=str(tmp_path / "home"),
+            user_customizations=False,
+        )
+    )
+
+    run_cmd = calls[1][0]
+    assert run_cmd[run_cmd.index("--thinking") + 1] == "low"
+    assert (
+        tmp_path / "home" / ".pi" / "agent" / "skills" / "declared" / "SKILL.md"
+    ).is_file()
+    staged_settings = json.loads(
+        (tmp_path / "home" / ".pi" / "agent" / "settings.json").read_text("utf-8")
+    )
+    assert staged_settings == {
+        "defaultProvider": "openai-codex",
+        "defaultModel": "gpt-6-luna",
+    }

@@ -13,15 +13,19 @@ from pathlib import Path
 
 from caliper.harness import base, history, refusal
 from caliper.harness.base import CliHarness, stream_events
+from caliper.harness.cli_config import JSON, CliConfig
 from caliper.schema.spec import PlantedShellCall
 
 _PROVIDER_DIAGNOSIS = (
     "pi cannot run with the current provider/credential configuration.\n\n"
-    "Caliper copies `$PI_CODING_AGENT_DIR` (else `~/.pi/agent`) auth/settings verbatim. "
-    "The pi CLI returned:\n  {text}\n\n"
+    "Caliper reuses `$PI_CODING_AGENT_DIR` (else `~/.pi/agent`) auth, models, and "
+    "default provider/model settings. The pi CLI returned:\n  {text}\n\n"
     "pi defaults to `google`; pass `--model pi:<model>` for an authenticated provider "
     "or configure pi's default provider directly, then rerun caliper."
 )
+_CONN_KEYS = frozenset({"defaultProvider", "defaultModel", "httpProxy"})
+# Keeps default provider/model and proxy; strips behavioral/resource keys (docs/adr/0012, 0028).
+PI_CONFIG = CliConfig("settings.json", JSON, _CONN_KEYS, servers_key=None)
 _ENV_TOKEN = re.compile(r"\$(?:([$!])|\{([^}]*)\}|([A-Za-z_][A-Za-z0-9_]*))")
 _NO_USAGE = {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 0}
 _PI_BASE = {"role": "assistant", "api": "caliper", "provider": "caliper"}
@@ -95,12 +99,13 @@ class PiHarness(CliHarness):
         "as a CLI tool with a README or a pi extension, or measure MCP-based skills "
         "on `--model claude-code`."
     )
+    cli_config = PI_CONFIG
     cli_name = "pi"
     cli_path_env_var = "PI_CLI_PATH"
     config_home_env = "PI_CODING_AGENT_DIR"
     config_home = ".pi/agent"
-    # Copied verbatim; models.json credentials resolve on host in _prepare (docs/adr/0040).
-    seed_names = ("auth.json", "settings.json", "models.json")
+    # Auth and models only; settings.json is filtered by PI_CONFIG (docs/adr/0012, 0028, 0040).
+    seed_names = ("auth.json", "models.json")
     session_format = PI_SESSION
     cli_unavailable_message = (
         "pi CLI is not available for the `pi` backend.\n\n"
