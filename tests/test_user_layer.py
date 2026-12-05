@@ -1,20 +1,25 @@
 """User customizations observed at the CLI attempt boundary."""
 
 import json
+import os
 import subprocess
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
 from conftest import patch_cli_calls, run_context
 
 from caliper.harness import user_layer
+from caliper.harness.antigravity import AntigravityHarness
 from caliper.harness.base import AgentReport
 from caliper.harness.claude_code import ClaudeCodeHarness
 from caliper.harness.codex import CodexHarness
 from caliper.harness.hermes import HermesHarness
+from caliper.harness.opencode import OpenCodeHarness
 from caliper.harness.pi import PiHarness
 from caliper.harness.user_layer import UNLISTED_MCP
+from caliper.schema.results import AggregateScore, McpUsage, RunMeta, RunResults
 from caliper.skills import SkillRef
 
 
@@ -329,7 +334,6 @@ def test_claude_user_skills_keep_the_directory_command_name(
 @pytest.mark.parametrize(
     ("backend", "folder"),
     [
-        (ClaudeCodeHarness, ".claude"),
         (CodexHarness, ".codex"),
         (HermesHarness, ".hermes"),
     ],
@@ -351,9 +355,6 @@ def test_cli_shipped_skills_are_not_user_skills(monkeypatch, tmp_path, backend, 
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setattr("caliper.harness.base.shutil.which", lambda n: n)
     monkeypatch.setattr("caliper.harness.codex.CODEX_APP_CLI", tmp_path / "missing")
-    monkeypatch.setattr(
-        ClaudeCodeHarness, "_seed_credentials_from_keychain", lambda *a: None
-    )
     patch_cli_calls(
         monkeypatch,
         lambda cmd, **kwargs: subprocess.CompletedProcess(
@@ -371,7 +372,7 @@ def test_cli_shipped_skills_are_not_user_skills(monkeypatch, tmp_path, backend, 
         n for n in result.loaded_user_customizations if n.startswith("skill:")
     }
     # Only hermes ships a manifest of bundled skills; hidden roots are skipped
-    # everywhere, and the first of two same-named skills wins.
+    # everywhere, and the first of two same-named skills wins on recursive backends.
     expected = {"skill:personal"}
     if backend is not HermesHarness:
         expected.add("skill:apple-notes")
@@ -381,6 +382,91 @@ def test_cli_shipped_skills_are_not_user_skills(monkeypatch, tmp_path, backend, 
         .read_text()
         .endswith("notes/personal")
     )
+
+
+def test_claude_user_skills_skip_synced_cache_and_nested_dirs(monkeypatch, tmp_path):
+    home = tmp_path / "real"
+    skills = home / ".claude/skills"
+    for location, name in [
+        ("personal", "personal"),
+        ("synced/bucket-1/pdf", "pdf"),
+        ("synced/bucket-1/stale-cached", "stale-cached"),
+        ("category/nested", "nested"),
+        (".hidden", "hidden"),
+    ]:
+        (skills / location).mkdir(parents=True)
+        (skills / location / "SKILL.md").write_text(
+            f"---\nname: {name}\ndescription: test\n---\n{location}"
+        )
+    (skills / "personal/references").mkdir()
+    (skills / "personal/references/guide.md").write_text("guide")
+    (skills / "SKILL.md").write_text("---\nname: stray\ndescription: test\n---\n")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr(
+        ClaudeCodeHarness, "_seed_credentials_from_keychain", lambda *a: None
+    )
+    init = {
+        "type": "system",
+        "subtype": "init",
+        "mcp_servers": [],
+        "skills": ["personal", "anthropic-skills:pdf", "debug"],
+    }
+    patch_cli_calls(
+        monkeypatch,
+        lambda cmd, **kwargs: subprocess.CompletedProcess(
+            cmd, 0, stdout=json.dumps(init), stderr=""
+        ),
+    )
+    iso = tmp_path / "iso"
+    result = ClaudeCodeHarness().run(
+        run_context(isolated_home=str(iso), user_customizations=True)
+    )
+    installed = iso / ".claude/skills"
+    assert sorted(p.name for p in installed.iterdir()) == ["personal"]
+    assert (installed / "personal/references/guide.md").read_text() == "guide"
+    assert result.loaded_user_customizations == [
+        "skill:anthropic-skills:pdf",
+        "skill:personal",
+    ]
+    assert result.user_skill_names == ["anthropic-skills:pdf", "personal"]
+    assert result.builtin_skill_names == ["debug"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symlinks need privileges on Windows")
+def test_claude_user_skills_load_direct_symlinks(monkeypatch, tmp_path):
+    home = tmp_path / "real"
+    external = home / ".agents/skills/real-target"
+    external.mkdir(parents=True)
+    (external / "SKILL.md").write_text(
+        "---\nname: other-name\ndescription: test\n---\nLinked body"
+    )
+    skills = home / ".claude/skills"
+    (skills / "synced/bucket-1/cached").mkdir(parents=True)
+    (skills / "synced/bucket-1/cached/SKILL.md").write_text(
+        "---\nname: cached\ndescription: test\n---\nCached body"
+    )
+    (skills / "linked-skill").symlink_to(external, target_is_directory=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr(
+        ClaudeCodeHarness, "_seed_credentials_from_keychain", lambda *a: None
+    )
+    patch_cli_calls(
+        monkeypatch,
+        lambda cmd, **kwargs: subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout=json.dumps({"type": "system", "subtype": "init", "mcp_servers": []}),
+            stderr="",
+        ),
+    )
+    iso = tmp_path / "iso"
+    result = ClaudeCodeHarness().run(
+        run_context(isolated_home=str(iso), user_customizations=True)
+    )
+    installed = iso / ".claude/skills"
+    assert sorted(p.name for p in installed.iterdir()) == ["linked-skill"]
+    assert (installed / "linked-skill/SKILL.md").read_text().endswith("Linked body")
+    assert result.loaded_user_customizations == ["skill:linked-skill"]
 
 
 def test_skills_are_recorded_when_the_mcp_inventory_is_unknown(monkeypatch, tmp_path):
@@ -537,3 +623,123 @@ def test_synced_account_skills_are_the_users_never_built_in(
     else:
         assert staged.loaded(report) is None
         assert staged.user_skill_names(report) == []
+
+
+@pytest.mark.parametrize(
+    ("backend", "config_rel", "config_body", "stdout"),
+    [
+        pytest.param(
+            CodexHarness,
+            ".codex/config.toml",
+            '[mcp_servers.active]\ncommand = "echo"\n\n'
+            '[mcp_servers.off]\ncommand = "echo"\nenabled = false\n',
+            "",
+            id="codex",
+        ),
+        pytest.param(
+            OpenCodeHarness,
+            ".config/opencode/opencode.json",
+            json.dumps(
+                {
+                    "mcp": {
+                        "active": {"type": "local", "command": ["echo"]},
+                        "off": {
+                            "type": "local",
+                            "command": ["echo"],
+                            "enabled": False,
+                        },
+                    }
+                }
+            ),
+            "",
+            id="opencode",
+        ),
+        pytest.param(
+            AntigravityHarness,
+            ".gemini/config/mcp_config.json",
+            json.dumps(
+                {
+                    "mcpServers": {
+                        "active": {"command": "echo"},
+                        "off": {"command": "echo", "disabled": True},
+                    }
+                }
+            ),
+            "",
+            id="antigravity",
+        ),
+        pytest.param(
+            HermesHarness,
+            ".hermes/config.yaml",
+            "mcp_servers:\n"
+            "  active:\n    command: echo\n"
+            "  off:\n    command: echo\n    enabled: false\n",
+            "",
+            id="hermes",
+        ),
+        pytest.param(
+            ClaudeCodeHarness,
+            ".claude.json",
+            json.dumps({"mcpServers": {"active": {"command": "echo"}}}),
+            json.dumps(
+                {
+                    "type": "system",
+                    "subtype": "init",
+                    "mcp_servers": [
+                        {"name": "active", "status": "connected"},
+                        {"name": "off", "status": "disabled"},
+                    ],
+                }
+            ),
+            id="claude-code",
+        ),
+    ],
+)
+def test_disabled_user_mcp_servers_stay_out_of_customizations_and_mcp_usage(
+    monkeypatch, tmp_path, backend, config_rel, config_body, stdout
+):
+    home = tmp_path / "real"
+    cfg = home / config_rel
+    cfg.parent.mkdir(parents=True)
+    cfg.write_text(config_body, encoding="utf-8")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    monkeypatch.delenv("HERMES_HOME", raising=False)
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    monkeypatch.delenv("XDG_DATA_HOME", raising=False)
+    monkeypatch.setattr("caliper.harness.base.shutil.which", lambda n, **_: n)
+    monkeypatch.setattr("caliper.harness.codex.CODEX_APP_CLI", tmp_path / "missing")
+    monkeypatch.setattr(
+        ClaudeCodeHarness, "_seed_credentials_from_keychain", lambda *a: None
+    )
+    patch_cli_calls(
+        monkeypatch,
+        lambda cmd, **kwargs: subprocess.CompletedProcess(
+            cmd, 0, stdout=stdout, stderr=""
+        ),
+    )
+
+    harness = backend()
+    result = harness.run(
+        run_context(isolated_home=str(tmp_path / "iso"), user_customizations=True)
+    )
+
+    assert result.loaded_user_customizations is not None
+    assert "mcp:active" in result.loaded_user_customizations
+    assert "mcp:off" not in result.loaded_user_customizations
+
+    saved = RunResults(
+        run=RunMeta(
+            spec="demo",
+            timestamp=datetime(2026, 8, 1, tzinfo=timezone.utc),
+            k=1,
+            backend=harness.name,
+            mcp_servers=[],
+            user_customizations=True,
+            loaded_user_customizations=result.loaded_user_customizations,
+        ),
+        task_results=[],
+        aggregate=AggregateScore(avg_score=0.0, per_task=[]),
+    )
+    assert [u.server for u in McpUsage.from_run_results(saved)] == ["active"]

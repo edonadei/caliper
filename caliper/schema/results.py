@@ -580,6 +580,12 @@ class RunResults(BaseModel):
         return UsageTotals.from_task_results(self.task_results)
 
     @property
+    def trigger_only(self) -> bool:
+        return bool(self.task_results) and all(
+            row.trigger_only for row in self.task_results
+        )
+
+    @property
     def pooled_success(self) -> PooledCount:
         tasks = [row for row in self.task_results if row.score is not None]
         return PooledCount.of([(row.successes, row.usable) for row in tasks])

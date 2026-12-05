@@ -35,8 +35,8 @@ the agent's call appears in the transcript as `mcp__<server>__<tool>`. `hermes`
 also honors `mcp:` (stdio, plus remote *header-auth*; remote *OAuth* is out of
 reach because it needs an interactive browser flow the harness cannot drive),
 translating the block into its native `mcp_servers` config key inside the
-isolated `HERMES_HOME` — where the same call surfaces under hermes' own naming,
-`mcp_<server>_<tool>` (single underscores), not claude-code's doubled form. So a
+isolated `HERMES_HOME` — where the same call surfaces as `mcp__<server>__<tool>`
+(with deferred `tool_call` wrappers unwrapped into direct tool calls). So a
 spec must never hard-code one backend's tool-name spelling in `expect:`/`assert:`
 if it is meant to run under any engine ([[engine as runtime axis]]). `codex`
 also honors `mcp:` (stdio, plus remote *header-auth*; remote *OAuth* is out of
@@ -48,7 +48,7 @@ server as `command`/`args`/`env`, a remote server as `url` plus a static
 streamable-HTTP transport from the presence of `url`, so caliper's `type:
 http`/`sse` distinction collapses onto it). The call surfaces with
 codex's `mcp__<server>__<tool>` naming — the *same doubled-underscore form* as
-claude-code, unlike hermes' single-underscore spelling. Because codex seeds each
+claude-code and hermes, unlike antigravity's single-underscore spelling. Because codex seeds each
 attempt from the user's real `~/.codex/config.toml`, its `[mcp_servers.*]` tables
 are normalized to *exactly* the declared set (an empty set when no `mcp:` block),
 so an isolated attempt never loads the user's personal MCP servers (a run

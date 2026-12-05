@@ -1045,7 +1045,9 @@ def test_hermes_takes_the_effort_through_the_environment(monkeypatch, tmp_path) 
 
     assert '--reasoning "$CALIPER_EFFORT"' in script
     assert harness._environment(ctx)["CALIPER_EFFORT"] == "ultra"
-    assert _has_run(_prompt_argv(harness, monkeypatch), ["--reasoning", "ultra"])
+    argv = _prompt_argv(harness, monkeypatch)
+    assert argv[argv.index("-z") + 1] == "Grade this"
+    assert _has_run(argv, ["--reasoning", "ultra"])
 
 
 def test_hermes_without_an_effort_names_none(monkeypatch, tmp_path) -> None:

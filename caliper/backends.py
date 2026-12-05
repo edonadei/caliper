@@ -20,7 +20,7 @@ BACKENDS: dict[str, Backend] = {
     for name, harness, sep, levels in (
         ("claude-code", "claude_code:ClaudeCodeHarness", "__", _BASE),
         ("codex", "codex:CodexHarness", "__", None),
-        ("hermes", "hermes:HermesHarness", "_", _BASE | {"none", "minimal", "ultra"}),
+        ("hermes", "hermes:HermesHarness", "__", _BASE | {"none", "minimal", "ultra"}),
         ("pi", "pi:PiHarness", "__", _BASE | {"off", "minimal"}),
         ("antigravity", "antigravity:AntigravityHarness", "_", _BASE),
         ("opencode", "opencode:OpenCodeHarness", "__", None),

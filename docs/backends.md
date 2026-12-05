@@ -402,7 +402,9 @@ error, never a silent no-op.
   `url` plus a static `http_headers` map. Codex infers its single
   streamable-HTTP transport from `url`, so `http` and `sse` collapse onto it.
 - **`hermes`** translates the block into its native `mcp_servers` config inside
-  the isolated `HERMES_HOME`.
+  the isolated `HERMES_HOME`. Hermes names MCP tools `mcp__<server>__<tool>` and
+  routes deferred tools through `tool_call`, which Caliper unwraps into direct
+  tool calls in the transcript.
 - **`antigravity`** writes the block as `mcpServers` in the attempt's
   `~/.gemini/config/mcp_config.json`: stdio as `command`/`args`/`env`, remote
   as `url` plus `headers`. agy speaks only Streamable HTTP to a remote, so
@@ -415,7 +417,7 @@ error, never a silent no-op.
   command and its args, with `environment`, and remote as a `remote` server
   with `url` and a static `headers` map. opencode names an MCP tool
   `<server>_<tool>`, which Caliper records as `mcp__<server>__<tool>`, the
-  name `claude-code` and `codex` use.
+  name `claude-code`, `codex` and `hermes` use.
 - On all four, `${VAR}` values are resolved at the harness boundary. Your personal
   servers from the real config are kept alongside the declared set by default
   ([loaded](#loading-your-user-customizations)); an isolated run replaces them,
@@ -494,7 +496,7 @@ hosted OAuth connector a spec can't declare. `--no-user-customizations`, or
 
 | Backend | What is loaded |
 |---|---|
-| `claude-code` | The `mcpServers` in your `~/.claude.json`, plus claude.ai connectors and the skills and plugins synced from claude.ai, `~/.claude/skills`, `CLAUDE.md`, `settings.json` (including hooks, permissions and env), and enabled user-scope plugins from the installed registry |
+| `claude-code` | The `mcpServers` in your `~/.claude.json`, plus claude.ai connectors and the skills and plugins synced from claude.ai, the immediate child skill folders in `~/.claude/skills` (nested folders such as `synced/` are skipped, matching Claude Code's discovery), `CLAUDE.md`, `settings.json` (including hooks, permissions and env), and enabled user-scope plugins from the installed registry |
 | `codex` | The `[mcp_servers.*]` tables in your `~/.codex/config.toml`, your installed plugins (`~/.codex/plugins`, copied into the attempt), ChatGPT apps (`codex_apps`), `~/.codex/skills`, `AGENTS.md` / `AGENTS.override.md`, and `config.toml` settings (the top-level model pin is still stripped) |
 | `hermes` | `~/.hermes/skills` and `config.yaml` (`%LOCALAPPDATA%\hermes` on Windows), including `mcp_servers`; persona and memory remain excluded |
 | `pi` | Nothing: no MCP by design. The run records it as off, and warns only if a flag or the spec asked for it |

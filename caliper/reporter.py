@@ -141,8 +141,11 @@ def _relative(
         return _txt(_RULE)
     if before == 0 and fmt:
         return _txt(f"+{fmt(after)}", "red")
+    pct = round(abs(delta / before) * 100)
+    if pct == 0:
+        return _txt(_RULE)
     sign, style = ("+", "red") if delta > 0 else ("-", "green")
-    return _txt(f"{sign}{abs(delta / before) * 100:.0f}%", style)
+    return _txt(f"{sign}{pct}%", style)
 
 
 def _eng(source: _EngSrc, judge: bool = False, show_source: bool = True) -> Text:
@@ -343,8 +346,12 @@ def print_results(results: schema.RunResults, verbose: bool = False) -> None:
         add("cli", run.cli_version)
     judged = any(a.judge_seconds is not None for t in tasks for a in t.attempts)
     if judged and run.judge_backend:
-        same = (run.judge_backend, run.judge_effort) == (run.backend, run.effort)
-        same = same and run.judge_model in (None, run.model)
+        # Judge follows the backend only, never run.model (docs/adr/0034).
+        same = (run.judge_backend, run.judge_model, run.judge_effort) == (
+            run.backend,
+            run.model,
+            run.effort,
+        )
         add("judge", _txt("same as engine") if same else _eng(run, True))
         if run.judge_cli_version and run.judge_cli_version != run.cli_version:
             add("judge cli", run.judge_cli_version)
@@ -357,7 +364,7 @@ def print_results(results: schema.RunResults, verbose: bool = False) -> None:
             rm = [Text.assemble((n, "dim strike"), (" removed", "yellow")) for n in rem]
             add(key, _join_text([Text(n) for n in cur] + rm, empty="none"))
     add("setup", _setup_text(run))
-    probes_only = bool(tasks) and all(t.trigger_only for t in tasks)
+    probes_only = results.trigger_only
     st_rows: list[tuple[str, str, str]] = []
     if run.ablated:
         ext = f" {_SEP} activation observed, not scored" if run.ablated_skills else ""
@@ -408,7 +415,8 @@ def print_results(results: schema.RunResults, verbose: bool = False) -> None:
         mid = pick(_success_cell(task, k), v_cells, _activation_cell(task, k))
         rows.append([name, *mid, cost(task.usage, "dim")])
     score = agg.avg_score if agg.measured else None
-    o_ok = _overall_rate(score, results.pooled_success, "no execution checks")
+    empty_ok = "no execution checks" if probes_only else "no usable attempts"
+    o_ok = _overall_rate(score, results.pooled_success, empty_ok)
     o_act = _overall_rate(agg.avg_activation_score, results.pooled_activation)
     o_mid = pick(o_ok, [Text(), Text()], o_act)
     pad = [Text()] * (len(cols) - 2)
@@ -630,10 +638,20 @@ def print_comparison(comp: schema.RunComparison, verbose: bool = False) -> None:
         styled.stylize(style)
         add(_txt(key, style), ta, styled)
 
-    def cli(key: str, va: str | None, vb: str | None) -> None:
-        if va is not None or vb is not None:
-            ta, tb = (_txt(v or "unknown", "" if v else "dim") for v in (va, vb))
-            env(key, ta, tb, va != vb, "yellow")
+    def cli(
+        key: str,
+        va: str | None,
+        vb: str | None,
+        used: tuple[bool, bool] = (True, True),
+        style: str = "yellow",
+    ) -> None:
+        vals = (va if used[0] else None, vb if used[1] else None)
+        if vals != (None, None):
+            ta, tb = (
+                _txt(v or "unknown", "" if v else "dim") if u else _txt("none")
+                for v, u in zip(vals, used, strict=True)
+            )
+            env(key, ta, tb, vals[0] != vals[1], style)
 
     def side(mine: Sequence[str] | None, theirs: Sequence[str] | None) -> Text:
         if mine is None:
@@ -650,11 +668,21 @@ def print_comparison(comp: schema.RunComparison, verbose: bool = False) -> None:
     diff_eng = _eng(a, show_source=False).plain != _eng(b, show_source=False).plain
     env("engine", _eng(a), _eng(b), diff_eng, "bold cyan")
     cli("cli", a.cli_version, b.cli_version)
-    if a.judge_backend or b.judge_backend:
-        ja, jb = _eng(a, True), _eng(b, True)
+    a_judged = bool(comp.a_usage.judged_attempts and a.judge_backend)
+    b_judged = bool(comp.b_usage.judged_attempts and b.judge_backend)
+    if a_judged or b_judged:
+        ja = _eng(a, True) if a_judged else _txt("none")
+        jb = _eng(b, True) if b_judged else _txt("none")
         j_st = "yellow" if comp.judge_mismatch else "bold cyan"
         env("judge", ja, jb, ja.plain != jb.plain, j_st)
-        cli("judge cli", a.judge_cli_version, b.judge_cli_version)
+        cli_st = "yellow" if (a_judged and b_judged) else j_st
+        cli(
+            "judge cli",
+            a.judge_cli_version,
+            b.judge_cli_version,
+            (a_judged, b_judged),
+            cli_st,
+        )
     sa, sb = comp.a_skills, comp.b_skills
     if sa or sb:
         drift = [
