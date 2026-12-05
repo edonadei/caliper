@@ -99,8 +99,9 @@ class HermesHarness(CliHarness):
             login=True,
         ),
     )
+    model_error_on_zero = True
     model_error = (
-        r"(?s)(?=.*model)(?=.*(?:404|not found|does not exist|unknown model|invalid model)).{1,500}",
+        r"(?s)\A(?=.*model)(?=.*(?:404|not found|does not exist|unknown model|invalid model)).{1,500}",
         "hermes could not run the requested model.",
         "Check `--model hermes:<provider>/<model>` (`hermes -z 'Reply OK' --model <model>`), "
         "then rerun caliper.",
@@ -125,8 +126,10 @@ class HermesHarness(CliHarness):
         home = Path(tempfile.mkdtemp(prefix="caliper-", dir=profiles))
         link = self.attempt_config_home(ctx)
         try:
-            (home / _ATTEMPT_MARKER).write_text("")
-            (home / "config.yaml").write_text(YAML.dumps(HERMES_CONFIG.pinned()))
+            (home / _ATTEMPT_MARKER).write_text("", encoding="utf-8")
+            (home / "config.yaml").write_text(
+                YAML.dumps(HERMES_CONFIG.pinned()), encoding="utf-8"
+            )
             link.parent.mkdir(parents=True, exist_ok=True)
             _winapi.CreateJunction(str(home), str(link))
         except BaseException:
@@ -136,10 +139,13 @@ class HermesHarness(CliHarness):
             yield
         finally:
             if (cli := self.cli_path()) and (home / "gateway.lock").exists():
-                env, stop = self._environment(ctx), [cli, "gateway", "stop"]
                 with contextlib.suppress(Exception):
                     self._execute(
-                        stop, env=env, cwd=ctx.workdir, timeout=30, stdin=None
+                        [cli, "gateway", "stop"],
+                        env=self._environment(ctx),
+                        cwd=ctx.workdir,
+                        timeout=30,
+                        stdin=None,
                     )
             if os.path.lexists(link):
                 link.rmdir()
@@ -249,7 +255,8 @@ def _read_turns(record: dict, report: base.AgentReport) -> bool:
                 raw = fn.get("arguments")
                 args = raw if isinstance(raw, dict) else None
                 if isinstance(raw, str) and raw.strip():
-                    args = base.json_dict(raw) or {"raw": raw}
+                    parsed = base.json_dict(raw)
+                    args = parsed if parsed is not None else {"raw": raw}
                 report.tool(fn.get("name") or "tool", args)
         elif role == "tool":
             report.tool_result(text, msg.get("tool_name"))

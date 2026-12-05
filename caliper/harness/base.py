@@ -205,8 +205,16 @@ def json_dict(raw: str | Path) -> dict | None:
 
 def write_private(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding="utf-8")
-    path.chmod(0o600)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        tmp.replace(path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        raise
 
 
 def stream_events(stdout: str) -> Iterator[dict]:
@@ -227,7 +235,13 @@ def sum_usage(
     subtract_cached: bool = False,
 ) -> TokenUsage | None:
     def add(seq: list[dict], key: str | None) -> int | None:
-        vals = [row[key] for row in seq if key and row.get(key) is not None]
+        vals = [
+            val
+            for row in seq
+            if key
+            and isinstance(val := row.get(key), int)
+            and not isinstance(val, bool)
+        ]
         return sum(vals) if vals else None
 
     okeys = (keys[1],) if isinstance(keys[1], str) else keys[1]
@@ -393,6 +407,7 @@ class CliHarness(HarnessBackend):
     env_extra: tuple[tuple[str, str], ...] = ()
     login_args: tuple[str, ...] = ()
     model_error: tuple[str, str, str] | None = None
+    model_error_on_zero: bool = False
     effort_setting: tuple[str, str] | None = None
     stderr_mode: str = "always"
     session_format: SessionFormat | None = None
@@ -614,7 +629,7 @@ class CliHarness(HarnessBackend):
         def diag(txt: str) -> str | None:
             if hit := self._diagnose(proc, report, txt):
                 return hit
-            if self.model_error:
+            if self.model_error and (proc.returncode != 0 or self.model_error_on_zero):
                 pat, head, hint = self.model_error
                 if match := re.search(pat, txt, re.IGNORECASE | re.MULTILINE):
                     return self._cli_error(head, match[0], hint)

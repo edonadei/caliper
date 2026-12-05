@@ -37,7 +37,7 @@ class PlantedSkill:
 
     @property
     def text(self) -> str:
-        return self.skill_md.read_text()
+        return self.skill_md.read_text(encoding="utf-8")
 
     @property
     def body(self) -> str:
@@ -102,5 +102,5 @@ class SessionFormat(ABC):
             lines.insert(0, hdr)
         path = self.path(sess)
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(self.render(lines))
+        path.write_text(self.render(lines), encoding="utf-8")
         return PlantedSession(sess.id, path)

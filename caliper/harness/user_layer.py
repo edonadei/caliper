@@ -81,7 +81,7 @@ def stage(harness: CliHarness, ctx: RunContext) -> StagedUserLayer:
             continue
         bundled = set()
         if manifest and (mf := src / manifest).is_file():
-            lines = mf.read_text().splitlines()
+            lines = mf.read_text(encoding="utf-8").splitlines()
             bundled = {ln.split(":", 1)[0].strip() for ln in lines if ln.strip()}
         skip = ctx.spec_skill_names | bundled
         for root, dirs, names in os.walk(src, followlinks=True):
@@ -97,7 +97,11 @@ def stage(harness: CliHarness, ctx: RunContext) -> StagedUserLayer:
                 continue
             dirs.clear()
             md = cur / "SKILL.md"
-            name = cur.name if from_dir else frontmatter_name(md.read_text())
+            name = (
+                cur.name
+                if from_dir
+                else frontmatter_name(md.read_text(encoding="utf-8"))
+            )
             if not name or name in skip | seen:
                 continue
             if name in {".", ".."} or "/" in name or "\\" in name:

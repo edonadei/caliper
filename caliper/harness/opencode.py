@@ -430,7 +430,7 @@ class _OpenCodeSession(history.SessionFormat):
             pid = _identifier("prt", sess.now, idx * 100 + offset)
             part: dict = {**raw, "id": pid, "sessionID": sess.id, "messageID": mid}
             if part["type"] == "tool":
-                part["state"]["time"] = {"start": ms, "end": ms}
+                part["state"] = {**part["state"], "time": {"start": ms, "end": ms}}
             parts.append(part)
         last_user = mid if info["role"] == "user" else prev_user
         return {"info": info, "parts": parts, "_index": idx, "_user": last_user}

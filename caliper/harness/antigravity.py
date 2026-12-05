@@ -173,9 +173,8 @@ class AntigravityHarness(CliHarness):
                             if isinstance(args := params.get("Arguments"), dict):
                                 params = args
                 err = info.get("error")
-                out = (
-                    err.get("message") if isinstance(err, dict) else info.get("output")
-                )
+                msg = err.get("message") if isinstance(err, dict) else None
+                out = msg if isinstance(msg, str) else info.get("output")
                 report.tool(name, params, out)
             elif step.get("step_type") == "agent_response":
                 if text := "".join(deltas.pop(idx, [])).strip():
