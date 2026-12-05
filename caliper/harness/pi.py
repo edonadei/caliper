@@ -149,7 +149,10 @@ class PiHarness(CliHarness):
                 out = (
                     _flatten_text(res.get("content")) if isinstance(res, dict) else res
                 )
-                report.tool_result(out)
+                name = ev.get("toolName")
+                report.tool_result(
+                    out, name if isinstance(name, str) and name else None
+                )
             elif etype == "message_end" and isinstance(msg := ev.get("message"), dict):
                 if msg.get("role") != "assistant":
                     continue
