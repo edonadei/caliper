@@ -207,17 +207,57 @@ class PiHarness(CliHarness):
             return raw
 
         report, usages = base.AgentReport(), []
-        for ev in stream_events(proc.stdout):
+        pending: dict[str, tuple[float | None, base.ConversationTurn, bool]] = {}
+        live_intervals: list[tuple[float, float]] = []
+        native_top_durations: list[float] = []
+        seen_top_tool = False
+        events = (
+            base.timed_stream_events(proc)
+            if proc.stdout_lines is not None
+            else ((None, ev) for ev in stream_events(proc.stdout))
+        )
+        for ts, ev in events:
             etype = ev.get("type")
+            is_top = not ev.get("parentToolCallId")
             if etype == "tool_execution_start":
                 raw_tool = ev.get("toolName")
-                report.tool(norm_tool(raw_tool) or raw_tool, ev.get("args"))
+                turn = report.tool(norm_tool(raw_tool) or raw_tool, ev.get("args"))
+                if isinstance(cid := ev.get("toolCallId"), str) and cid:
+                    pending[cid] = (ts, turn, is_top)
+                if is_top:
+                    seen_top_tool = True
             elif etype == "tool_execution_end":
                 res = ev.get("result")
                 out = (
                     _flatten_text(res.get("content")) if isinstance(res, dict) else res
                 )
                 report.tool_result(out, norm_tool(ev.get("toolName")))
+                dur_ms = ev.get("durationMs")
+                native_s = (
+                    base.valid_seconds(dur_ms / 1000.0)
+                    if isinstance(dur_ms, (int, float)) and not isinstance(dur_ms, bool)
+                    else None
+                )
+                cid = ev.get("toolCallId")
+                entry = pending.pop(cid, None) if isinstance(cid, str) else None
+                start_ts: float | None = None
+                entry_top = is_top
+                if entry is not None:
+                    start_ts, turn, started_top = entry
+                    entry_top = started_top and is_top
+                    live_s = (
+                        base.valid_seconds(ts - start_ts)
+                        if start_ts is not None and ts is not None and ts >= start_ts
+                        else None
+                    )
+                    turn.duration_seconds = native_s if native_s is not None else live_s
+                elif is_top:
+                    seen_top_tool = True
+                if entry_top:
+                    if start_ts is not None and ts is not None and ts >= start_ts:
+                        live_intervals.append((start_ts, ts))
+                    if native_s is not None:
+                        native_top_durations.append(native_s)
             elif etype == "message_end" and isinstance(msg := ev.get("message"), dict):
                 if msg.get("role") != "assistant":
                     continue
@@ -232,6 +272,25 @@ class PiHarness(CliHarness):
                     report.cli_errors.append(err.split("; stack=", 1)[0].strip())
                 if text := _flatten_text(msg.get("content")):
                     report.say(text)
+        if proc.timed_out and proc.end_monotonic is not None:
+            for start_ts, turn, entry_top in pending.values():
+                if start_ts is not None and proc.end_monotonic >= start_ts:
+                    turn.duration_seconds = base.valid_seconds(
+                        proc.end_monotonic - start_ts
+                    )
+                    if entry_top:
+                        live_intervals.append((start_ts, proc.end_monotonic))
+        if live_intervals:
+            report.read_tool_seconds = partial(base.merge_intervals, live_intervals)
+        elif native_top_durations:
+            total = float(sum(native_top_durations))
+            report.read_tool_seconds = lambda: total
+        elif (
+            not seen_top_tool
+            and proc.stdout_lines is not None
+            and bool(report.transcript)
+        ):
+            report.read_tool_seconds = lambda: 0.0
         if usages:
             # pi's input is non-cached; cacheRead/cacheWrite are disjoint.
             keys, cache = ("input", "output"), ("cacheRead", "cacheWrite")

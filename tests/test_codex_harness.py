@@ -1143,3 +1143,587 @@ def test_codex_judge_ignores_missing_or_untrusted_stderr_model(
     report = CodexHarness()._read_last_message(proc, out, "prompt")
 
     assert report.resolved_model is None
+
+
+def _codex_timed_proc(
+    pairs: list[tuple[float, dict]],
+    *,
+    timed_out: bool = False,
+    end_monotonic: float | None = None,
+) -> ProcessResult:
+    lines = [(ts, json.dumps(ev)) for ts, ev in pairs]
+    stdout = "\n".join(line for _, line in lines)
+    return ProcessResult(
+        stdout=stdout,
+        stderr="",
+        returncode=124 if timed_out else 0,
+        timed_out=timed_out,
+        stdout_lines=lines,
+        end_monotonic=end_monotonic,
+    )
+
+
+def test_codex_tool_time_live_sequential_and_parallel_union(tmp_path: Path) -> None:
+    seq = _codex_timed_proc(
+        [
+            (
+                10.0,
+                {
+                    "type": "item.started",
+                    "item": {
+                        "id": "item_0",
+                        "type": "command_execution",
+                        "command": "echo hi",
+                        "status": "in_progress",
+                    },
+                },
+            ),
+            (
+                12.0,
+                {
+                    "type": "item.completed",
+                    "item": {
+                        "id": "item_0",
+                        "type": "command_execution",
+                        "command": "echo hi",
+                        "aggregated_output": "hi\n",
+                        "exit_code": 0,
+                        "status": "completed",
+                    },
+                },
+            ),
+            (
+                13.0,
+                {
+                    "type": "item.started",
+                    "item": {
+                        "id": "item_1",
+                        "type": "mcp_tool_call",
+                        "server": "echo",
+                        "tool": "ping",
+                        "status": "in_progress",
+                    },
+                },
+            ),
+            (
+                15.5,
+                {
+                    "type": "item.completed",
+                    "item": {
+                        "id": "item_1",
+                        "type": "mcp_tool_call",
+                        "server": "echo",
+                        "tool": "ping",
+                        "result": "pong",
+                        "status": "completed",
+                    },
+                },
+            ),
+            (
+                16.0,
+                {
+                    "type": "item.completed",
+                    "item": {"id": "item_2", "type": "agent_message", "text": "done"},
+                },
+            ),
+        ]
+    )
+    ctx = run_context(isolated_home=str(tmp_path))
+    seq_report = CodexHarness()._read(seq, ctx)
+    assert seq_report.tool_seconds == pytest.approx(4.5)
+    assert [
+        t.duration_seconds for t in seq_report.transcript if t.role == "tool_use"
+    ] == [pytest.approx(2.0), pytest.approx(2.5)]
+
+    par = _codex_timed_proc(
+        [
+            (
+                10.0,
+                {
+                    "type": "item.started",
+                    "item": {"id": "p0", "type": "command_execution", "command": "a"},
+                },
+            ),
+            (
+                11.0,
+                {
+                    "type": "item.started",
+                    "item": {"id": "p1", "type": "command_execution", "command": "b"},
+                },
+            ),
+            (
+                14.0,
+                {
+                    "type": "item.completed",
+                    "item": {
+                        "id": "p0",
+                        "type": "command_execution",
+                        "command": "a",
+                        "exit_code": 0,
+                    },
+                },
+            ),
+            (
+                15.0,
+                {
+                    "type": "item.completed",
+                    "item": {
+                        "id": "p1",
+                        "type": "command_execution",
+                        "command": "b",
+                        "exit_code": 0,
+                    },
+                },
+            ),
+            (
+                15.5,
+                {
+                    "type": "item.completed",
+                    "item": {"id": "p2", "type": "agent_message", "text": "done"},
+                },
+            ),
+        ]
+    )
+    par_report = CodexHarness()._read(par, ctx)
+    assert [
+        t.duration_seconds for t in par_report.transcript if t.role == "tool_use"
+    ] == [pytest.approx(4.0), pytest.approx(4.0)]
+    # Union of [10.0, 14.0] and [11.0, 15.0] is 5.0s, strictly less than 8.0s sum.
+    assert par_report.tool_seconds == pytest.approx(5.0)
+
+
+def test_codex_tool_time_excludes_non_tool_items(tmp_path: Path) -> None:
+    proc = _codex_timed_proc(
+        [
+            (1.0, {"type": "item.started", "item": {"id": "r1", "type": "reasoning"}}),
+            (
+                3.0,
+                {
+                    "type": "item.completed",
+                    "item": {"id": "r1", "type": "reasoning", "text": "thinking"},
+                },
+            ),
+            (3.5, {"type": "item.started", "item": {"id": "t1", "type": "todo_list"}}),
+            (
+                4.5,
+                {
+                    "type": "item.completed",
+                    "item": {"id": "t1", "type": "todo_list", "items": []},
+                },
+            ),
+            (
+                4.6,
+                {
+                    "type": "item.completed",
+                    "item": {"id": "e1", "type": "error", "message": "warn"},
+                },
+            ),
+            (
+                5.0,
+                {
+                    "type": "item.completed",
+                    "item": {"id": "m1", "type": "agent_message", "text": "all set"},
+                },
+            ),
+        ]
+    )
+    report = CodexHarness()._read(proc, run_context(isolated_home=str(tmp_path)))
+
+    assert [t.role for t in report.transcript] == ["assistant"]
+    assert report.tool_seconds == 0.0
+
+
+def test_codex_tool_time_zero_tool_clean_run_vs_untimed_mock(tmp_path: Path) -> None:
+    ctx = run_context(isolated_home=str(tmp_path))
+    live_zero = _codex_timed_proc(
+        [
+            (
+                1.0,
+                {
+                    "type": "item.completed",
+                    "item": {"id": "m1", "type": "agent_message", "text": "ok"},
+                },
+            )
+        ]
+    )
+    assert CodexHarness()._read(live_zero, ctx).tool_seconds == 0.0
+
+    live_unparsed = ProcessResult(
+        stdout="not-json",
+        stderr="",
+        returncode=1,
+        timed_out=False,
+        stdout_lines=[(1.0, "not-json")],
+    )
+    assert CodexHarness()._read(live_unparsed, ctx).tool_seconds is None
+
+    untimed_with_tools = ProcessResult(
+        stdout="\n".join(
+            json.dumps(ev)
+            for ev in [
+                {
+                    "type": "item.started",
+                    "item": {"id": "i0", "type": "command_execution", "command": "ls"},
+                },
+                {
+                    "type": "item.completed",
+                    "item": {
+                        "id": "i0",
+                        "type": "command_execution",
+                        "command": "ls",
+                        "exit_code": 0,
+                    },
+                },
+            ]
+        ),
+        stderr="",
+        returncode=0,
+        timed_out=False,
+    )
+    report = CodexHarness()._read(untimed_with_tools, ctx)
+    assert report.tool_seconds is None
+    assert [t.duration_seconds for t in report.transcript if t.role == "tool_use"] == [
+        None
+    ]
+
+
+def test_codex_tool_time_closes_hung_tool_on_timeout_without_mixing_clocks(
+    tmp_path: Path,
+) -> None:
+    # Root rollout has epoch ms for tool 1; tool 2 hangs until monotonic timeout.
+    _write_rollout(
+        tmp_path,
+        [
+            {"type": "session_meta", "payload": {"id": "root-1", "source": "exec"}},
+            {
+                "type": "event_msg",
+                "payload": {
+                    "type": "item_completed",
+                    "started_at_ms": 1_700_000_000_000,
+                    "completed_at_ms": 1_700_000_002_000,
+                    "item": {"id": "i0", "type": "CommandExecution"},
+                },
+            },
+        ],
+    )
+    proc = _codex_timed_proc(
+        [
+            (
+                10.0,
+                {
+                    "type": "item.started",
+                    "item": {"id": "i0", "type": "command_execution", "command": "a"},
+                },
+            ),
+            (
+                12.0,
+                {
+                    "type": "item.completed",
+                    "item": {
+                        "id": "i0",
+                        "type": "command_execution",
+                        "command": "a",
+                        "exit_code": 0,
+                    },
+                },
+            ),
+            (
+                14.0,
+                {
+                    "type": "item.started",
+                    "item": {
+                        "id": "i1",
+                        "type": "command_execution",
+                        "command": "hang",
+                    },
+                },
+            ),
+        ],
+        timed_out=True,
+        end_monotonic=21.0,
+    )
+    report = CodexHarness()._read(proc, run_context(isolated_home=str(tmp_path)))
+
+    # Pure monotonic union: [10.0, 12.0] + [14.0, 21.0] = 9.0s.
+    assert report.tool_seconds == pytest.approx(9.0)
+
+
+def test_codex_tool_time_prefers_root_rollout_started_and_completed_ms(
+    tmp_path: Path,
+) -> None:
+    _write_rollout(
+        tmp_path,
+        [
+            {"type": "session_meta", "payload": {"id": "root-1", "source": "exec"}},
+            {
+                "type": "event_msg",
+                "payload": {
+                    "type": "item_completed",
+                    "started_at_ms": 0,
+                    "completed_at_ms": 9_000,
+                    "item": {"id": "r0", "type": "Reasoning"},
+                },
+            },
+            {
+                "type": "event_msg",
+                "payload": {
+                    "type": "item_completed",
+                    "started_at_ms": 1_000,
+                    "completed_at_ms": 4_000,
+                    "item": {"id": "i0", "type": "CommandExecution"},
+                },
+            },
+            {
+                "type": "event_msg",
+                "payload": {
+                    "type": "item_completed",
+                    "started_at_ms": 2_500,
+                    "completed_at_ms": 5_000,
+                    "item": {"id": "i1", "type": "FileChange"},
+                },
+            },
+            {
+                "type": "event_msg",
+                "payload": {
+                    "type": "item_completed",
+                    "started_at_ms": 5_000,
+                    "completed_at_ms": 8_000,
+                    "item": {"id": "m0", "type": "AgentMessage"},
+                },
+            },
+        ],
+    )
+    # Instant file_change skips item.started on stdout; rollout still captures both.
+    proc = _codex_timed_proc(
+        [
+            (
+                10.0,
+                {
+                    "type": "item.started",
+                    "item": {"id": "i0", "type": "command_execution", "command": "ls"},
+                },
+            ),
+            (
+                13.0,
+                {
+                    "type": "item.completed",
+                    "item": {
+                        "id": "i0",
+                        "type": "command_execution",
+                        "command": "ls",
+                        "exit_code": 0,
+                    },
+                },
+            ),
+            (
+                14.0,
+                {
+                    "type": "item.completed",
+                    "item": {"id": "i1", "type": "file_change", "changes": []},
+                },
+            ),
+            (
+                15.0,
+                {
+                    "type": "item.completed",
+                    "item": {"id": "m0", "type": "agent_message", "text": "done"},
+                },
+            ),
+        ]
+    )
+    report = CodexHarness()._read(proc, run_context(isolated_home=str(tmp_path)))
+
+    tool_turns = [t for t in report.transcript if t.role == "tool_use"]
+    assert [t.duration_seconds for t in tool_turns] == [
+        pytest.approx(3.0),
+        pytest.approx(2.5),
+    ]
+    # Rollout union of [1.0, 4.0] and [2.5, 5.0] is 4.0s (Reasoning/AgentMessage ignored).
+    assert report.tool_seconds == pytest.approx(4.0)
+
+
+def test_codex_tool_time_skips_subagent_rollouts(tmp_path: Path) -> None:
+    _write_rollout(
+        tmp_path,
+        [
+            {"type": "session_meta", "payload": {"id": "root-1", "source": "exec"}},
+            {"type": "turn_context", "payload": {"model": "gpt-root"}},
+            {
+                "type": "event_msg",
+                "payload": {
+                    "type": "item_completed",
+                    "started_at_ms": 1_000,
+                    "completed_at_ms": 5_000,
+                    "item": {"id": "c0", "type": "SubAgentActivity"},
+                },
+            },
+        ],
+        name="rollout-2026-12-05T01-00-00-root.jsonl",
+    )
+    _write_rollout(
+        tmp_path,
+        [
+            {
+                "type": "session_meta",
+                "payload": {
+                    "id": "sub-1",
+                    "parent_thread_id": "root-1",
+                    "source": "exec",
+                },
+            },
+            {"type": "turn_context", "payload": {"model": "gpt-sub-1"}},
+            {
+                "type": "event_msg",
+                "payload": {
+                    "type": "item_completed",
+                    "started_at_ms": 2_000,
+                    "completed_at_ms": 9_000,
+                    "item": {"id": "s0", "type": "CommandExecution"},
+                },
+            },
+        ],
+        name="rollout-2026-12-05T01-00-01-sub1.jsonl",
+    )
+    _write_rollout(
+        tmp_path,
+        [
+            {
+                "type": "session_meta",
+                "payload": {
+                    "id": "sub-2",
+                    "source": {"subagent": {"thread_spawn": {"depth": 1}}},
+                },
+            },
+            {"type": "turn_context", "payload": {"model": "gpt-sub-2"}},
+            {
+                "type": "event_msg",
+                "payload": {
+                    "type": "item_completed",
+                    "started_at_ms": 3_000,
+                    "completed_at_ms": 12_000,
+                    "item": {"id": "s1", "type": "CommandExecution"},
+                },
+            },
+        ],
+        name="rollout-2026-12-05T01-00-02-sub2.jsonl",
+    )
+    stdout = json.dumps(
+        {
+            "type": "item.completed",
+            "item": {"id": "c0", "type": "collab_tool_call", "status": "completed"},
+        }
+    )
+    proc = ProcessResult(stdout=stdout, stderr="", returncode=0, timed_out=False)
+    report = CodexHarness()._read(proc, run_context(isolated_home=str(tmp_path)))
+
+    assert report.resolved_model == "gpt-root"
+    assert report.tool_seconds == pytest.approx(4.0)
+
+
+def test_codex_tool_time_rollout_duration_fallback_and_zero_tool_rollout(
+    tmp_path: Path,
+) -> None:
+    _write_rollout(
+        tmp_path,
+        [
+            {"type": "session_meta", "payload": {"id": "root-old", "source": "exec"}},
+            {
+                "type": "event_msg",
+                "payload": {
+                    "type": "item_completed",
+                    "item": {
+                        "id": "i0",
+                        "type": "CommandExecution",
+                        "duration": {"secs": 1, "nanos": 250_000_000},
+                    },
+                },
+            },
+            {
+                "type": "event_msg",
+                "payload": {
+                    "type": "item_completed",
+                    "item": {
+                        "id": "i1",
+                        "type": "McpToolCall",
+                        "duration": {"secs": 0, "nanos": 500_000_000},
+                    },
+                },
+            },
+            {
+                "type": "event_msg",
+                "payload": {
+                    "type": "item_completed",
+                    "item": {
+                        "id": "i_bad",
+                        "type": "CommandExecution",
+                        "duration": {"secs": -1, "nanos": 0},
+                    },
+                },
+            },
+        ],
+    )
+    stdout = "\n".join(
+        json.dumps(ev)
+        for ev in [
+            {
+                "type": "item.completed",
+                "item": {
+                    "id": "i0",
+                    "type": "command_execution",
+                    "command": "ls",
+                    "exit_code": 0,
+                },
+            },
+            {
+                "type": "item.completed",
+                "item": {
+                    "id": "i1",
+                    "type": "mcp_tool_call",
+                    "server": "echo",
+                    "tool": "hi",
+                    "result": "ok",
+                },
+            },
+        ]
+    )
+    proc = ProcessResult(stdout=stdout, stderr="", returncode=0, timed_out=False)
+    report = CodexHarness()._read(proc, run_context(isolated_home=str(tmp_path)))
+
+    assert report.tool_seconds == pytest.approx(1.75)
+    assert [t.duration_seconds for t in report.transcript if t.role == "tool_use"] == [
+        pytest.approx(1.25),
+        pytest.approx(0.5),
+    ]
+
+    # Clean offline zero-tool run with root rollout events -> 0.0s.
+    zero_home = tmp_path / "zero"
+    _write_rollout(
+        zero_home,
+        [
+            {"type": "session_meta", "payload": {"id": "root-zero", "source": "exec"}},
+            {
+                "type": "event_msg",
+                "payload": {
+                    "type": "item_completed",
+                    "started_at_ms": 1_000,
+                    "completed_at_ms": 2_000,
+                    "item": {"id": "m0", "type": "AgentMessage"},
+                },
+            },
+        ],
+    )
+    zero_proc = ProcessResult(
+        stdout=json.dumps(
+            {
+                "type": "item.completed",
+                "item": {"id": "m0", "type": "agent_message", "text": "no tools"},
+            }
+        ),
+        stderr="",
+        returncode=0,
+        timed_out=False,
+    )
+    zero_report = CodexHarness()._read(
+        zero_proc, run_context(isolated_home=str(zero_home))
+    )
+    assert zero_report.tool_seconds == 0.0

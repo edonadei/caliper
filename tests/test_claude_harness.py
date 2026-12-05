@@ -1221,3 +1221,349 @@ def test_claude_judge_cli_version_probes_the_claude_a_prompt_reaches(
 
     assert ClaudeCodeHarness().cli_version(prompt=True) == "2.1.281 (Claude Code)"
     assert probes == [[str(claude), "--version"]]
+
+
+def _claude_timed_proc(
+    pairs: list[tuple[float, dict]],
+    *,
+    timed_out: bool = False,
+    end_monotonic: float | None = None,
+) -> ProcessResult:
+    lines = [(ts, json.dumps(ev)) for ts, ev in pairs]
+    stdout = "\n".join(line for _, line in lines)
+    return ProcessResult(
+        stdout=stdout,
+        stderr="",
+        returncode=124 if timed_out else 0,
+        timed_out=timed_out,
+        stdout_lines=lines,
+        end_monotonic=end_monotonic,
+    )
+
+
+def _claude_tool_use(
+    tid: str,
+    name: str = "Bash",
+    inp: dict | None = None,
+    *,
+    parent_tool_use_id: str | None = None,
+) -> dict:
+    return {
+        "type": "assistant",
+        "parent_tool_use_id": parent_tool_use_id,
+        "message": {
+            "content": [
+                {
+                    "type": "tool_use",
+                    "id": tid,
+                    "name": name,
+                    "input": inp or {"command": "echo ok"},
+                }
+            ]
+        },
+    }
+
+
+def _claude_tool_result(
+    tid: str,
+    content: str = "ok",
+    *,
+    parent_tool_use_id: str | None = None,
+) -> dict:
+    return {
+        "type": "user",
+        "parent_tool_use_id": parent_tool_use_id,
+        "message": {
+            "content": [{"type": "tool_result", "tool_use_id": tid, "content": content}]
+        },
+    }
+
+
+def test_claude_tool_time_sequential_calls() -> None:
+    proc = _claude_timed_proc(
+        [
+            (10.0, _claude_tool_use("t1", "Bash")),
+            (12.5, _claude_tool_result("t1", "a")),
+            (14.0, _claude_tool_use("t2", "Read", {"path": "x.py"})),
+            (15.5, _claude_tool_result("t2", "b")),
+            (16.0, {"type": "result", "result": "done"}),
+        ]
+    )
+    report = ClaudeCodeHarness()._read(proc, run_context())
+
+    tool_turns = [t for t in report.transcript if t.role == "tool_use"]
+    assert [t.duration_seconds for t in tool_turns] == [
+        pytest.approx(2.5),
+        pytest.approx(1.5),
+    ]
+    assert report.tool_seconds == pytest.approx(4.0)
+
+
+def test_claude_tool_time_parallel_overlapping_calls() -> None:
+    proc = _claude_timed_proc(
+        [
+            (10.0, _claude_tool_use("t1", "Bash")),
+            (11.0, _claude_tool_use("t2", "Read")),
+            (14.0, _claude_tool_result("t1", "a")),
+            (15.5, _claude_tool_result("t2", "b")),
+            (16.0, {"type": "result", "result": "done"}),
+        ]
+    )
+    report = ClaudeCodeHarness()._read(proc, run_context())
+
+    tool_turns = [t for t in report.transcript if t.role == "tool_use"]
+    assert [t.duration_seconds for t in tool_turns] == [
+        pytest.approx(4.0),
+        pytest.approx(4.5),
+    ]
+    # Wall union of [10.0, 14.0] and [11.0, 15.5] is 5.5, strictly less than 8.5 sum.
+    assert report.tool_seconds == pytest.approx(5.5)
+
+
+def test_claude_tool_time_excludes_subagent_calls() -> None:
+    proc = _claude_timed_proc(
+        [
+            (10.0, _claude_tool_use("t_agent", "Agent", {"prompt": "work"})),
+            (
+                12.0,
+                _claude_tool_use("t_sub", "Bash", parent_tool_use_id="t_agent"),
+            ),
+            (
+                15.0,
+                _claude_tool_result("t_sub", "sub ok", parent_tool_use_id="t_agent"),
+            ),
+            (20.0, _claude_tool_result("t_agent", "agent done")),
+            (21.0, {"type": "result", "result": "done"}),
+        ]
+    )
+    report = ClaudeCodeHarness()._read(proc, run_context())
+
+    tool_turns = [t for t in report.transcript if t.role == "tool_use"]
+    assert [t.duration_seconds for t in tool_turns] == [
+        pytest.approx(10.0),
+        pytest.approx(3.0),
+    ]
+    # Subagent tool interval is nested inside Agent and must not be double-counted.
+    assert report.tool_seconds == pytest.approx(10.0)
+
+
+def test_claude_tool_time_zero_tool_clean_run_vs_untimed_mock() -> None:
+    live_zero = _claude_timed_proc(
+        [
+            (1.0, {"type": "system", "subtype": "init"}),
+            (
+                1.5,
+                {
+                    "type": "assistant",
+                    "message": {"content": [{"type": "text", "text": "hello"}]},
+                },
+            ),
+            (2.0, {"type": "result", "result": "hello"}),
+        ]
+    )
+    assert ClaudeCodeHarness()._read(live_zero, run_context()).tool_seconds == 0.0
+
+    live_unparsed = ProcessResult(
+        stdout="not-json",
+        stderr="",
+        returncode=1,
+        timed_out=False,
+        stdout_lines=[(1.0, "not-json")],
+    )
+    assert ClaudeCodeHarness()._read(live_unparsed, run_context()).tool_seconds is None
+
+    untimed_with_tools = ProcessResult(
+        stdout="\n".join(
+            json.dumps(ev)
+            for ev in [
+                _claude_tool_use("t1", "Bash"),
+                _claude_tool_result("t1", "ok"),
+                {"type": "result", "result": "done"},
+            ]
+        ),
+        stderr="",
+        returncode=0,
+        timed_out=False,
+    )
+    report = ClaudeCodeHarness()._read(untimed_with_tools, run_context())
+    assert report.tool_seconds is None
+    assert [t.duration_seconds for t in report.transcript if t.role == "tool_use"] == [
+        None
+    ]
+
+
+def test_claude_tool_time_closes_hung_tool_on_timeout() -> None:
+    proc = _claude_timed_proc(
+        [
+            (10.0, _claude_tool_use("t1", "Bash")),
+            (12.0, _claude_tool_result("t1", "done")),
+            (14.0, _claude_tool_use("t2", "Bash")),
+            (
+                15.0,
+                _claude_tool_use("t_sub", "Read", parent_tool_use_id="t2"),
+            ),
+        ],
+        timed_out=True,
+        end_monotonic=22.0,
+    )
+    report = ClaudeCodeHarness()._read(proc, run_context())
+
+    tool_turns = [t for t in report.transcript if t.role == "tool_use"]
+    assert [t.duration_seconds for t in tool_turns] == [
+        pytest.approx(2.0),
+        pytest.approx(8.0),
+        pytest.approx(7.0),
+    ]
+    # Top-level intervals [10.0, 12.0] and [14.0, 22.0] => 10.0s (subagent excluded).
+    assert report.tool_seconds == pytest.approx(10.0)
+
+
+def test_claude_tool_time_falls_back_to_persisted_session_jsonl(tmp_path: Path) -> None:
+    session_id = "sess-42"
+    proj = tmp_path / ".claude" / "projects" / "-work"
+    proj.mkdir(parents=True)
+    session_rows = [
+        # Planted history turn must not be counted.
+        {
+            "type": "assistant",
+            "timestamp": "2026-12-05T14:59:00.000Z",
+            "message": {
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": "toolu_planted_1",
+                        "name": "Bash",
+                        "input": {},
+                    }
+                ]
+            },
+        },
+        {
+            "type": "user",
+            "timestamp": "2026-12-05T14:59:50.000Z",
+            "message": {
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "toolu_planted_1",
+                        "content": "planted",
+                    }
+                ]
+            },
+        },
+        {
+            "type": "assistant",
+            "timestamp": "2026-12-05T15:00:00.000Z",
+            "message": {
+                "content": [
+                    {"type": "tool_use", "id": "t1", "name": "Bash", "input": {}}
+                ]
+            },
+        },
+        {
+            "type": "assistant",
+            "timestamp": "2026-12-05T15:00:01.000Z",
+            "message": {
+                "content": [
+                    {"type": "tool_use", "id": "t2", "name": "Read", "input": {}}
+                ]
+            },
+        },
+        {
+            "type": "assistant",
+            "isSidechain": True,
+            "timestamp": "2026-12-05T15:00:01.500Z",
+            "message": {
+                "content": [
+                    {"type": "tool_use", "id": "t_sub", "name": "Grep", "input": {}}
+                ]
+            },
+        },
+        {
+            "type": "user",
+            "timestamp": "2026-12-05T15:00:03.000Z",
+            "message": {
+                "content": [
+                    {"type": "tool_result", "tool_use_id": "t1", "content": "a"}
+                ]
+            },
+        },
+        {
+            "type": "user",
+            "timestamp": "2026-12-05T15:00:04.500Z",
+            "message": {
+                "content": [
+                    {"type": "tool_result", "tool_use_id": "t2", "content": "b"}
+                ]
+            },
+        },
+        {
+            "type": "user",
+            "isSidechain": True,
+            "timestamp": "2026-12-05T15:00:06.000Z",
+            "message": {
+                "content": [
+                    {"type": "tool_result", "tool_use_id": "t_sub", "content": "c"}
+                ]
+            },
+        },
+    ]
+    (proj / f"{session_id}.jsonl").write_text(
+        "\n".join(json.dumps(r) for r in session_rows) + "\n", encoding="utf-8"
+    )
+
+    stdout = "\n".join(
+        json.dumps(ev)
+        for ev in [
+            {"type": "system", "subtype": "init", "session_id": session_id},
+            _claude_tool_use("t1", "Bash"),
+            _claude_tool_use("t2", "Read"),
+            _claude_tool_use("t_sub", "Grep", parent_tool_use_id="t1"),
+            _claude_tool_result("t1", "a"),
+            _claude_tool_result("t2", "b"),
+            _claude_tool_result("t_sub", "c", parent_tool_use_id="t1"),
+            {"type": "result", "session_id": session_id, "result": "done"},
+        ]
+    )
+    proc = ProcessResult(stdout=stdout, stderr="", returncode=0, timed_out=False)
+    report = ClaudeCodeHarness()._read(proc, run_context(isolated_home=str(tmp_path)))
+
+    tool_turns = [t for t in report.transcript if t.role == "tool_use"]
+    assert [t.duration_seconds for t in tool_turns] == [
+        pytest.approx(3.0),
+        pytest.approx(3.5),
+        pytest.approx(4.5),
+    ]
+    # Union of top-level [0.0, 3.0] and [1.0, 4.5] is 4.5s (sidechain + planted ignored).
+    assert report.tool_seconds == pytest.approx(4.5)
+
+
+def test_claude_tool_time_session_jsonl_zero_tool_run(tmp_path: Path) -> None:
+    session_id = "sess-zero"
+    proj = tmp_path / ".claude" / "projects" / "-work"
+    proj.mkdir(parents=True)
+    rows = [
+        {
+            "type": "assistant",
+            "timestamp": "2026-12-05T15:00:00.000Z",
+            "message": {"content": [{"type": "text", "text": "No tools needed."}]},
+        }
+    ]
+    (proj / f"{session_id}.jsonl").write_text(
+        "\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8"
+    )
+    stdout = "\n".join(
+        json.dumps(ev)
+        for ev in [
+            {"type": "system", "subtype": "init", "session_id": session_id},
+            {
+                "type": "assistant",
+                "message": {"content": [{"type": "text", "text": "No tools needed."}]},
+            },
+            {"type": "result", "session_id": session_id, "result": "No tools needed."},
+        ]
+    )
+    proc = ProcessResult(stdout=stdout, stderr="", returncode=0, timed_out=False)
+    report = ClaudeCodeHarness()._read(proc, run_context(isolated_home=str(tmp_path)))
+
+    assert report.tool_seconds == 0.0

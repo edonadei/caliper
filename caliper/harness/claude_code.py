@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -11,6 +13,7 @@ import threading
 import time
 import unicodedata
 import uuid
+from datetime import datetime
 from functools import partial
 from pathlib import Path
 
@@ -381,18 +384,42 @@ class ClaudeCodeHarness(base.CliHarness):
         self, proc: base.ProcessResult, ctx: base.RunContext | None = None
     ) -> base.AgentReport:
         report, init, first_result = base.AgentReport(), None, None
-        for ev in stream_events(proc.stdout):
+        session_id: str | None = None
+        pending: dict[str, tuple[float | None, base.ConversationTurn, bool]] = {}
+        turns_by_id: dict[str, base.ConversationTurn] = {}
+        top_intervals: list[tuple[float, float]] = []
+        seen_top_tool = False
+        events = (
+            base.timed_stream_events(proc)
+            if proc.stdout_lines is not None
+            else ((None, ev) for ev in stream_events(proc.stdout))
+        )
+        for ts, ev in events:
+            if session_id is None:
+                raw_sid = ev.get("session_id") or ev.get("sessionId")
+                if isinstance(raw_sid, str) and raw_sid:
+                    session_id = raw_sid
             etype = ev.get("type", "")
+            is_top = ev.get("parent_tool_use_id") is None
             if etype == "system" and ev.get("subtype") == "init":
                 init = init or ev
             elif etype == "assistant":
-                for blk in ev.get("message", {}).get("content", []):
+                msg = ev.get("message")
+                content = msg.get("content", []) if isinstance(msg, dict) else []
+                for blk in content if isinstance(content, list) else ():
+                    if not isinstance(blk, dict):
+                        continue
                     if (btype := blk.get("type")) == "text":
                         report.say(blk["text"], final=False)
                     elif btype == "tool_use":
-                        report.tool(blk.get("name"), blk.get("input"))
+                        turn = report.tool(blk.get("name"), blk.get("input"))
+                        seen_top_tool |= is_top
+                        if isinstance(tid := blk.get("id"), str) and tid:
+                            pending[tid] = (ts, turn, is_top)
+                            turns_by_id[tid] = turn
             elif etype in ("user", "tool_result"):
-                raw_c = ev.get("message", {}).get("content")
+                msg = ev.get("message")
+                raw_c = msg.get("content") if isinstance(msg, dict) else None
                 blocks = [ev] if etype == "tool_result" else raw_c
                 for blk in blocks if isinstance(blocks, list) else ():
                     if not (isinstance(blk, dict) and blk.get("type") == "tool_result"):
@@ -402,6 +429,16 @@ class ClaudeCodeHarness(base.CliHarness):
                         parts = (c.get("text", "") for c in val if isinstance(c, dict))
                         val = " ".join(parts)
                     report.tool_result(val)
+                    tid = blk.get("tool_use_id")
+                    if (
+                        isinstance(tid, str)
+                        and (entry := pending.pop(tid, None)) is not None
+                    ):
+                        start_ts, turn, entry_top = entry
+                        if start_ts is not None and ts is not None and ts >= start_ts:
+                            turn.duration_seconds = base.valid_seconds(ts - start_ts)
+                            if entry_top:
+                                top_intervals.append((start_ts, ts))
             elif etype == "result":
                 report.final_output = res = ev.get("result", "")
                 first_result = first_result or ev
@@ -414,6 +451,29 @@ class ClaudeCodeHarness(base.CliHarness):
                         msg = f"API error {code}: {msg}".strip()
                     if msg:
                         report.cli_errors.append(msg)
+        if proc.timed_out and proc.end_monotonic is not None:
+            for start_ts, turn, entry_top in pending.values():
+                if start_ts is not None and proc.end_monotonic >= start_ts:
+                    turn.duration_seconds = base.valid_seconds(
+                        proc.end_monotonic - start_ts
+                    )
+                    if entry_top:
+                        top_intervals.append((start_ts, proc.end_monotonic))
+        session_had_ts = False
+        if proc.stdout_lines is None and ctx is not None and session_id is not None:
+            sess_intervals, sess_seen_top, session_had_ts = _session_jsonl_timing(
+                self.attempt_config_home(ctx), session_id, turns_by_id
+            )
+            top_intervals.extend(sess_intervals)
+            seen_top_tool |= sess_seen_top
+        if top_intervals:
+            report.read_tool_seconds = partial(base.merge_intervals, top_intervals)
+        elif (
+            not seen_top_tool
+            and (proc.stdout_lines is not None or session_had_ts)
+            and (bool(report.transcript) or first_result is not None)
+        ):
+            report.read_tool_seconds = lambda: 0.0
         if first_result and isinstance(u := first_result.get("usage"), dict):
             cache = ("cache_read_input_tokens", "cache_creation_input_tokens")
             report.read_usage = partial(base.sum_usage, [u], cache=cache)
@@ -430,3 +490,86 @@ class ClaudeCodeHarness(base.CliHarness):
             if isinstance(skills := init.get("skills"), list):
                 report.exposed_skills = [s for s in skills if isinstance(s, str)]
         return report
+
+
+def _iso_epoch(raw: object) -> float | None:
+    if not isinstance(raw, str) or not raw:
+        return None
+    normalized = f"{raw[:-1]}+00:00" if raw.endswith(("Z", "z")) else raw
+    with contextlib.suppress(ValueError):
+        ts = datetime.fromisoformat(normalized).timestamp()
+        return ts if math.isfinite(ts) else None
+    return None
+
+
+def _session_jsonl_timing(
+    config_home: Path,
+    session_id: str,
+    turns_by_id: dict[str, base.ConversationTurn],
+) -> tuple[list[tuple[float, float]], bool, bool]:
+    """Read tool intervals from a persisted Claude session JSONL when untimed."""
+    projects = config_home / "projects"
+    if (
+        not projects.is_dir()
+        or Path(session_id).name != session_id
+        or session_id in (".", "..")
+    ):
+        return [], False, False
+    matches = sorted(projects.glob(f"*/{session_id}.jsonl"))
+    if not matches:
+        return [], False, False
+    pending: dict[str, tuple[float, bool]] = {}
+    intervals: list[tuple[float, float]] = []
+    seen_top = had_ts = False
+    for path in matches:
+        with contextlib.suppress(OSError, UnicodeDecodeError):
+            for ev in base.stream_events(path.read_text("utf-8")):
+                row_ts = _iso_epoch(ev.get("timestamp"))
+                if row_ts is not None:
+                    had_ts = True
+                etype = ev.get("type")
+                msg = ev.get("message")
+                content = msg.get("content") if isinstance(msg, dict) else None
+                if not isinstance(content, list):
+                    continue
+                if etype == "assistant":
+                    is_top = (
+                        not ev.get("isSidechain")
+                        and ev.get("parent_tool_use_id") is None
+                        and ev.get("parentToolUseId") is None
+                    )
+                    for blk in content:
+                        if not (
+                            isinstance(blk, dict) and blk.get("type") == "tool_use"
+                        ):
+                            continue
+                        tid = blk.get("id")
+                        if isinstance(tid, str) and tid.startswith(
+                            _ClaudeSession.call_prefix
+                        ):
+                            continue
+                        seen_top |= is_top
+                        if isinstance(tid, str) and tid and row_ts is not None:
+                            pending[tid] = (row_ts, is_top)
+                elif etype == "user":
+                    for blk in content:
+                        if not (
+                            isinstance(blk, dict) and blk.get("type") == "tool_result"
+                        ):
+                            continue
+                        tid = blk.get("tool_use_id")
+                        if (
+                            isinstance(tid, str)
+                            and (entry := pending.pop(tid, None)) is not None
+                            and row_ts is not None
+                        ):
+                            start_ts, entry_top = entry
+                            if row_ts >= start_ts:
+                                dur = base.valid_seconds(row_ts - start_ts)
+                                if (
+                                    turn := turns_by_id.get(tid)
+                                ) is not None and turn.duration_seconds is None:
+                                    turn.duration_seconds = dur
+                                if entry_top:
+                                    intervals.append((start_ts, row_ts))
+    return intervals, seen_top, had_ts

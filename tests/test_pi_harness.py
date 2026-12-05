@@ -13,7 +13,11 @@ from conftest import patch_cli_calls, run_context
 
 from caliper.backends import mcp_server_of
 from caliper.environment import resolve_environment
-from caliper.harness.base import HarnessConfigurationError, LoginRequired
+from caliper.harness.base import (
+    HarnessConfigurationError,
+    LoginRequired,
+    ProcessResult,
+)
 from caliper.harness.pi import JUDGE_FLAGS, PiHarness, _windows_bash
 from caliper.harness.refusal import RefusalKind
 from caliper.schema.spec import EvalSpec, McpServer, TaskSpec
@@ -1614,3 +1618,346 @@ def test_pi_isolated_run_excludes_user_customizations(monkeypatch, tmp_path) -> 
     assert not (staged / "skills" / "helper").exists()
     assert not (staged / "AGENTS.md").exists()
     assert result.loaded_user_customizations is None
+
+
+def _pi_timed_proc(
+    pairs: list[tuple[float, dict]],
+    *,
+    timed_out: bool = False,
+    end_monotonic: float | None = None,
+) -> ProcessResult:
+    lines = [(ts, json.dumps(ev)) for ts, ev in pairs]
+    stdout = "\n".join(line for _, line in lines)
+    return ProcessResult(
+        stdout=stdout,
+        stderr="",
+        returncode=124 if timed_out else 0,
+        timed_out=timed_out,
+        stdout_lines=lines,
+        end_monotonic=end_monotonic,
+    )
+
+
+def test_pi_tool_time_live_sequential_and_parallel_union() -> None:
+    seq = _pi_timed_proc(
+        [
+            (
+                10.0,
+                {
+                    "type": "tool_execution_start",
+                    "toolCallId": "c1",
+                    "toolName": "bash",
+                    "args": {"command": "a"},
+                },
+            ),
+            (
+                12.0,
+                {
+                    "type": "tool_execution_end",
+                    "toolCallId": "c1",
+                    "toolName": "bash",
+                    "result": {"content": [{"type": "text", "text": "ok"}]},
+                    "durationMs": 1950,
+                },
+            ),
+            (
+                13.0,
+                {
+                    "type": "tool_execution_start",
+                    "toolCallId": "c2",
+                    "toolName": "read",
+                    "args": {"path": "x.txt"},
+                },
+            ),
+            (
+                15.5,
+                {
+                    "type": "tool_execution_end",
+                    "toolCallId": "c2",
+                    "toolName": "read",
+                    "result": {"content": [{"type": "text", "text": "data"}]},
+                    "durationMs": 2480,
+                },
+            ),
+            (16.0, _pi_message_end(text="done")),
+        ]
+    )
+    seq_report = PiHarness()._read(seq, run_context())
+    assert seq_report.tool_seconds == pytest.approx(4.5)
+    assert [
+        t.duration_seconds for t in seq_report.transcript if t.role == "tool_use"
+    ] == [pytest.approx(1.95), pytest.approx(2.48)]
+
+    par = _pi_timed_proc(
+        [
+            (
+                10.0,
+                {
+                    "type": "tool_execution_start",
+                    "toolCallId": "p1",
+                    "toolName": "bash",
+                    "args": {},
+                },
+            ),
+            (
+                10.5,
+                {
+                    "type": "tool_execution_start",
+                    "toolCallId": "p2",
+                    "toolName": "read",
+                    "args": {},
+                },
+            ),
+            (
+                13.0,
+                {
+                    "type": "tool_execution_end",
+                    "toolCallId": "p2",
+                    "toolName": "read",
+                    "result": "r2",
+                    "durationMs": 2400,
+                },
+            ),
+            (
+                14.0,
+                {
+                    "type": "tool_execution_end",
+                    "toolCallId": "p1",
+                    "toolName": "bash",
+                    "result": "r1",
+                    "durationMs": 3900,
+                },
+            ),
+            (14.5, _pi_message_end(text="done")),
+        ]
+    )
+    par_report = PiHarness()._read(par, run_context())
+    assert [
+        t.duration_seconds for t in par_report.transcript if t.role == "tool_use"
+    ] == [pytest.approx(3.9), pytest.approx(2.4)]
+    # Live union of [10.0, 14.0] and [10.5, 13.0] is 4.0s (< 6.3s native sum).
+    assert par_report.tool_seconds == pytest.approx(4.0)
+
+
+def test_pi_tool_time_excludes_nested_parent_tool_call_id() -> None:
+    events = [
+        (
+            10.0,
+            {
+                "type": "tool_execution_start",
+                "toolCallId": "call_1",
+                "toolName": "codemode",
+                "args": {"code": "run()"},
+            },
+        ),
+        (
+            11.0,
+            {
+                "type": "tool_execution_start",
+                "toolCallId": "call_1/1",
+                "parentToolCallId": "call_1",
+                "toolName": "mcp__my_echo__secret_word",
+                "args": {},
+            },
+        ),
+        (
+            14.0,
+            {
+                "type": "tool_execution_end",
+                "toolCallId": "call_1/1",
+                "parentToolCallId": "call_1",
+                "toolName": "mcp__my_echo__secret_word",
+                "result": "caliper",
+                "durationMs": 3000,
+            },
+        ),
+        (
+            15.0,
+            {
+                "type": "tool_execution_end",
+                "toolCallId": "call_1",
+                "toolName": "codemode",
+                "result": "caliper",
+                "durationMs": 5000,
+            },
+        ),
+        (15.5, _pi_message_end(text="caliper")),
+    ]
+    live_report = PiHarness()._read(_pi_timed_proc(events), run_context())
+    assert [
+        t.duration_seconds for t in live_report.transcript if t.role == "tool_use"
+    ] == [pytest.approx(5.0), pytest.approx(3.0)]
+    assert live_report.tool_seconds == pytest.approx(5.0)
+
+    offline_proc = ProcessResult(
+        stdout="\n".join(json.dumps(ev) for _, ev in events),
+        stderr="",
+        returncode=0,
+        timed_out=False,
+    )
+    offline_report = PiHarness()._read(offline_proc, run_context())
+    assert [
+        t.duration_seconds for t in offline_report.transcript if t.role == "tool_use"
+    ] == [pytest.approx(5.0), pytest.approx(3.0)]
+    assert offline_report.tool_seconds == pytest.approx(5.0)
+
+
+def test_pi_tool_time_offline_duration_ms_fallback_and_legacy_none() -> None:
+    # Pi >= 1.1.0 offline stdout fallback sums top-level native durationMs.
+    modern_stdout = "\n".join(
+        json.dumps(ev)
+        for ev in [
+            {
+                "type": "tool_execution_start",
+                "toolCallId": "c1",
+                "toolName": "bash",
+                "args": {},
+            },
+            {
+                "type": "tool_execution_end",
+                "toolCallId": "c1",
+                "toolName": "bash",
+                "result": "a",
+                "durationMs": 1200,
+            },
+            {
+                "type": "tool_execution_start",
+                "toolCallId": "c2",
+                "toolName": "read",
+                "args": {},
+            },
+            {
+                "type": "tool_execution_end",
+                "toolCallId": "c2",
+                "toolName": "read",
+                "result": "b",
+                "durationMs": 800,
+            },
+        ]
+    )
+    modern = PiHarness()._read(
+        ProcessResult(stdout=modern_stdout, stderr="", returncode=0, timed_out=False),
+        run_context(),
+    )
+    assert modern.tool_seconds == pytest.approx(2.0)
+    assert [t.duration_seconds for t in modern.transcript if t.role == "tool_use"] == [
+        pytest.approx(1.2),
+        pytest.approx(0.8),
+    ]
+
+    # Pi < 1.1.0 offline mock omits durationMs -> tool_seconds stays None.
+    legacy_events = [
+        {
+            "type": "tool_execution_start",
+            "toolCallId": "c1",
+            "toolName": "bash",
+            "args": {},
+        },
+        {
+            "type": "tool_execution_end",
+            "toolCallId": "c1",
+            "toolName": "bash",
+            "result": "a",
+        },
+    ]
+    legacy_offline = PiHarness()._read(
+        ProcessResult(
+            stdout="\n".join(json.dumps(ev) for ev in legacy_events),
+            stderr="",
+            returncode=0,
+            timed_out=False,
+        ),
+        run_context(),
+    )
+    assert legacy_offline.tool_seconds is None
+    assert [
+        t.duration_seconds for t in legacy_offline.transcript if t.role == "tool_use"
+    ] == [None]
+
+    # Pi < 1.1.0 live run still times via stdout_lines.
+    legacy_live = PiHarness()._read(
+        _pi_timed_proc([(10.0, legacy_events[0]), (12.5, legacy_events[1])]),
+        run_context(),
+    )
+    assert legacy_live.tool_seconds == pytest.approx(2.5)
+    assert [
+        t.duration_seconds for t in legacy_live.transcript if t.role == "tool_use"
+    ] == [pytest.approx(2.5)]
+
+
+def test_pi_tool_time_zero_tool_clean_run_vs_untimed_mock() -> None:
+    live_zero = _pi_timed_proc([(1.0, _pi_message_end(text="done"))])
+    assert PiHarness()._read(live_zero, run_context()).tool_seconds == 0.0
+
+    live_unparsed = ProcessResult(
+        stdout="not-json",
+        stderr="",
+        returncode=1,
+        timed_out=False,
+        stdout_lines=[(1.0, "not-json")],
+    )
+    assert PiHarness()._read(live_unparsed, run_context()).tool_seconds is None
+
+    offline_zero = ProcessResult(
+        stdout=json.dumps(_pi_message_end(text="done")),
+        stderr="",
+        returncode=0,
+        timed_out=False,
+    )
+    assert PiHarness()._read(offline_zero, run_context()).tool_seconds is None
+
+
+def test_pi_tool_time_closes_hung_tool_on_timeout() -> None:
+    proc = _pi_timed_proc(
+        [
+            (
+                10.0,
+                {
+                    "type": "tool_execution_start",
+                    "toolCallId": "c1",
+                    "toolName": "bash",
+                    "args": {},
+                },
+            ),
+            (
+                11.5,
+                {
+                    "type": "tool_execution_end",
+                    "toolCallId": "c1",
+                    "toolName": "bash",
+                    "result": "ok",
+                },
+            ),
+            (
+                13.0,
+                {
+                    "type": "tool_execution_start",
+                    "toolCallId": "c2",
+                    "toolName": "codemode",
+                    "args": {},
+                },
+            ),
+            (
+                14.0,
+                {
+                    "type": "tool_execution_start",
+                    "toolCallId": "c2/1",
+                    "parentToolCallId": "c2",
+                    "toolName": "bash",
+                    "args": {},
+                },
+            ),
+        ],
+        timed_out=True,
+        end_monotonic=20.0,
+    )
+    report = PiHarness()._read(proc, run_context())
+
+    tool_turns = [t for t in report.transcript if t.role == "tool_use"]
+    assert [t.duration_seconds for t in tool_turns] == [
+        pytest.approx(1.5),
+        pytest.approx(7.0),
+        pytest.approx(6.0),
+    ]
+    # Top-level [10.0, 11.5] + [13.0, 20.0] = 8.5s (nested c2/1 excluded).
+    assert report.tool_seconds == pytest.approx(8.5)
