@@ -236,6 +236,11 @@ pi's config home, where pi discovers them.
 
 - Caliper never passes pi's `--skill` flag, because it *preloads* the skill.
   Discovery is pi's default behavior, which is why pi also has `--no-skills`.
+- Attempts pass `--approve` so project-local files load without prompting. The
+  judge passes `--no-approve`, `--no-tools`, `--no-mcp`, `--no-skills`,
+  `--no-extensions`, `--no-prompt-templates`, `--no-themes`, and
+  `--no-context-files`, keeping grading text-only without tools, MCP servers,
+  skills, extensions, or context files.
 - It reuses your `~/.pi/agent` `auth.json`, `settings.json` and `models.json`,
   so custom providers from `models.json` work in attempts. Caliper resolves
   `!command` and `$NAME` credentials in `models.json` (each `apiKey` and
