@@ -422,7 +422,9 @@ class ClaudeCodeHarness(base.CliHarness):
                 names = [
                     s["name"]
                     for s in srvs
-                    if isinstance(s, dict) and isinstance(s.get("name"), str)
+                    if isinstance(s, dict)
+                    and isinstance(s.get("name"), str)
+                    and s.get("status") != "disabled"
                 ]
                 report.read_mcp_servers = lambda: names
             if isinstance(skills := init.get("skills"), list):
