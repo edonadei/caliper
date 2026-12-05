@@ -266,9 +266,15 @@ class OpenCodeHarness(CliHarness):
         report, usages = base.AgentReport(), []
         srvs = sorted(servers, key=len, reverse=True)
         ordered = [(s, re.sub(r"[^a-zA-Z0-9_-]", "_", s) + "_") for s in srvs]
+        session_id: str | None = None
         for ev in stream_events(proc.stdout):
             etype = ev.get("type")
             part = raw if isinstance(raw := ev.get("part"), dict) else {}
+            if (
+                isinstance(sid := ev.get("sessionID") or part.get("sessionID"), str)
+                and sid
+            ):
+                session_id = sid
             if etype == "error" and isinstance(err := ev.get("error"), dict):
                 data = err.get("data") if isinstance(err.get("data"), dict) else {}
                 if isinstance(msg := data.get("message"), str) and msg.strip():
@@ -300,21 +306,43 @@ class OpenCodeHarness(CliHarness):
         if ctx is not None:
             if not self._has_wellknown_auth(ctx):
                 report.read_mcp_servers = lambda: servers
-            if (db := Path(ctx.isolated_home, self.data_home, "opencode.db")).is_file():
-                query = "SELECT data FROM message ORDER BY time_created DESC"
-                with (
-                    contextlib.suppress(sqlite3.Error),
-                    contextlib.closing(sqlite3.connect(db)) as con,
-                ):
-                    for (data,) in con.execute(query):
-                        info = base.json_dict(data) if isinstance(data, str) else None
-                        if info and info.get("role") == "assistant":
-                            if isinstance(val := info.get("variant"), str) and val:
-                                report.resolved_effort = val
-                            break
+            db = Path(ctx.isolated_home, self.data_home, "opencode.db")
+            report.resolved_model, report.resolved_effort = _db_model_and_effort(
+                db, session_id=session_id
+            )
+        elif session_id is not None:
+            db = self.user_data_home() / "opencode.db"
+            report.resolved_model, _ = _db_model_and_effort(db, session_id=session_id)
         return report
 
     _read_prompt = _read
+
+
+def _db_model_and_effort(
+    db: Path, *, session_id: str | None = None
+) -> tuple[str | None, str | None]:
+    if not db.is_file():
+        return None, None
+    where = "WHERE session_id = ? " if session_id is not None else ""
+    query = f"SELECT data FROM message {where}ORDER BY time_created DESC"
+    params: tuple[str, ...] = (session_id,) if session_id is not None else ()
+    planted = (_PLANTED_MODEL["providerID"], _PLANTED_MODEL["modelID"])
+    with contextlib.suppress(sqlite3.Error, ValueError):
+        uri = f"{db.resolve().as_uri()}?mode=ro"
+        with contextlib.closing(sqlite3.connect(uri, uri=True, timeout=1.0)) as con:
+            for (data,) in con.execute(query, params):
+                info = base.json_dict(data) if isinstance(data, str) else None
+                if not info or info.get("role") != "assistant":
+                    continue
+                if (info.get("providerID"), info.get("modelID")) == planted:
+                    continue
+                model = base.qualified_model(
+                    info.get("providerID"), info.get("modelID")
+                )
+                raw_val = info.get("variant")
+                effort = raw_val if isinstance(raw_val, str) and raw_val else None
+                return model, effort
+    return None, None
 
 
 def _walk_files(

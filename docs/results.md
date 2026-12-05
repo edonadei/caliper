@@ -249,7 +249,7 @@ How to read the diff:
   stricter or looser grader. Re-run with the same `--judge-model`. A judge left
   on its CLI's default model shows as `<backend> · default model` in the header
   (`<backend> (default model)` in the warning); when the CLI
-  reports the model it ran (claude-code does), that model is compared, so the
+  reports the model it ran (claude-code, codex, pi, and opencode do), that model is compared, so the
   warning can fire even when neither run named one. Runs where no LLM judge ran
   (`assert:`-only, or saved before `judge_seconds`) never trigger it.
 

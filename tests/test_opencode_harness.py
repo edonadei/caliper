@@ -823,3 +823,196 @@ def test_a_planted_session_is_one_export_document(monkeypatch, tmp_path) -> None
     assert {part["messageID"] for part in assistant["parts"]} == {
         assistant["info"]["id"]
     }
+
+
+def _write_opencode_db(db_path: Path, rows: list[tuple[str, int, dict]]) -> None:
+    import sqlite3
+
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(db_path) as con:
+        con.execute(
+            "CREATE TABLE IF NOT EXISTS message (id text, session_id text, "
+            "time_created integer, time_updated integer, data text)"
+        )
+        for i, (sid, ts, info) in enumerate(rows):
+            con.execute(
+                "INSERT INTO message VALUES (?, ?, ?, ?, ?)",
+                (f"m{i}", sid, ts, ts, json.dumps(info)),
+            )
+    con.close()
+
+
+@pytest.mark.parametrize(
+    ("provider", "model", "expected"),
+    [
+        ("openai", "gpt-5.6-terra-fast", "openai/gpt-5.6-terra-fast"),
+        (
+            "openrouter",
+            "anthropic/claude-sonnet-4-6",
+            "openrouter/anthropic/claude-sonnet-4-6",
+        ),
+        ("openai", "openai/gpt-5.6-terra-fast", "openai/gpt-5.6-terra-fast"),
+        (None, "gpt-5.6-terra-fast", "gpt-5.6-terra-fast"),
+        ("", "gpt-5.6-terra-fast", "gpt-5.6-terra-fast"),
+        ("openai", "", None),
+        ("openai", None, None),
+        ("openai", 123, None),
+    ],
+)
+def test_opencode_extracts_resolved_model_and_variant_from_database(
+    tmp_path, provider, model, expected
+) -> None:
+    iso = tmp_path / "home"
+    msg: dict = {"role": "assistant", "variant": "low"}
+    if provider is not None:
+        msg["providerID"] = provider
+    if model is not None:
+        msg["modelID"] = model
+    _write_opencode_db(
+        iso / ".local" / "share" / "opencode" / "opencode.db",
+        [("ses_1", 1, {"role": "user"}), ("ses_1", 2, msg)],
+    )
+    proc = ProcessResult(
+        stdout=_stdout(
+            [{"type": "text", "sessionID": "ses_1", "part": {"text": "OK"}}]
+        ),
+        stderr="",
+        returncode=0,
+        timed_out=False,
+    )
+
+    report = OpenCodeHarness()._read(proc, run_context(isolated_home=str(iso)))
+
+    assert report.resolved_model == expected
+    assert report.resolved_effort == "low"
+
+
+def test_opencode_db_skips_planted_and_non_assistant_rows(tmp_path) -> None:
+    iso = tmp_path / "home"
+    db = iso / ".local" / "share" / "opencode" / "opencode.db"
+    _write_opencode_db(
+        db,
+        [
+            (
+                "ses_1",
+                1,
+                {"role": "assistant", "providerID": "caliper", "modelID": "planted"},
+            ),
+            (
+                "ses_1",
+                2,
+                {"role": "user", "providerID": "wrong", "modelID": "user-model"},
+            ),
+        ],
+    )
+    ctx = run_context(isolated_home=str(iso))
+    proc = ProcessResult(stdout="", stderr="", returncode=0, timed_out=False)
+
+    assert OpenCodeHarness()._read(proc, ctx).resolved_model is None
+
+    _write_opencode_db(
+        db,
+        [
+            (
+                "ses_1",
+                3,
+                {"role": "assistant", "providerID": "openai", "modelID": "gpt-6"},
+            )
+        ],
+    )
+    assert OpenCodeHarness()._read(proc, ctx).resolved_model == "openai/gpt-6"
+
+
+def test_opencode_db_filters_by_session_id_for_attempts_and_judge(
+    monkeypatch, tmp_path
+) -> None:
+    data = tmp_path / "xdg-data"
+    user_db = data / "opencode" / "opencode.db"
+    _write_opencode_db(
+        user_db,
+        [
+            (
+                "ses_judge",
+                10,
+                {
+                    "role": "assistant",
+                    "providerID": "openai",
+                    "modelID": "gpt-5.6-terra-fast",
+                },
+            ),
+            (
+                "ses_other_newer",
+                99,
+                {
+                    "role": "assistant",
+                    "providerID": "anthropic",
+                    "modelID": "other-session-model",
+                },
+            ),
+        ],
+    )
+    monkeypatch.setenv("XDG_DATA_HOME", str(data))
+    monkeypatch.setattr("caliper.harness.base.shutil.which", lambda _n, **_: "opencode")
+
+    # With sessionID on stdout, the judge reads only its own session from user DB.
+    stream_with_sid = _stdout(
+        [{"type": "text", "sessionID": "ses_judge", "part": {"text": "OK"}}]
+    )
+    patch_cli_calls(
+        monkeypatch,
+        lambda cmd, **kw: subprocess.CompletedProcess(
+            cmd, 0, stdout=stream_with_sid, stderr=""
+        ),
+    )
+    judge_res = OpenCodeHarness().run_prompt("Grade", cwd=str(tmp_path))
+    assert judge_res.resolved_model == "openai/gpt-5.6-terra-fast"
+
+    # Without sessionID on stdout, the judge never reads unrelated sessions.
+    stream_no_sid = _stdout([{"type": "text", "part": {"text": "OK"}}])
+    patch_cli_calls(
+        monkeypatch,
+        lambda cmd, **kw: subprocess.CompletedProcess(
+            cmd, 0, stdout=stream_no_sid, stderr=""
+        ),
+    )
+    no_sid_res = OpenCodeHarness().run_prompt("Grade", cwd=str(tmp_path))
+    assert no_sid_res.resolved_model is None
+
+    # On an isolated attempt, a stdout sessionID filters out newer child sessions.
+    iso = tmp_path / "attempt-home"
+    _write_opencode_db(
+        iso / ".local" / "share" / "opencode" / "opencode.db",
+        [
+            (
+                "ses_main",
+                10,
+                {
+                    "role": "assistant",
+                    "providerID": "openai",
+                    "modelID": "gpt-6.1-terra",
+                    "variant": "high",
+                },
+            ),
+            (
+                "ses_subagent",
+                20,
+                {
+                    "role": "assistant",
+                    "providerID": "openai",
+                    "modelID": "small-helper",
+                    "variant": "low",
+                },
+            ),
+        ],
+    )
+    proc = ProcessResult(
+        stdout=_stdout(
+            [{"type": "text", "sessionID": "ses_main", "part": {"text": "OK"}}]
+        ),
+        stderr="",
+        returncode=0,
+        timed_out=False,
+    )
+    report = OpenCodeHarness()._read(proc, run_context(isolated_home=str(iso)))
+    assert report.resolved_model == "openai/gpt-6.1-terra"
+    assert report.resolved_effort == "high"
