@@ -298,26 +298,22 @@ def _read_turns(
 ) -> bool:
     prefixes = _mcp_name_prefixes(servers)
     # Gate on incremental persistence; legacy exports batch-flush (docs/adr/0050).
-    timings_available = (
-        isinstance(timings := record.get("timings"), dict)
-        and timings.get("available") is True
-    )
+    timings = record.get("timings")
+    timed = isinstance(timings, dict) and timings.get("available") is True
     intervals: list[tuple[float, float]] = []
-    seen_tool = False
-    round_start: float | None = None
     round_turns: list[ConversationTurn] = []
     round_ends: list[float] = []
+    round_start: float | None = None
+    seen_tool = False
 
     def close_round() -> None:
         nonlocal round_start
         if round_start is not None and round_ends:
             hi = max(round_ends)
-            if hi >= round_start:
-                span_dur = base.valid_seconds(hi - round_start)
-                if span_dur is not None:
-                    intervals.append((round_start, hi))
-                    if len(round_turns) == 1 and len(round_ends) == 1:
-                        round_turns[0].duration_seconds = span_dur
+            if (dur := base.valid_seconds(hi - round_start)) is not None:
+                intervals.append((round_start, hi))
+                if len(round_turns) == 1 and len(round_ends) == 1:
+                    round_turns[0].duration_seconds = dur
         round_start = None
         round_turns.clear()
         round_ends.clear()
@@ -327,24 +323,11 @@ def _read_turns(
             continue
         role = msg.get("role")
         text = msg["content"] if isinstance(msg.get("content"), str) else ""
-        if role == "tool":
-            tname = msg.get("tool_name")
-            if isinstance(tname, str):
-                tname = _normalize_mcp_name(tname, prefixes)
-            report.tool_result(text, tname)
-            if (
-                timings_available
-                and round_turns
-                and (end_ts := base.finite_number(msg.get("timestamp"))) is not None
-            ):
-                round_ends.append(end_ts)
-            continue
-        if timings_available and role in ("assistant", "user"):
+        if timed and role in ("assistant", "user"):
             close_round()
         if role == "assistant":
             if text.strip():
                 report.say(text)
-            turns: list[ConversationTurn] = []
             for call in msg.get("tool_calls") or ():
                 if not isinstance(call, dict) or not isinstance(
                     fn := call.get("function"), dict
@@ -356,17 +339,25 @@ def _read_turns(
                 # Unwrap Hermes' deferred `tool_call` bridge (cf. docs/adr/0043).
                 unwrapped = _unwrap_tool_call(args) if name == "tool_call" else []
                 for tool_name, tool_args in unwrapped or [(name, args)]:
-                    turns.append(
-                        report.tool(_normalize_mcp_name(tool_name, prefixes), tool_args)
-                    )
-            if turns:
-                seen_tool = True
-                if timings_available:
-                    round_start = base.finite_number(msg.get("timestamp"))
-                    round_turns.extend(turns)
+                    t = report.tool(_normalize_mcp_name(tool_name, prefixes), tool_args)
+                    if timed:
+                        round_turns.append(t)
+            if round_turns:
+                seen_tool, round_start = True, base.finite_number(msg.get("timestamp"))
+        elif role == "tool":
+            tname = msg.get("tool_name")
+            if isinstance(tname, str):
+                tname = _normalize_mcp_name(tname, prefixes)
+            report.tool_result(text, tname)
+            if (
+                timed
+                and round_turns
+                and (ts := base.finite_number(msg.get("timestamp"))) is not None
+            ):
+                round_ends.append(ts)
         elif role == "user" and text.strip():
             report.transcript.append(ConversationTurn("user", text))
-    if timings_available:
+    if timed:
         close_round()
         if intervals:
             report.read_tool_seconds = partial(base.merge_intervals, intervals)

@@ -269,16 +269,9 @@ class OpenCodeHarness(CliHarness):
         session_id: str | None = None
         seen_parts: set[str] = set()
         intervals: list[tuple[float, float]] = []
-        seen_tool = False
-        saw_ts = proc.stdout_lines is not None
-        events = (
-            base.timed_stream_events(proc)
-            if proc.stdout_lines is not None
-            else ((None, ev) for ev in stream_events(proc.stdout))
-        )
-        for _, ev in events:
-            if base.finite_number(ev.get("timestamp")) is not None:
-                saw_ts = True
+        seen_tool, saw_ts = False, proc.stdout_lines is not None
+        for _, ev in base.timed_stream_events(proc, stream_events):
+            saw_ts = saw_ts or base.finite_number(ev.get("timestamp")) is not None
             etype = ev.get("type")
             part = raw if isinstance(raw := ev.get("part"), dict) else {}
             if (
@@ -299,27 +292,15 @@ class OpenCodeHarness(CliHarness):
                 seen_tool = True
                 st = raw_s if isinstance(raw_s := part.get("state"), dict) else {}
                 tm = raw_t if isinstance(raw_t := st.get("time"), dict) else {}
-                pid = (
-                    raw_pid
-                    if isinstance(raw_pid := part.get("id"), str) and raw_pid
-                    else None
-                )
-                cid = (
-                    raw_cid
-                    if isinstance(raw_cid := part.get("callID"), str) and raw_cid
-                    else None
-                )
+                pid, cid = part.get("id"), part.get("callID")
+                pkey = f"id:{pid}" if isinstance(pid, str) and pid else None
+                ckey = f"call:{cid}" if isinstance(cid, str) and cid else None
                 # SessionCompaction.prune re-emits completed parts; skip duplicates.
-                if (pid is not None and f"id:{pid}" in seen_parts) or (
-                    cid is not None
-                    and tm.get("compacted") is not None
-                    and f"call:{cid}" in seen_parts
+                if (pkey and pkey in seen_parts) or (
+                    ckey and tm.get("compacted") is not None and ckey in seen_parts
                 ):
                     continue
-                if pid is not None:
-                    seen_parts.add(f"id:{pid}")
-                if cid is not None:
-                    seen_parts.add(f"call:{cid}")
+                seen_parts.update(k for k in (pkey, ckey) if k)
                 tool = part.get("tool")
                 if isinstance(tool, str):
                     for srv, pfx in ordered:
@@ -328,24 +309,19 @@ class OpenCodeHarness(CliHarness):
                             break
                 raw_out = st.get("output")
                 out = raw_out if isinstance(raw_out, str) else st.get("error")
+                s = base.finite_number(tm.get("start"))
+                e = base.finite_number(tm.get("end"))
                 dur: float | None = None
-                start_ms = base.finite_number(tm.get("start"))
-                end_ms = base.finite_number(tm.get("end"))
-                if (
-                    start_ms is not None
-                    and end_ms is not None
-                    and end_ms >= start_ms
-                    and (span_dur := base.valid_seconds((end_ms - start_ms) / 1000.0))
-                    is not None
-                ):
-                    dur = span_dur
-                    intervals.append((start_ms / 1000.0, end_ms / 1000.0))
+                if s is not None and e is not None:
+                    dur = base.valid_seconds((e - s) / 1000.0)
+                    if dur is not None:
+                        intervals.append((s / 1000.0, e / 1000.0))
                 report.tool(tool, st.get("input"), out, duration_seconds=dur)
             elif etype == "step_finish" and isinstance(tok := part.get("tokens"), dict):
                 usages.append(tok)
         if intervals:
             report.read_tool_seconds = partial(base.merge_intervals, intervals)
-        elif not seen_tool and saw_ts and bool(report.transcript):
+        elif not seen_tool and saw_ts and report.transcript:
             report.read_tool_seconds = lambda: 0.0
         if usages:
             # input is non-cached; fold reasoning back into output_tokens.

@@ -139,23 +139,16 @@ class AntigravityHarness(CliHarness):
         self, proc: base.ProcessResult, ctx: base.RunContext | None = None
     ) -> base.AgentReport:
         report, usages, deltas = base.AgentReport(), [], {}
-        active_tools: dict[int, tuple[float, str | None, object]] = {}
-        done_tool_indices: set[int] = set()
-        live_intervals: list[tuple[float, float]] = []
-        native_durations: list[float] = []
-        seen_tool = False
-        saw_result_duration = False
-        events = (
-            base.timed_stream_events(proc)
-            if proc.stdout_lines is not None
-            else ((None, ev) for ev in stream_events(proc.stdout))
-        )
-        for ts, ev in events:
+        active: dict[int, tuple[float, str | None, object]] = {}
+        done_ids: set[int] = set()
+        intervals: list[tuple[float, float]] = []
+        native: list[float] = []
+        seen_tool, timed = False, proc.stdout_lines is not None
+        for ts, ev in base.timed_stream_events(proc, stream_events):
             ts_f = base.finite_number(ts)
             kind = ev.get("event")
             if kind == "result" and isinstance(res := ev.get("result"), dict):
-                if base.valid_seconds(res.get("duration_seconds")) is not None:
-                    saw_result_duration = True
+                timed |= base.valid_seconds(res.get("duration_seconds")) is not None
                 if isinstance(resp := res.get("response"), str) and resp.strip():
                     report.final_output = resp.strip()
                 err = res.get("error")
@@ -166,84 +159,57 @@ class AntigravityHarness(CliHarness):
                 step := ev.get("step_update"), dict
             ):
                 continue
-            raw_idx = step.get("step_index")
-            idx = _step_index(raw_idx)
+            idx = step.get("step_index")
             if isinstance(delta := step.get("text_delta"), str):
-                deltas.setdefault(raw_idx, []).append(delta)
-            state, step_type = step.get("state"), step.get("step_type")
-            if step_type == "tool":
-                if state == "ACTIVE":
-                    seen_tool = True
-                    if (
-                        idx is not None
-                        and idx not in done_tool_indices
-                        and ts_f is not None
-                    ):
-                        name, params = _tool_name_and_params(step)
-                        if idx not in active_tools:
-                            active_tools[idx] = (ts_f, name, params)
-                        else:
-                            prev_ts, prev_name, prev_params = active_tools[idx]
-                            active_tools[idx] = (
-                                prev_ts,
-                                prev_name or name,
-                                prev_params if prev_params is not None else params,
-                            )
-                    continue
-                if state not in ("DONE", "ERROR"):
-                    continue
-                if idx is not None:
-                    if idx in done_tool_indices:
-                        continue
-                    done_tool_indices.add(idx)
+                deltas.setdefault(idx, []).append(delta)
+            state, is_tool = step.get("state"), step.get("step_type") == "tool"
+            sid = idx if type(idx) is int else None
+            if is_tool and state == "ACTIVE":
                 seen_tool = True
-                active_entry = active_tools.pop(idx, None) if idx is not None else None
-                active_ts = active_entry[0] if active_entry is not None else None
+                if sid is not None and sid not in done_ids and ts_f is not None:
+                    _, name, params = _tool_meta(step)
+                    t0, n0, p0 = active.get(sid, (ts_f, None, None))
+                    active[sid] = (t0, n0 or name, params if p0 is None else p0)
+                continue
+            if not (state == "DONE" or (is_tool and state == "ERROR")):
+                continue
+            if is_tool and sid is not None:
+                if sid in done_ids:
+                    continue
+                done_ids.add(sid)
+            if state == "DONE" and isinstance(usage := step.get("usage"), dict):
+                usages.append(usage)
+            if is_tool:
+                seen_tool = True
+                a = active.pop(sid, None) if sid is not None else None
                 dur = base.valid_seconds(step.get("duration_seconds"))
-                turn_dur = dur
-                if ts_f is not None:
-                    if dur is not None:
-                        live_intervals.append((ts_f - dur, ts_f))
-                    elif active_ts is not None and ts_f >= active_ts:
-                        live_intervals.append((active_ts, ts_f))
-                        turn_dur = base.valid_seconds(ts_f - active_ts)
                 if dur is not None:
-                    native_durations.append(dur)
-                if state == "DONE" and isinstance(usage := step.get("usage"), dict):
-                    usages.append(usage)
-                info = raw if isinstance(raw := step.get("tool_info"), dict) else {}
-                if state == "DONE" or info or step.get("tool_name"):
-                    name, params = _tool_name_and_params(step)
-                    err = info.get("error") if "error" in info else step.get("error")
+                    native.append(dur)
+                    if ts_f is not None:
+                        intervals.append((ts_f - dur, ts_f))
+                elif ts_f is not None and a and ts_f >= a[0]:
+                    intervals.append((a[0], ts_f))
+                    dur = base.valid_seconds(ts_f - a[0])
+                info, name, params = _tool_meta(step)
+                if state == "DONE" or info or name:
+                    err = info["error"] if "error" in info else step.get("error")
                     msg = err.get("message") if isinstance(err, dict) else err
                     out = msg if isinstance(msg, str) else info.get("output")
-                    report.tool(name, params, out, duration_seconds=turn_dur)
-                continue
-            if state != "DONE":
-                continue
-            if isinstance(usage := step.get("usage"), dict):
-                usages.append(usage)
-            if step_type == "agent_response" and (
-                text := "".join(deltas.pop(raw_idx, [])).strip()
-            ):
-                report.say(text, final=False)
-        if (
-            proc.timed_out
-            and (end := base.finite_number(proc.end_monotonic)) is not None
-        ):
-            for active_ts, name, params in active_tools.values():
-                if end >= active_ts:
-                    live_intervals.append((active_ts, end))
-                    report.tool(name, params, duration_seconds=end - active_ts)
-        if live_intervals:
-            report.read_tool_seconds = partial(base.merge_intervals, live_intervals)
-        elif native_durations:
-            report.read_tool_seconds = partial(sum, native_durations, 0.0)
-        elif (
-            not seen_tool
-            and (proc.stdout_lines is not None or saw_result_duration)
-            and (bool(report.transcript) or bool(report.final_output))
-        ):
+                    report.tool(name, params, out, duration_seconds=dur)
+            elif step.get("step_type") == "agent_response":
+                if text := "".join(deltas.pop(idx, [])).strip():
+                    report.say(text, final=False)
+        end = base.finite_number(proc.end_monotonic) if proc.timed_out else None
+        if end is not None:
+            for start, name, params in active.values():
+                if end >= start:
+                    intervals.append((start, end))
+                    report.tool(name, params, duration_seconds=end - start)
+        if intervals:
+            report.read_tool_seconds = partial(base.merge_intervals, intervals)
+        elif native:
+            report.read_tool_seconds = partial(sum, native, 0.0)
+        elif not seen_tool and timed and (report.transcript or report.answer):
             report.read_tool_seconds = lambda: 0.0
         if usages:
             # input_tokens is non-cached; output_tokens already includes thinking_tokens.
@@ -256,20 +222,16 @@ class AntigravityHarness(CliHarness):
     _read_prompt = _read
 
 
-def _step_index(val: object) -> int | None:
-    return val if isinstance(val, int) and not isinstance(val, bool) else None
-
-
-def _tool_name_and_params(step: dict) -> tuple[str | None, object]:
+def _tool_meta(step: dict) -> tuple[dict, str | None, object]:
     info = raw if isinstance(raw := step.get("tool_info"), dict) else {}
     raw_name = info.get("name") or step.get("tool_name")
     name = raw_name if isinstance(raw_name, str) and raw_name else None
     params = info.get("parameters")
-    if name == "call_mcp_tool":
-        match params:
-            case {"ServerName": str(srv), "ToolName": str(tool)} if srv and tool:
-                # Normalize lazy call_mcp_tool to eager mcp_<server>_<tool> (docs/adr/0043).
-                name = mcp_tool_name("antigravity", srv, tool)
-                if isinstance(args := params.get("Arguments"), dict):
-                    params = args
-    return name, params
+    if name == "call_mcp_tool" and isinstance(params, dict):
+        s, t = params.get("ServerName"), params.get("ToolName")
+        if isinstance(s, str) and s and isinstance(t, str) and t:
+            # Normalize lazy call_mcp_tool to eager mcp_<server>_<tool> (docs/adr/0043).
+            name = mcp_tool_name("antigravity", s, t)
+            if isinstance(args := params.get("Arguments"), dict):
+                params = args
+    return info, name, params
