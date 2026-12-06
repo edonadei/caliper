@@ -5,7 +5,6 @@ import json
 import re
 import sys
 import tempfile
-from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
 
@@ -97,17 +96,6 @@ _MODEL_RE = re.compile(
 )
 _NON_TOOL_STDOUT_TYPES = frozenset(
     {"agent_message", "user_message", "reasoning", "todo_list", "error", "hook_prompt"}
-)
-_ROLLOUT_TOOL_TYPES = frozenset(
-    {
-        "CommandExecution",
-        "McpToolCall",
-        "FileChange",
-        "WebSearch",
-        "ImageView",
-        "Extension",
-        "SubAgentActivity",
-    }
 )
 
 
@@ -236,16 +224,9 @@ class CodexHarness(base.CliHarness):
     def _read(self, proc: base.ProcessResult, ctx: base.RunContext) -> base.AgentReport:
         report, latest_usage = base.AgentReport(), None
         started: dict[str, tuple[float, dict]] = {}
-        live_intervals: list[tuple[float, float]] = []
-        turn_by_id: dict[str, ConversationTurn] = {}
-        completed_tool_ids: set[str] = set()
+        intervals: list[tuple[float, float]] = []
         seen_tool = False
-        events = (
-            base.timed_stream_events(proc)
-            if proc.stdout_lines is not None
-            else ((None, ev) for ev in stream_events(proc.stdout))
-        )
-        for ts, ev in events:
+        for ts, ev in base.timed_stream_events(proc, stream_events):
             ts_f = base.finite_number(ts)
             etype, error = ev.get("type"), ev.get("error")
             if etype in ("error", "turn.failed") or isinstance(error, dict):
@@ -261,39 +242,81 @@ class CodexHarness(base.CliHarness):
             if item.get("type") == "agent_message":
                 if text := item.get("text", ""):
                     report.say(text)
-            elif etype == "item.started" and _is_stdout_tool(item):
+            elif (
+                isinstance(itype := item.get("type"), str)
+                and itype in _NON_TOOL_STDOUT_TYPES
+            ):
+                continue
+            elif etype == "item.started":
                 seen_tool = True
                 if isinstance(iid := item.get("id"), str) and iid and ts_f is not None:
                     started.setdefault(iid, (ts_f, item))
-            elif etype == "item.completed" and _is_stdout_tool(item):
+            elif etype == "item.completed":
                 seen_tool = True
-                turn = _emit_codex_tool(report, self.name, item)
-                if isinstance(iid := item.get("id"), str) and iid:
-                    completed_tool_ids.add(iid)
-                    turn_by_id[iid] = turn
-                    if (
-                        (entry := started.pop(iid, None)) is not None
-                        and ts_f is not None
-                        and ts_f >= entry[0]
-                    ):
-                        turn.duration_seconds = base.valid_seconds(ts_f - entry[0])
-                        live_intervals.append((entry[0], ts_f))
-        timed_out_open = False
-        if (
-            proc.timed_out
-            and (end := base.finite_number(proc.end_monotonic)) is not None
-        ):
-            for start_ts, item in started.values():
-                if end >= start_ts:
-                    _emit_codex_tool(
-                        report,
-                        self.name,
-                        item,
-                        duration_seconds=end - start_ts,
-                        with_result=False,
+                status = f"status={item['status']}" if item.get("status") else None
+                if item.get("type") == "command_execution":
+                    cmd, ec = item.get("command", ""), item.get("exit_code")
+                    code = None if ec is None else f"exit_code={ec}"
+                    vals = (item.get("aggregated_output", ""), code, status)
+                    args = {"command": cmd} if cmd else {}
+                    out = "\n".join(p for p in vals if p)
+                    turn = report.tool("shell", args, out, f"[tool: shell] {cmd}")
+                elif item.get("server") and (
+                    tool := item.get("tool") or item.get("tool_name")
+                ):
+                    name = mcp_tool_name(self.name, str(item["server"]), str(tool))
+                    raw_args = item.get("arguments")
+                    turn = report.tool(
+                        name, raw_args if isinstance(raw_args, dict) else item
                     )
-                    live_intervals.append((start_ts, end))
-                    timed_out_open = True
+                    res = (
+                        item["result"]
+                        if item.get("result") is not None
+                        else item.get("output")
+                    )
+                    raw = (
+                        v
+                        for v in (res, item.get("error") or None, status)
+                        if v is not None
+                    )
+                    if parts := [
+                        v if isinstance(v, str) else json.dumps(v) for v in raw
+                    ]:
+                        report.tool_result("\n".join(parts))
+                else:
+                    turn = report.tool(str(item.get("type") or "tool"), item)
+                iid = item.get("id")
+                entry = started.pop(iid, None) if isinstance(iid, str) else None
+                if entry and ts_f is not None and ts_f >= entry[0]:
+                    turn.duration_seconds = base.valid_seconds(ts_f - entry[0])
+                    intervals.append((entry[0], ts_f))
+        end = base.finite_number(proc.end_monotonic) if proc.timed_out else None
+        if end is not None:
+            for start_ts, item in started.values():
+                if end < start_ts:
+                    continue
+                d = end - start_ts
+                if item.get("type") == "command_execution":
+                    cmd = item.get("command", "")
+                    args, txt = {"command": cmd} if cmd else {}, f"[tool: shell] {cmd}"
+                    report.tool("shell", args, text=txt, duration_seconds=d)
+                elif item.get("server") and (
+                    t := item.get("tool") or item.get("tool_name")
+                ):
+                    name = mcp_tool_name(self.name, str(item["server"]), str(t))
+                    a = item.get("arguments")
+                    report.tool(
+                        name, a if isinstance(a, dict) else item, duration_seconds=d
+                    )
+                else:
+                    report.tool(
+                        str(item.get("type") or "tool"), item, duration_seconds=d
+                    )
+                intervals.append((start_ts, end))
+        if intervals:
+            report.read_tool_seconds = partial(base.merge_intervals, intervals)
+        elif not seen_tool and proc.stdout_lines is not None and report.transcript:
+            report.read_tool_seconds = lambda: 0.0
         if latest_usage is not None:
             # OpenAI input_tokens includes cached_input_tokens; subtract to keep fields disjoint.
             report.read_usage = partial(
@@ -303,29 +326,7 @@ class CodexHarness(base.CliHarness):
                 subtract_cached=True,
             )
         home = self.attempt_config_home(ctx)
-        rollout = _rollout_context(home)
-        report.resolved_model, report.resolved_effort = rollout.model, rollout.effort
-        # Keep epoch rollout intervals separate from monotonic live intervals.
-        rollout_covers_all = not timed_out_open and (
-            (bool(completed_tool_ids) and completed_tool_ids <= rollout.interval_ids)
-            or (not completed_tool_ids and bool(rollout.intervals))
-        )
-        for iid, turn in turn_by_id.items():
-            if (rdur := rollout.durations_by_id.get(iid)) is not None:
-                turn.duration_seconds = rdur
-        seen_tool |= rollout.tool_count > 0
-        if rollout_covers_all:
-            report.read_tool_seconds = partial(_rollout_tool_seconds, rollout)
-        elif live_intervals:
-            report.read_tool_seconds = partial(base.merge_intervals, live_intervals)
-        elif rollout.intervals or rollout.fallback_durations:
-            report.read_tool_seconds = partial(_rollout_tool_seconds, rollout)
-        elif (
-            not seen_tool
-            and (proc.stdout_lines is not None or rollout.had_events)
-            and bool(report.transcript)
-        ):
-            report.read_tool_seconds = lambda: 0.0
+        report.resolved_model, report.resolved_effort = _rollout_context(home)
         report.read_mcp_servers = partial(_configured_servers, home)
         return report
 
@@ -444,146 +445,16 @@ def _codex_header_model(stderr: str) -> str | None:
     return None
 
 
-@dataclass
-class _RolloutData:
-    model: str | None = None
-    effort: str | None = None
-    intervals: list[tuple[float, float]] = field(default_factory=list)
-    interval_ids: set[str] = field(default_factory=set)
-    durations_by_id: dict[str, float] = field(default_factory=dict)
-    fallback_durations: list[float] = field(default_factory=list)
-    tool_count: int = 0
-    had_events: bool = False
-
-
-def _is_stdout_tool(item: dict) -> bool:
-    itype = item.get("type")
-    return not (isinstance(itype, str) and itype in _NON_TOOL_STDOUT_TYPES)
-
-
-def _emit_codex_tool(
-    report: base.AgentReport,
-    backend: str,
-    item: dict,
-    *,
-    duration_seconds: float | None = None,
-    with_result: bool = True,
-) -> ConversationTurn:
-    status = f"status={item['status']}" if item.get("status") else None
-    if item.get("type") == "command_execution":
-        cmd = item.get("command", "")
-        args = {"command": cmd} if cmd else {}
-        text = f"[tool: shell] {cmd}"
-        if not with_result:
-            return report.tool(
-                "shell", args, text=text, duration_seconds=duration_seconds
-            )
-        ec = item.get("exit_code")
-        code = None if ec is None else f"exit_code={ec}"
-        vals = (item.get("aggregated_output", ""), code, status)
-        out = "\n".join(p for p in vals if p)
-        return report.tool("shell", args, out, text, duration_seconds=duration_seconds)
-    if item.get("server") and (tool := item.get("tool") or item.get("tool_name")):
-        name = mcp_tool_name(backend, str(item["server"]), str(tool))
-        raw_args = item.get("arguments")
-        turn = report.tool(
-            name,
-            raw_args if isinstance(raw_args, dict) else item,
-            duration_seconds=duration_seconds,
-        )
-        if with_result:
-            res = (
-                item["result"] if item.get("result") is not None else item.get("output")
-            )
-            raw = (v for v in (res, item.get("error") or None, status) if v is not None)
-            if parts := [v if isinstance(v, str) else json.dumps(v) for v in raw]:
-                report.tool_result("\n".join(parts))
-        return turn
-    return report.tool(
-        str(item.get("type") or "tool"), item, duration_seconds=duration_seconds
-    )
-
-
-def _rollout_tool_seconds(rollout: _RolloutData) -> float:
-    return base.merge_intervals(rollout.intervals) + sum(rollout.fallback_durations)
-
-
-def _rust_duration_seconds(raw: object) -> float | None:
-    if not isinstance(raw, dict):
-        return None
-    secs = base.finite_number(raw.get("secs"))
-    nanos = base.finite_number(raw.get("nanos"))
-    if secs is None or nanos is None or secs < 0 or nanos < 0:
-        return None
-    return base.valid_seconds(secs + nanos / 1e9)
-
-
-def _is_subagent_rollout(events: list[dict]) -> bool:
-    for ev in events:
-        if ev.get("type") != "session_meta" or not isinstance(
-            p := ev.get("payload"), dict
-        ):
-            continue
-        if p.get("parent_thread_id"):
-            return True
-        src = p.get("source")
-        if (isinstance(src, dict) and "subagent" in src) or src == "subagent":
-            return True
-    return False
-
-
-def _rollout_context(config_home: Path) -> _RolloutData:
-    data = _RolloutData()
+def _rollout_context(config_home: Path) -> tuple[str | None, str | None]:
+    model = effort = None
     for rollout in sorted((config_home / "sessions").rglob("rollout-*.jsonl")):
         with contextlib.suppress(OSError, UnicodeDecodeError):
-            events = list(base.stream_events(rollout.read_text("utf-8")))
-            if _is_subagent_rollout(events):
-                continue
-            for ev in events:
+            for ev in stream_events(rollout.read_text("utf-8")):
                 p = ev.get("payload")
-                if not isinstance(p, dict):
+                if ev.get("type") != "turn_context" or not isinstance(p, dict):
                     continue
-                etype = ev.get("type")
-                if etype == "turn_context":
-                    if isinstance(m := p.get("model"), str) and (m := m.strip()):
-                        data.model = m
-                    if isinstance(lvl := p.get("effort"), str) and lvl:
-                        data.effort = lvl
-                elif etype == "event_msg":
-                    data.had_events = True
-                    if p.get("type") != "item_completed":
-                        continue
-                    item = p.get("item")
-                    if (
-                        not isinstance(item, dict)
-                        or item.get("type") not in _ROLLOUT_TOOL_TYPES
-                    ):
-                        continue
-                    data.tool_count += 1
-                    iid = item.get("id")
-                    raw_s = (
-                        p.get("started_at_ms")
-                        if p.get("started_at_ms") is not None
-                        else item.get("started_at_ms")
-                    )
-                    raw_e = (
-                        p.get("completed_at_ms")
-                        if p.get("completed_at_ms") is not None
-                        else item.get("completed_at_ms")
-                    )
-                    s_ms = base.finite_number(raw_s)
-                    e_ms = base.finite_number(raw_e)
-                    if s_ms is not None and e_ms is not None and e_ms >= s_ms:
-                        data.intervals.append((s_ms / 1000.0, e_ms / 1000.0))
-                        if isinstance(iid, str) and iid:
-                            data.interval_ids.add(iid)
-                        dur = base.valid_seconds((e_ms - s_ms) / 1000.0)
-                        if dur is not None and isinstance(iid, str) and iid:
-                            data.durations_by_id[iid] = dur
-                    elif (
-                        dur := _rust_duration_seconds(item.get("duration"))
-                    ) is not None:
-                        data.fallback_durations.append(dur)
-                        if isinstance(iid, str) and iid:
-                            data.durations_by_id[iid] = dur
-    return data
+                if isinstance(m := p.get("model"), str) and (m := m.strip()):
+                    model = m
+                if isinstance(lvl := p.get("effort"), str) and lvl:
+                    effort = lvl
+    return model, effort

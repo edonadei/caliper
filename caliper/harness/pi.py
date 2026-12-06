@@ -208,63 +208,44 @@ class PiHarness(CliHarness):
 
         report, usages = base.AgentReport(), []
         pending: dict[str, tuple[float | None, base.ConversationTurn, bool]] = {}
-        live_intervals: list[tuple[float, float]] = []
-        native_top_durations: list[float] = []
-        seen_top_tool = False
-        events = (
-            base.timed_stream_events(proc)
-            if proc.stdout_lines is not None
-            else ((None, ev) for ev in stream_events(proc.stdout))
-        )
-        for ts, ev in events:
-            ts_f = base.finite_number(ts)
-            etype = ev.get("type")
+        intervals: list[tuple[float, float]] = []
+        native_top: list[float] = []
+        seen_top = False
+        for ts, ev in base.timed_stream_events(proc, stream_events):
+            ts_f, etype = base.finite_number(ts), ev.get("type")
             is_top = not ev.get("parentToolCallId")
             if etype == "tool_execution_start":
                 raw_tool = ev.get("toolName")
                 turn = report.tool(norm_tool(raw_tool) or raw_tool, ev.get("args"))
+                seen_top |= is_top
                 if isinstance(cid := ev.get("toolCallId"), str) and cid:
                     pending.setdefault(cid, (ts_f, turn, is_top))
-                if is_top:
-                    seen_top_tool = True
             elif etype == "tool_execution_end":
                 res = ev.get("result")
                 out = (
                     _flatten_text(res.get("content")) if isinstance(res, dict) else res
                 )
                 report.tool_result(out, norm_tool(ev.get("toolName")))
-                dur_ms = base.finite_number(ev.get("durationMs"))
-                native_s = (
-                    base.valid_seconds(dur_ms / 1000.0) if dur_ms is not None else None
-                )
+                ms = base.finite_number(ev.get("durationMs"))
+                native = None if ms is None else base.valid_seconds(ms / 1000.0)
                 cid = ev.get("toolCallId")
                 entry = pending.pop(cid, None) if isinstance(cid, str) else None
-                start_ts: float | None = None
-                entry_top = is_top
-                if entry is not None:
-                    start_ts, turn, started_top = entry
-                    entry_top = started_top and is_top
-                    live_s = (
-                        base.valid_seconds(ts_f - start_ts)
-                        if start_ts is not None
-                        and ts_f is not None
-                        and ts_f >= start_ts
-                        else None
-                    )
-                    turn.duration_seconds = native_s if native_s is not None else live_s
-                elif is_top:
-                    seen_top_tool = True
-                if entry_top:
-                    if (
-                        native_s is not None
-                        and ts_f is not None
-                        and (start_ts is None or ts_f <= start_ts)
-                    ):
-                        live_intervals.append((ts_f - native_s, ts_f))
-                    elif start_ts is not None and ts_f is not None and ts_f >= start_ts:
-                        live_intervals.append((start_ts, ts_f))
-                    if native_s is not None:
-                        native_top_durations.append(native_s)
+                s, top = (entry[0], entry[2] and is_top) if entry else (None, is_top)
+                live = base.valid_seconds(
+                    None if s is None or ts_f is None else ts_f - s
+                )
+                if entry:
+                    entry[1].duration_seconds = live if native is None else native
+                else:
+                    seen_top |= is_top
+                if top:
+                    if native is not None:
+                        native_top.append(native)
+                    if ts_f is not None:
+                        if native is not None and (s is None or ts_f <= s):
+                            intervals.append((ts_f - native, ts_f))
+                        elif live is not None and s is not None:
+                            intervals.append((s, ts_f))
             elif etype == "message_end" and isinstance(msg := ev.get("message"), dict):
                 if msg.get("role") != "assistant":
                     continue
@@ -279,25 +260,18 @@ class PiHarness(CliHarness):
                     report.cli_errors.append(err.split("; stack=", 1)[0].strip())
                 if text := _flatten_text(msg.get("content")):
                     report.say(text)
-        if (
-            proc.timed_out
-            and (end := base.finite_number(proc.end_monotonic)) is not None
-        ):
-            for start_ts, turn, entry_top in pending.values():
-                if start_ts is not None and end >= start_ts:
-                    turn.duration_seconds = base.valid_seconds(end - start_ts)
-                    if entry_top:
-                        live_intervals.append((start_ts, end))
-        if live_intervals:
-            report.read_tool_seconds = partial(base.merge_intervals, live_intervals)
-        elif native_top_durations:
-            total = float(sum(native_top_durations))
-            report.read_tool_seconds = lambda: total
-        elif (
-            not seen_top_tool
-            and proc.stdout_lines is not None
-            and bool(report.transcript)
-        ):
+        end = base.finite_number(proc.end_monotonic) if proc.timed_out else None
+        if end is not None:
+            for s, turn, top in pending.values():
+                if s is not None and end >= s:
+                    turn.duration_seconds = base.valid_seconds(end - s)
+                    if top:
+                        intervals.append((s, end))
+        if intervals:
+            report.read_tool_seconds = partial(base.merge_intervals, intervals)
+        elif native_top:
+            report.read_tool_seconds = lambda: float(sum(native_top))
+        elif not seen_top and proc.stdout_lines is not None and report.transcript:
             report.read_tool_seconds = lambda: 0.0
         if usages:
             # pi's input is non-cached; cacheRead/cacheWrite are disjoint.
