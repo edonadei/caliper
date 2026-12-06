@@ -23,10 +23,11 @@ without knowing which of the two calls it is answering.
 from __future__ import annotations
 
 import importlib
+import json
 import os
 import subprocess
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import replace
 from pathlib import Path
 
@@ -38,6 +39,7 @@ from caliper.harness.base import (
     AttemptResult,
     ConversationTurn,
     HarnessBackend,
+    ProcessResult,
     RunContext,
 )
 from caliper.judge.base import JudgeResult
@@ -204,6 +206,26 @@ def run_context(**overrides) -> RunContext:
         "extra_path": [],
     }
     return RunContext(**{**fields, **overrides})
+
+
+def timed_proc(
+    entries: Iterable[tuple[float, dict | str]],
+    *,
+    returncode: int | None = None,
+    timed_out: bool = False,
+    end_monotonic: float | None = None,
+) -> ProcessResult:
+    """A ``ProcessResult`` with recorded line-arrival timestamps."""
+    lines = [(ts, json.dumps(ev) if isinstance(ev, dict) else ev) for ts, ev in entries]
+    rc = (124 if timed_out else 0) if returncode is None else returncode
+    return ProcessResult(
+        "\n".join(line for _, line in lines),
+        "",
+        rc,
+        timed_out,
+        stdout_lines=lines,
+        end_monotonic=end_monotonic,
+    )
 
 
 class _FakePopen:

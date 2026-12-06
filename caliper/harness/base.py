@@ -154,13 +154,8 @@ class AgentReport:
     ) -> ConversationTurn:
         inp = args if isinstance(args, dict) else None
         msg = text or f"[tool: {name}]"
-        turn = ConversationTurn(
-            "tool_use",
-            msg,
-            name,
-            inp,
-            duration_seconds=valid_seconds(duration_seconds),
-        )
+        dur = valid_seconds(duration_seconds)
+        turn = ConversationTurn("tool_use", msg, name, inp, duration_seconds=dur)
         self.transcript.append(turn)
         if out is not _UNSET:
             self.tool_result(out)
@@ -187,11 +182,7 @@ class AgentReport:
     @property
     def tool_seconds(self) -> float | None:
         with contextlib.suppress(Exception):
-            return (
-                valid_seconds(self.read_tool_seconds())
-                if self.read_tool_seconds
-                else None
-            )
+            return valid_seconds(fn()) if (fn := self.read_tool_seconds) else None
         return None
 
     @property
@@ -245,54 +236,43 @@ def write_private(path: Path, text: str) -> None:
 
 
 def finite_number(val: object) -> float | None:
-    if (
-        isinstance(val, (int, float))
-        and not isinstance(val, bool)
-        and math.isfinite(val)
-    ):
-        return float(val)
-    return None
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    return float(val) if math.isfinite(val) else None
 
 
 def valid_seconds(val: object) -> float | None:
     num = finite_number(val)
-    if num is not None and num >= 0:
-        return 0.0 if num == 0 else num
-    return None
+    return (0.0 if num == 0 else num) if num is not None and num >= 0 else None
 
 
 def merge_intervals(intervals: Iterable[tuple[float, float]]) -> float:
-    spans: list[tuple[float, float]] = []
-    for raw_lo, raw_hi in intervals:
-        lo, hi = finite_number(raw_lo), finite_number(raw_hi)
-        if lo is not None and hi is not None and hi > lo:
-            spans.append((lo, hi))
-    spans.sort()
-    if not spans:
-        return 0.0
-    total = 0.0
-    cur_lo, cur_hi = spans[0]
+    spans = sorted(
+        (lo, hi)
+        for a, b in intervals
+        if (lo := finite_number(a)) is not None
+        and (hi := finite_number(b)) is not None
+        and hi > lo
+    )
+    total, cur_lo, cur_hi = 0.0, *(spans[0] if spans else (0.0, 0.0))
     for lo, hi in spans[1:]:
         if lo <= cur_hi:
             cur_hi = max(cur_hi, hi)
         else:
-            total += cur_hi - cur_lo
-            cur_lo, cur_hi = lo, hi
-    return total + (cur_hi - cur_lo)
+            total, cur_lo, cur_hi = total + cur_hi - cur_lo, lo, hi
+    return total + cur_hi - cur_lo
 
 
 def stream_events(stdout: str) -> Iterator[dict]:
     return (ev for line in stdout.splitlines() if (ev := json_dict(line)) is not None)
 
 
-def timed_stream_events(proc: ProcessResult) -> Iterator[tuple[float | None, dict]]:
-    if proc.stdout_lines is not None:
-        for ts, line in proc.stdout_lines:
-            if (ev := json_dict(line)) is not None:
-                yield ts, ev
-        return
-    for ev in stream_events(proc.stdout):
-        yield None, ev
+def timed_stream_events(
+    proc: ProcessResult, parser: Callable[[str], Iterator[dict]] = stream_events
+) -> Iterator[tuple[float | None, dict]]:
+    if (lines := proc.stdout_lines) is None:
+        return ((None, ev) for ev in parser(proc.stdout))
+    return ((ts, ev) for ts, s in lines if (ev := json_dict(s)) is not None)
 
 
 def qualified_model(provider: object, model: object) -> str | None:
@@ -362,231 +342,142 @@ def _run_probe(cmd: list[str], *, timeout: int, env: _Env | None = None):
     return None
 
 
-def _push_lines(
-    chunk: bytes,
-    pending: bytearray,
-    lines: list[tuple[float, str]],
-    now: float,
-) -> None:
-    pending.extend(chunk)
-    if b"\n" not in chunk:
-        return
-    parts = bytes(pending).split(b"\n")
-    pending[:] = parts.pop()
-    for raw in parts:
-        lines.append((now, raw.decode("utf-8", "replace").rstrip("\r")))
-
-
-def _flush_lines(
-    pending: bytearray, lines: list[tuple[float, str]], now: float
-) -> None:
-    if pending:
-        lines.append((now, pending.decode("utf-8", "replace").rstrip("\r")))
-        pending.clear()
-
-
-def _communicate_fake(proc: subprocess.Popen, deadline: float) -> ProcessResult:
-    def step(secs: float) -> tuple[bool, _IoBuf, _IoBuf]:
-        try:
-            return True, *proc.communicate(timeout=secs)
-        except subprocess.TimeoutExpired as exc:
-            return False, exc.stdout, exc.stderr
-
-    while True:
-        done, out, err = step(max(0.001, min(0.1, deadline - time.monotonic())))
-        if done:
-            killed = cancel.was_killed(proc)
-            return ProcessResult(_norm(out), _norm(err), proc.returncode, False, killed)
-        interrupted = cancel.requested()
-        if not interrupted and time.monotonic() < deadline:
-            continue
-        cancel.kill(proc)
-        drained, dout, derr = step(_DRAIN_TIMEOUT)
-        if not drained:
-            for pipe in (getattr(proc, "stdout", None), getattr(proc, "stderr", None)):
-                if pipe:
-                    pipe.close()
-        if interrupted:
-            return ProcessResult("", "interrupted", -9, False, cancelled=True)
-        return ProcessResult(_norm(out, dout), _norm(err, derr), 124, True)
-
-
-def _communicate_posix(proc: subprocess.Popen, deadline: float) -> ProcessResult:
-    out_buf, err_buf, pending = bytearray(), bytearray(), bytearray()
-    timed_lines: list[tuple[float, str]] = []
-    sel = selectors.DefaultSelector()
-
-    def unregister(fd: int, is_stdout: bool) -> None:
-        with contextlib.suppress(KeyError, ValueError):
-            sel.unregister(fd)
-        if is_stdout:
-            _flush_lines(pending, timed_lines, time.monotonic())
-
-    def drain_ready(timeout: float) -> bool:
-        events = sel.select(timeout=timeout)
-        if not events:
-            return False
-        for key, _ in events:
-            is_stdout = bool(key.data)
-            try:
-                chunk = os.read(key.fd, 65536)
-            except BlockingIOError:
-                continue
-            except OSError:
-                unregister(key.fd, is_stdout)
-                continue
-            if not chunk:
-                unregister(key.fd, is_stdout)
-                continue
-            if is_stdout:
-                now = time.monotonic()
-                out_buf.extend(chunk)
-                _push_lines(chunk, pending, timed_lines, now)
-            else:
-                err_buf.extend(chunk)
-        return True
-
-    def step(secs: float) -> bool:
-        until = time.monotonic() + secs
-        while sel.get_map():
-            rem = until - time.monotonic()
-            if rem <= 0 or not drain_ready(rem):
-                return False
-        with contextlib.suppress(subprocess.TimeoutExpired):
-            proc.wait(timeout=max(0.0, until - time.monotonic()))
-            return True
-        return False
-
-    try:
-        for is_stdout, stream in ((True, proc.stdout), (False, proc.stderr)):
-            if stream is not None:
-                fd = stream.fileno()
-                os.set_blocking(fd, False)
-                sel.register(fd, selectors.EVENT_READ, is_stdout)
-        while True:
-            if step(max(0.001, min(0.1, deadline - time.monotonic()))):
-                end = time.monotonic()
-                _flush_lines(pending, timed_lines, end)
-                killed = cancel.was_killed(proc)
-                return ProcessResult(
-                    _norm(out_buf),
-                    _norm(err_buf),
-                    proc.returncode,
-                    False,
-                    killed,
-                    timed_lines,
-                    end,
-                )
-            interrupted = cancel.requested()
-            if not interrupted and time.monotonic() < deadline:
-                continue
-            cancel.kill(proc)
-            drained = step(_DRAIN_TIMEOUT)
-            if not drained:
-                for key in list(sel.get_map().values()):
-                    with contextlib.suppress(KeyError, ValueError):
-                        sel.unregister(key.fd)
-                for pipe in (proc.stdout, proc.stderr):
-                    if pipe is not None:
-                        pipe.close()
-            end = time.monotonic()
-            _flush_lines(pending, timed_lines, end)
-            if interrupted:
-                return ProcessResult(
-                    "", "interrupted", -9, False, cancelled=True, end_monotonic=end
-                )
-            return ProcessResult(
-                _norm(out_buf),
-                _norm(err_buf),
-                124,
-                True,
-                stdout_lines=timed_lines,
-                end_monotonic=end,
-            )
-    finally:
-        sel.close()
-
-
 def _communicate_windows(proc: subprocess.Popen, deadline: float) -> ProcessResult:
-    stopped, lock = threading.Event(), threading.Lock()
-    out_buf, err_buf, pending = bytearray(), bytearray(), bytearray()
-    timed_lines: list[tuple[float, str]] = []
-    readers: list[tuple[threading.Thread, IO[str]]] = []
+    return _communicate(proc, deadline, _windows=True)
 
-    def drain(fd: int, buf: bytearray, *, is_stdout: bool) -> None:
+
+def _communicate(
+    proc: subprocess.Popen, deadline: float, *, _windows: bool | None = None
+) -> ProcessResult:
+    """Wait with timeout/cancel, recording live stdout line timestamps."""
+    real = isinstance(proc, _REAL_POPEN)
+    win = real and (os.name == "nt" if _windows is None else _windows)
+    stopped, lock = threading.Event(), threading.Lock()
+    bufs, pending = (bytearray(), bytearray()), bytearray()
+    lines: list[tuple[float, str]] = []
+    readers: list[tuple[threading.Thread, IO[str]]] = []
+    sel = selectors.DefaultSelector() if real and not win else None
+
+    def push(idx: int, chunk: bytes) -> None:
+        bufs[idx].extend(chunk)
+        if idx != 0:
+            return
+        pending.extend(chunk)
+        if b"\n" in chunk:
+            now, parts = time.monotonic(), pending.split(b"\n")
+            pending[:] = parts.pop()
+            for raw in parts:
+                lines.append((now, raw.decode("utf-8", "replace").rstrip("\r")))
+
+    def flush(now: float) -> None:
+        if pending:
+            lines.append((now, pending.decode("utf-8", "replace").rstrip("\r")))
+            pending.clear()
+
+    def drain(fd: int, idx: int) -> None:
         with contextlib.suppress(OSError):
             while not stopped.is_set() and (chunk := os.read(fd, 8192)):
-                now = time.monotonic()
                 with lock:
-                    buf.extend(chunk)
-                    if is_stdout:
-                        _push_lines(chunk, pending, timed_lines, now)
-        if is_stdout:
-            now = time.monotonic()
+                    push(idx, chunk)
+        if idx == 0:
             with lock:
-                _flush_lines(pending, timed_lines, now)
+                flush(time.monotonic())
 
-    def step(secs: float) -> bool:
+    def drop(fd: int, flush_out: bool) -> None:
+        with contextlib.suppress(KeyError, ValueError):
+            if sel is not None:
+                sel.unregister(fd)
+        if flush_out:
+            flush(time.monotonic())
+
+    def step(secs: float) -> tuple[bool, _IoBuf, _IoBuf]:
+        if not real:
+            try:
+                return True, *proc.communicate(timeout=secs)
+            except subprocess.TimeoutExpired as exc:
+                return False, exc.stdout, exc.stderr
         until = time.monotonic() + secs
+        if sel is not None:
+            while sel.get_map():
+                rem = until - time.monotonic()
+                if rem <= 0 or not (events := sel.select(timeout=rem)):
+                    return False, None, None
+                for key, _ in events:
+                    idx = int(key.data)
+                    try:
+                        chunk = os.read(key.fd, 65536)
+                    except BlockingIOError:
+                        continue
+                    except OSError:
+                        chunk = b""
+                    if chunk:
+                        push(idx, chunk)
+                    else:
+                        drop(key.fd, idx == 0)
         with contextlib.suppress(subprocess.TimeoutExpired):
             proc.wait(timeout=max(0.0, until - time.monotonic()))
             for t, _ in readers:
                 t.join(timeout=max(0.0, until - time.monotonic()))
-            return not any(t.is_alive() for t, _ in readers)
-        return False
+            return not any(t.is_alive() for t, _ in readers), None, None
+        return False, None, None
 
-    def snapshot() -> tuple[str, str, list[tuple[float, str]], float]:
-        end = time.monotonic()
-        with lock:
-            _flush_lines(pending, timed_lines, end)
-            return _norm(out_buf), _norm(err_buf), list(timed_lines), end
-
-    for is_stdout, stream, buf in (
-        (True, proc.stdout, out_buf),
-        (False, proc.stderr, err_buf),
-    ):
-        if stream is not None:
-            t = threading.Thread(
-                target=drain,
-                args=(stream.fileno(), buf),
-                kwargs={"is_stdout": is_stdout},
-                daemon=True,
-            )
-            t.start()
-            readers.append((t, stream))
-    while True:
-        if step(max(0.001, min(0.1, deadline - time.monotonic()))):
-            out, err, lines, end = snapshot()
+    def finish(
+        out: _IoBuf, err: _IoBuf, done: bool, interrupted: bool
+    ) -> ProcessResult:
+        end: float | None = None
+        rec: list[tuple[float, str]] | None = None
+        if real:
+            now = time.monotonic()
+            with lock:
+                flush(now)
+                o, e, rec, end = _norm(bufs[0]), _norm(bufs[1]), list(lines), now
+        else:
+            o, e = _norm(out), _norm(err)
+        if done:
             killed = cancel.was_killed(proc)
-            return ProcessResult(out, err, proc.returncode, False, killed, lines, end)
-        interrupted = cancel.requested()
-        if not interrupted and time.monotonic() < deadline:
-            continue
-        cancel.kill(proc)
-        drained = step(_DRAIN_TIMEOUT)
-        if not drained:
-            stopped.set()
-            for t, s in readers:
-                if t.is_alive():
-                    cancel.cancel_synchronous_io(t)
-                s.close()
-            for t, _ in readers:
-                t.join(timeout=1)
-        out, err, lines, end = snapshot()
+            return ProcessResult(o, e, proc.returncode, False, killed, rec, end)
         if interrupted:
-            return ProcessResult(
-                "", "interrupted", -9, False, cancelled=True, end_monotonic=end
-            )
-        return ProcessResult(out, err, 124, True, stdout_lines=lines, end_monotonic=end)
+            return ProcessResult("", "interrupted", -9, False, True, None, end)
+        return ProcessResult(o, e, 124, True, False, rec, end)
 
-
-def _communicate(proc: subprocess.Popen, deadline: float) -> ProcessResult:
-    """Wait with timeout/cancel, recording live stdout line timestamps."""
-    if not isinstance(proc, _REAL_POPEN):
-        return _communicate_fake(proc, deadline)
-    if os.name == "nt":
-        return _communicate_windows(proc, deadline)
-    return _communicate_posix(proc, deadline)
+    try:
+        for idx, s in enumerate((proc.stdout, proc.stderr) if real else ()):
+            if s is None:
+                continue
+            if win:
+                t = threading.Thread(target=drain, args=(s.fileno(), idx), daemon=True)
+                t.start()
+                readers.append((t, s))
+            elif sel is not None:
+                os.set_blocking(s.fileno(), False)
+                sel.register(s.fileno(), selectors.EVENT_READ, idx)
+        while True:
+            done, out, err = step(max(0.001, min(0.1, deadline - time.monotonic())))
+            if done:
+                return finish(out, err, True, False)
+            interrupted = cancel.requested()
+            if not interrupted and time.monotonic() < deadline:
+                continue
+            cancel.kill(proc)
+            drained, dout, derr = step(_DRAIN_TIMEOUT)
+            if not drained:
+                stopped.set()
+                for t, s in readers:
+                    if t.is_alive():
+                        cancel.cancel_synchronous_io(t)
+                    s.close()
+                for t, _ in readers:
+                    t.join(timeout=1)
+                if sel is not None:
+                    for key in list(sel.get_map().values()):
+                        drop(key.fd, False)
+                for name in () if win else ("stdout", "stderr"):
+                    if pipe := getattr(proc, name, None):
+                        pipe.close()
+            return finish(dout or out, derr or err, False, interrupted)
+    finally:
+        if sel is not None:
+            sel.close()
 
 
 class HarnessBackend(ABC):
