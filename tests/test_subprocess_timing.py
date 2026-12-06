@@ -432,7 +432,7 @@ def test_execute_reassembles_large_multibyte_utf8_lines_across_chunks(
     payload = "€" * 40_000
     script = (
         "import json, sys\n"
-        f"line = json.dumps({{'text': {payload!r}}}, ensure_ascii=False).encode('utf-8')\n"
+        "line = json.dumps({'text': '\\u20ac' * 40_000}, ensure_ascii=False).encode('utf-8')\n"
         "sys.stdout.buffer.write(line + b'\\n')\n"
         "sys.stdout.buffer.flush()\n"
     )
