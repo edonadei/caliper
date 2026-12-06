@@ -28,11 +28,12 @@ from caliper.schema.results import (
 
 NAMES = ["alpha", "beta", "gamma", "delta"]
 
-attempt_outcomes = st.lists(st.sampled_from(Outcome), min_size=1, max_size=5)
+tool_secs = st.none() | st.floats(0.0, 1e4, allow_nan=False)
+atts = st.lists(st.tuples(st.sampled_from(Outcome), tool_secs), min_size=1, max_size=5)
 # Names may repeat within a run: compare pairs a repeated name positionally.
-tasks = st.lists(st.tuples(st.sampled_from(NAMES), attempt_outcomes), max_size=6)
+tasks = st.lists(st.tuples(st.sampled_from(NAMES), atts), max_size=6)
 unique_tasks = st.lists(
-    st.tuples(st.sampled_from(NAMES), attempt_outcomes),
+    st.tuples(st.sampled_from(NAMES), atts),
     max_size=len(NAMES),
     unique_by=lambda task: task[0],
 )
@@ -48,7 +49,7 @@ snapshots = st.lists(
 
 
 def _run(
-    task_specs: Sequence[tuple[str, list[Outcome]]],
+    task_specs: Sequence[tuple[str, list[tuple[Outcome, float | None]]]],
     snapshot_specs: Sequence[tuple[str, str, str]] = (),
     ablated: Sequence[str] = (),
 ) -> RunResults:
@@ -58,12 +59,16 @@ def _run(
             task_name=name,
             attempts=[
                 AttemptRecord(
-                    attempt=n, output="", duration_seconds=1.0, outcome=outcome
+                    attempt=n,
+                    output="",
+                    duration_seconds=1.0,
+                    outcome=o,
+                    tool_seconds=ts,
                 )
-                for n, outcome in enumerate(outcomes, start=1)
+                for n, (o, ts) in enumerate(attempts, start=1)
             ],
         )
-        for i, (name, outcomes) in enumerate(task_specs)
+        for i, (name, attempts) in enumerate(task_specs)
     ]
     return RunResults(
         run=RunMeta(
@@ -108,6 +113,20 @@ def test_swapping_the_sides_negates_every_delta(a_tasks, b_tasks) -> None:
         name: [None if delta is None else -delta for delta in deltas]
         for name, deltas in _deltas(forward).items()
     }
+    fd = forward.tool_delta
+    assert backward.tool_delta == (None if fd is None else -fd)
+
+
+@given(tasks, tasks)
+def test_tool_delta_never_flips_has_regression(a_tasks, b_tasks) -> None:
+    def strip(xs):
+        return [(n, [(o, None) for o, _ in row]) for n, row in xs]
+
+    c1 = diff_runs(_run(a_tasks), _run(b_tasks))
+    c2 = diff_runs(_run(strip(a_tasks)), _run(strip(b_tasks)))
+    assert (c1.has_regression, c1.regressions) == (c2.has_regression, c2.regressions)
+    heavier = [(n, [(o, (ts or 0.0) + 50.0) for o, ts in row]) for n, row in a_tasks]
+    assert diff_runs(_run(a_tasks), _run(heavier)).has_regression is False
 
 
 @given(unique_tasks, unique_tasks)
@@ -144,6 +163,11 @@ def test_reordering_b_changes_nothing(a_tasks, b_tasks, random) -> None:
     assert _deltas(reordered) == _deltas(original)
     assert reordered.aggregate_delta == original.aggregate_delta
     assert sorted(reordered.unmatched_b) == sorted(original.unmatched_b)
+    d0, d1 = original.tool_delta, reordered.tool_delta
+    tol = 1e-12 * max(original.a_usage.tool_seconds, original.b_usage.tool_seconds, 1.0)
+    assert (d0 is None) == (d1 is None)
+    if d0 is not None and d1 is not None:
+        assert math.isclose(d1, d0, abs_tol=tol)
 
 
 skill_sets = st.frozensets(st.sampled_from(NAMES))

@@ -207,17 +207,45 @@ class PiHarness(CliHarness):
             return raw
 
         report, usages = base.AgentReport(), []
-        for ev in stream_events(proc.stdout):
-            etype = ev.get("type")
+        pending: dict[str, tuple[float | None, base.ConversationTurn, bool]] = {}
+        intervals: list[tuple[float, float]] = []
+        native_top: list[float] = []
+        seen_top = False
+        for ts, ev in base.timed_stream_events(proc, stream_events):
+            ts_f, etype = base.finite_number(ts), ev.get("type")
+            is_top = not ev.get("parentToolCallId")
             if etype == "tool_execution_start":
                 raw_tool = ev.get("toolName")
-                report.tool(norm_tool(raw_tool) or raw_tool, ev.get("args"))
+                turn = report.tool(norm_tool(raw_tool) or raw_tool, ev.get("args"))
+                seen_top |= is_top
+                if isinstance(cid := ev.get("toolCallId"), str) and cid:
+                    pending.setdefault(cid, (ts_f, turn, is_top))
             elif etype == "tool_execution_end":
                 res = ev.get("result")
                 out = (
                     _flatten_text(res.get("content")) if isinstance(res, dict) else res
                 )
                 report.tool_result(out, norm_tool(ev.get("toolName")))
+                ms = base.finite_number(ev.get("durationMs"))
+                native = None if ms is None else base.valid_seconds(ms / 1000.0)
+                cid = ev.get("toolCallId")
+                entry = pending.pop(cid, None) if isinstance(cid, str) else None
+                s, top = (entry[0], entry[2] and is_top) if entry else (None, is_top)
+                live = base.valid_seconds(
+                    None if s is None or ts_f is None else ts_f - s
+                )
+                if entry:
+                    entry[1].duration_seconds = live if native is None else native
+                else:
+                    seen_top |= is_top
+                if top:
+                    if native is not None:
+                        native_top.append(native)
+                    if ts_f is not None:
+                        if native is not None and (s is None or ts_f <= s):
+                            intervals.append((ts_f - native, ts_f))
+                        elif live is not None and s is not None:
+                            intervals.append((s, ts_f))
             elif etype == "message_end" and isinstance(msg := ev.get("message"), dict):
                 if msg.get("role") != "assistant":
                     continue
@@ -232,6 +260,19 @@ class PiHarness(CliHarness):
                     report.cli_errors.append(err.split("; stack=", 1)[0].strip())
                 if text := _flatten_text(msg.get("content")):
                     report.say(text)
+        end = base.finite_number(proc.end_monotonic) if proc.timed_out else None
+        if end is not None:
+            for s, turn, top in pending.values():
+                if s is not None and end >= s:
+                    turn.duration_seconds = base.valid_seconds(end - s)
+                    if top:
+                        intervals.append((s, end))
+        if intervals:
+            report.read_tool_seconds = partial(base.merge_intervals, intervals)
+        elif native_top:
+            report.read_tool_seconds = lambda: float(sum(native_top))
+        elif not seen_top and proc.stdout_lines is not None and report.transcript:
+            report.read_tool_seconds = lambda: 0.0
         if usages:
             # pi's input is non-cached; cacheRead/cacheWrite are disjoint.
             keys, cache = ("input", "output"), ("cacheRead", "cacheWrite")

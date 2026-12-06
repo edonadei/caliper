@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
+from rich.console import Console
 from typer.testing import CliRunner
 
 from caliper.main import app
@@ -292,3 +293,65 @@ def test_report_json_is_the_saved_run_plus_its_usage_totals(
     assert RunResults.model_validate(data) == RunResults.model_validate_json(
         path.read_text()
     )
+
+
+_BASE_ATT = {"attempt": 1, "output": "ok", "outcome": Outcome.PASS}
+
+
+def _timed_run(root: Path, minute: int, dur: float, tool: float | None) -> Path:
+    ts = datetime(2026, 8, 4, 10, minute, tzinfo=timezone.utc)
+    att = AttemptRecord(**_BASE_ATT, duration_seconds=dur, tool_seconds=tool)
+    return _write_run(root, "demo", ts, ablated=[], skills=["mine"], attempt=att)
+
+
+def _row_cells(output: str, label: str) -> list[str]:
+    ln = next(line for line in output.splitlines() if label in line and "│" in line)
+    return [c.strip() for c in ln.split("│")[1:-1]]
+
+
+def test_compare_tools_row_and_json_when_both_sides_report_tool_time(
+    monkeypatch, tmp_path
+) -> None:
+    monkeypatch.setattr("caliper.reporter.console", Console(width=160, no_color=True))
+    a, b = _timed_run(tmp_path, 0, 10, 4.0), _timed_run(tmp_path, 30, 15, 10.0)
+    monkeypatch.chdir(tmp_path)
+    args = ["compare", str(a), str(b)]
+    tbl = runner.invoke(app, args)
+    assert (tbl.exit_code, "regression" in tbl.output) == (0, False)
+    row = _row_cells(tbl.output, "Tools")
+    assert row == ["Tools", "4s  4.0s each", "10s  10.0s each", "+150%"]
+    res = runner.invoke(app, [*args, "--format", "json"])
+    assert res.exit_code == 0, res.output
+    d = json.loads(res.output)
+    got = (d["a_usage"]["tool_seconds"], d["b_usage"]["tool_seconds"], d["tool_delta"])
+    assert got == pytest.approx((4.0, 10.0, 6.0))
+    assert (d["has_regression"], d["regressions"]) == (False, [])
+    z, sub = _timed_run(tmp_path, 40, 5, 0.0), _timed_run(tmp_path, 50, 5.4, 0.4)
+    sub_out = runner.invoke(app, ["compare", str(z), str(sub)])
+    assert sub_out.exit_code == 0, sub_out.output
+    sub_row = _row_cells(sub_out.output, "Tools")
+    assert sub_row == ["Tools", "0s  0.0s each", "0s  0.4s each", "+0.4s"]
+
+
+@pytest.mark.parametrize("legacy_first", [True, False])
+def test_compare_legacy_vs_new_omits_tools_row_and_sets_tool_delta_none(
+    monkeypatch, tmp_path, legacy_first: bool
+) -> None:
+    monkeypatch.setattr("caliper.reporter.console", Console(width=160, no_color=True))
+    leg, new = _timed_run(tmp_path, 0, 10, None), _timed_run(tmp_path, 30, 12, 6.0)
+    raw = json.loads(leg.read_text(encoding="utf-8"))
+    raw["task_results"][0]["attempts"][0].pop("tool_seconds", None)
+    leg.write_text(json.dumps(raw), encoding="utf-8")
+    p1, p2 = (leg, new) if legacy_first else (new, leg)
+    monkeypatch.chdir(tmp_path)
+    args = ["compare", str(p1), str(p2)]
+    tbl = runner.invoke(app, args)
+    out = tbl.output
+    assert (tbl.exit_code, "Wall" in out, "Tools" in out) == (0, True, False)
+    res = runner.invoke(app, [*args, "--format", "json"])
+    assert res.exit_code == 0, res.output
+    d = json.loads(res.output)
+    lk, ck = ("a_usage", "b_usage") if legacy_first else ("b_usage", "a_usage")
+    assert (d["tool_delta"], d[lk]["tool_timed_attempts"]) == (None, 0)
+    u = d[ck]
+    assert (u["tool_timed_attempts"], u["tool_seconds"]) == (1, pytest.approx(6.0))

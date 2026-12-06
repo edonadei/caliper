@@ -2,8 +2,8 @@
 
 Caliper runs every skill through a real CLI agent, so every backend can load and
 run a skill the way a user would. This page covers setup for each one, how
-`--model` and `--judge-model` pick an engine, and which backends support `mcp:`
-and `history:`.
+`--model` and `--judge-model` pick an engine, and how each backend supports
+`mcp:`, `history:`, and tool-time measurement.
 
 For the short version, see [Choosing an engine](../README.md#choosing-an-engine)
 in the README.
@@ -493,6 +493,30 @@ backend that can't resume from it, with a message naming the backend.
 
 See [Planted history](spec-reference.md#planted-history-history) for the spec
 format.
+
+## Tool time by backend
+
+| Backend | Attempt `tool_seconds` | Per-call | Source |
+|---|---|---|---|
+| `claude-code` | ✅ wall-clock union | ✅ | Live `stream-json` `tool_use` → `tool_result` line-arrival pairing (`parent_tool_use_id is None` for union) |
+| `codex` | ✅ wall-clock union | ✅ | Live `item.started` → `item.completed` line-arrival pairing (filtering out non-tool items) |
+| `pi` | ✅ wall-clock union | ✅ | Live `tool_execution_start` → `tool_execution_end` pairing (`parentToolCallId is None` for union); native `durationMs` (`pi >= 1.1.0`) for per-call and offline fallback |
+| `opencode` | ✅ wall-clock union | ✅ | Native stdout `part.state.time.{start, end}` (deduped by `part.id` / `callID` across compaction re-emissions) |
+| `antigravity` | ✅ wall-clock union | ✅ | Native `step_update.duration_seconds` (`DONE`/`ERROR`, deduped by `step_index`, excluding `subagent`) anchored to live arrival time, with live `ACTIVE` fallback |
+| `hermes` | ✅ modern (`timings.available`) | ✅ single-call rounds | `sessions export` incremental `messages[].timestamp` round spans (`null` on legacy batch-flushed builds and parallel batches' per-call turns) |
+
+All six backends measure top-level tool calls only so nested or subagent work is
+not double-counted (while `claude-code` and `pi` still record per-call
+`TranscriptTurn.duration_seconds` on nested turns), and record `0.0` (not
+`null`) when a clean timed run calls zero tools
+([ADR 0050](adr/0050-tool-time-is-the-wall-clock-union-of-tool-calls.md)).
+Streaming backends (`claude-code`, `codex`, `pi`, `antigravity`) close in-flight
+tools at timeout into both `tool_seconds` and a hung `TranscriptTurn`;
+`opencode` (stdout emits only on terminal states) and `hermes` (post-run export
+with no timeout anchor) time completed tools only.
+
+See [Token and time usage](results.md#token-and-time-usage) for how tool time
+appears in reports, comparisons, and results JSON.
 
 ## Loading your user customizations
 

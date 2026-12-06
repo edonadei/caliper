@@ -1262,3 +1262,120 @@ def test_hermes_keeps_malformed_tool_call_as_tool_call(
     tool_uses = [t for t in result.transcript if t.role == "tool_use"]
     assert len(tool_uses) == 1
     assert tool_uses[0].tool_name == "tool_call"
+
+
+# --- tool time ---------------------------------------------------------------
+
+_TIMINGS = {"source": "message_timestamps", "available": True}
+_H_USER = {"role": "user", "content": "Hi", "timestamp": 1.0}
+_H_SYS = {"role": "system", "content": "notice", "timestamp": 1.5}
+
+
+def _ha(ts: object, *calls: str | dict, text: str = "") -> dict:
+    msg: dict[str, object] = {"role": "assistant", "content": text, "timestamp": ts}
+    if calls:
+        msg["tool_calls"] = [
+            c if isinstance(c, dict) else {"function": {"name": c, "arguments": "{}"}}
+            for c in calls
+        ]
+    return msg
+
+
+def _ht(name: str, ts: object) -> dict:
+    return {"role": "tool", "tool_name": name, "content": "ok", "timestamp": ts}
+
+
+def _hw(*names: str) -> dict:
+    args = json.dumps({"calls": [{"name": n, "arguments": {}} for n in names]})
+    return {"function": {"name": "tool_call", "arguments": args}}
+
+
+_ONE_TOOL = [_ha(1.0, "terminal"), _ht("terminal", 2.0)]
+_SEQ_MSGS = [
+    _H_USER,
+    _ha(2.0, "terminal"),
+    _ht("terminal", 3.25),
+    _ha(6.0, "read"),
+    _ht("read", 6.5),
+    _ha(8.0, text="Done."),
+]
+_PAR_MSGS = [_ha(1.0, "t", "t"), _ht("t", 2.2), _ht("t", 4.5), _ha(6.0, text="Ok")]
+_UNW_MSGS = [
+    _ha(1.0, _hw("mcp__echo__one")),
+    _ht("mcp__echo__one", 2.2),
+    _ha(5.0, _hw("mcp__echo__two", "mcp__echo__three")),
+    _ht("mcp__echo__two", 6.0),
+    _ht("mcp__echo__three", 7.5),
+]
+_SYS_MSGS = [
+    _ha(1.0, "t"),
+    _H_SYS,
+    _ht("t", 3.25),
+    _ha(5.0, "t", "t"),
+    _ht("t", 6.0),
+    _H_SYS,
+    _ht("t", 8.0),
+]
+
+
+@pytest.mark.parametrize(
+    ("messages", "durs", "total"),
+    [
+        (_SEQ_MSGS, [1.25, 0.5], 1.75),
+        (_PAR_MSGS, [None, None], 3.5),
+        (_UNW_MSGS, [1.2, None, None], 3.7),
+        (_SYS_MSGS, [2.25, None, None], 5.25),
+        ([_ha(4.0, "t"), _ht("t", 4.0)], [0.0], 0.0),
+    ],
+    ids=["sequential", "parallel", "unwrapped", "interleaved-system", "zero-duration"],
+)
+def test_hermes_modern_tool_timing_rounds(
+    monkeypatch, tmp_path, messages, durs, total
+) -> None:
+    res = _run_hermes_export(
+        monkeypatch, tmp_path, {"timings": _TIMINGS, "messages": messages}
+    )
+    uses = [t for t in res.transcript if t.role == "tool_use"]
+    want = [None if d is None else pytest.approx(d) for d in durs]
+    assert [t.duration_seconds for t in uses] == want
+    assert res.tool_seconds == pytest.approx(total)
+
+
+@pytest.mark.parametrize(
+    ("timings", "messages", "want"),
+    [
+        (_TIMINGS, [_H_USER, _ha(2.0, text="Ok")], 0.0),
+        (_TIMINGS, [_H_USER], None),
+        (_TIMINGS, [_ha(True, "t"), _ht("t", 2.0)], None),
+        (_TIMINGS, [_ha(5.0, "t"), _ht("t", 4.0)], None),
+        (None, _ONE_TOOL, None),
+        ({"available": False}, _ONE_TOOL, None),
+        ({"available": 1}, _ONE_TOOL, None),
+    ],
+)
+def test_hermes_tool_timing_gate_and_edge_cases(
+    monkeypatch, tmp_path, timings, messages, want
+) -> None:
+    export = {"messages": messages, **({} if timings is None else {"timings": timings})}
+    res = _run_hermes_export(monkeypatch, tmp_path, export)
+    assert res.tool_seconds == want
+    assert all(t.duration_seconds is None for t in res.transcript)
+
+
+def test_hermes_timeout_recovery_tool_time(monkeypatch, tmp_path) -> None:
+    home, iso = _fake_home(tmp_path), tmp_path / "iso"
+    iso.mkdir()
+    _install(monkeypatch, home, lambda cmd, **_kw: _version(cmd))
+    msgs = [_ha(1.0, "t"), _ht("t", 2.4), _ha(3.0, "t")]
+    rec = json.dumps({"timings": _TIMINGS, "messages": msgs})
+
+    def fake_exec(self, cmd, **_kw):
+        out = ("", 124, True) if cmd[0] == "/bin/sh" else (rec, 0, False)
+        return ProcessResult(out[0], "", out[1], out[2])
+
+    monkeypatch.setattr(HermesHarness, "_execute", fake_exec)
+    ctx = run_context(prompt="hang", timeout=30, isolated_home=str(iso))
+    res = HermesHarness().run(ctx)
+    uses = [t for t in res.transcript if t.role == "tool_use"]
+    assert (res.timed_out, res.tool_seconds) == (True, pytest.approx(1.4))
+    assert [t.duration_seconds for t in uses] == [pytest.approx(1.4), None]

@@ -246,8 +246,9 @@ a skill failure.
 | If I **retry** up to k times and keep any win, do I get one? | `pass@k` | `70%` |
 | Will it work on **every** run, no exceptions? | `pass^k` | `4%` |
 
-`pass@k` and `pass^k` appear under `--verbose`. Each run also records tokens and
-wall-clock time per attempt, so you can see what a skill costs as well as whether
+`pass@k` and `pass^k` appear under `--verbose`. Each run also records tokens,
+wall-clock time, and tool time (`tool_seconds`, the wall-clock time spent in
+tool calls) per attempt, so you can see what a skill costs as well as whether
 it works. Dollar cost isn't tracked, because it's inconsistent across backends.
 Attempt outcomes, `caliper compare` in depth, and the results JSON schema are in
 **[docs/results.md](docs/results.md)**.
@@ -287,8 +288,8 @@ one of these CLIs with an API key.
 Caliper doesn't install or update these CLIs: each one updates itself, and every
 saved run records which CLI version it used.
 
-Setup details for each backend, the full `--model` syntax, and MCP support by
-backend are in **[docs/backends.md](docs/backends.md)**.
+Setup details for each backend, the full `--model` syntax, and MCP, history, and
+tool-time support by backend are in **[docs/backends.md](docs/backends.md)**.
 
 ## Spec format
 
@@ -360,7 +361,7 @@ run Caliper, inside the git repository. See
 | `--model TARGET` | `claude-code` | Model being evaluated: `backend`, `model`, or `backend:model`, optionally followed by `@effort` ([syntax](docs/backends.md#selecting-an-engine)) |
 | `--judge-model TARGET` | the `--model` backend | Judge engine, same syntax |
 | `--user-customizations` / `--no-user-customizations` | the spec's `user_customizations`, else on | Load your user skills, plugins, rules, settings, connectors and synced claude.ai skills into attempts, or isolate. See [Portable scores](#portable-scores) |
-| `--verbose` | off | Show every task with its `expect`, and per attempt the judge reasoning and any judge script |
+| `--verbose` | off | Show every task with its `expect`, per-tool timing breakdown, and per attempt the judge reasoning and any judge script |
 | `--output PATH` | none | Also save results JSON to a specific path |
 
 ### Exit codes

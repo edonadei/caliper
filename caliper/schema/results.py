@@ -117,6 +117,7 @@ class TranscriptTurn(BaseModel):
     tool_name: str | None = None
     tool_input: dict | None = None
     tool_output: str | None = None
+    duration_seconds: Seconds | None = None
 
 
 class HookFailure(BaseModel):
@@ -176,6 +177,8 @@ class AttemptRecord(BaseModel):
     autorater_reasoning: str | None = None
     autorater_script: str | None = None
     judge_seconds: Seconds | None = None
+    # Wall-clock union of top-level tool calls; None = unmeasured (docs/adr/0050).
+    tool_seconds: Seconds | None = None
     retries: Count = 0
 
     @property
@@ -347,6 +350,11 @@ class UsageTotals(BaseModel):
     unusable_attempts: int = 0
     judge_seconds: float = 0.0
     judged_attempts: int = 0
+    tool_seconds: float = 0.0
+    unusable_tool_seconds: float = 0.0
+    tool_timed_attempts: int = 0
+    usable_tool_timed_attempts: int = 0
+    tool_timed_wall_seconds: float = 0.0
     retries: int = 0
     retried_attempts: int = 0
 
@@ -380,6 +388,21 @@ class UsageTotals(BaseModel):
     def judge_per_attempt(self) -> float | None:
         return self.judge_seconds / cnt if (cnt := self.judged_attempts) else None
 
+    @_computed
+    def usable_tool_seconds(self) -> float:
+        return self.tool_seconds - self.unusable_tool_seconds
+
+    @_computed
+    def tool_per_attempt(self) -> float | None:
+        cnt = self.usable_tool_timed_attempts
+        return self.usable_tool_seconds / cnt if cnt else None
+
+    @_computed
+    def tool_share(self) -> float | None:
+        if (w := self.tool_timed_wall_seconds) <= 0 or not self.tool_timed_attempts:
+            return None
+        return min(1.0, self.tool_seconds / w)
+
     @classmethod
     def from_task_results(cls, task_results: list[TaskResult]) -> UsageTotals:
         out = cls()
@@ -393,6 +416,12 @@ class UsageTotals(BaseModel):
             noise = att.outcome.is_execution_noise
             out.unusable_attempts += noise
             out.unusable_wall_seconds += att.duration_seconds if noise else 0.0
+            if att.tool_seconds is not None:
+                out.tool_seconds += att.tool_seconds
+                out.tool_timed_attempts += 1
+                out.tool_timed_wall_seconds += att.duration_seconds
+                out.unusable_tool_seconds += att.tool_seconds if noise else 0.0
+                out.usable_tool_timed_attempts += not noise
             if (usage := att.usage) is None or usage.total_tokens is None:
                 continue
             out.tokens_reported = True
@@ -547,6 +576,7 @@ class McpUsage:
     used: int
     observed: int
     calls: int
+    tool_seconds: float | None = None
 
     @classmethod
     def from_run_results(cls, results: RunResults) -> list[McpUsage]:
@@ -554,6 +584,7 @@ class McpUsage:
         user = _mcp_names(results.run.loaded_user_customizations)
         servers = list(dict.fromkeys([*decl, *user]))
         used, calls, obs = Counter[str](), Counter[str](), 0
+        secs: dict[str, float] = {}
         for att in _iter_attempts(results.task_results):
             if att.transcript is None or not att.outcome.is_activation_usable:
                 continue
@@ -565,8 +596,37 @@ class McpUsage:
                 if tool and (srv := mcp_server_of(tool, servers, results.run.backend)):
                     calls[srv] += 1
                     seen.add(srv)
+                    if turn.duration_seconds is not None:
+                        secs[srv] = secs.get(srv, 0.0) + turn.duration_seconds
             used.update(seen)
-        return [cls(srv, srv in decl, used[srv], obs, calls[srv]) for srv in servers]
+        return [cls(s, s in decl, used[s], obs, calls[s], secs.get(s)) for s in servers]
+
+
+# Per-call sums across all transcripts, including timeouts (docs/adr/0050).
+@dataclass(frozen=True)
+class ToolUsage:
+    tool: str
+    calls: int
+    timed_calls: int
+    total_seconds: float
+
+    @property
+    def avg_seconds(self) -> float | None:
+        return self.total_seconds / self.timed_calls if self.timed_calls else None
+
+    @classmethod
+    def from_run_results(cls, results: RunResults) -> list[ToolUsage]:
+        calls, timed, totals = Counter[str](), Counter[str](), dict[str, float]()
+        for att in _iter_attempts(results.task_results):
+            for turn in att.transcript or ():
+                if turn.role != "tool_use" or not (name := turn.tool_name):
+                    continue
+                calls[name] += 1
+                if (dur := turn.duration_seconds) is not None:
+                    timed[name] += 1
+                    totals[name] = totals.get(name, 0.0) + dur
+        rows = [cls(t, calls[t], n, totals[t]) for t, n in timed.items()]
+        return sorted(rows, key=lambda r: (-r.total_seconds, r.tool))
 
 
 class RunResults(BaseModel):
@@ -748,3 +808,10 @@ class RunComparison(BaseModel):
     @_computed
     def wall_delta(self) -> float:
         return self.b_usage.wall_seconds - self.a_usage.wall_seconds
+
+    # Cost delta only; None unless both sides timed, never a regression (docs/adr/0050).
+    @_computed
+    def tool_delta(self) -> float | None:
+        if not (self.a_usage.tool_timed_attempts and self.b_usage.tool_timed_attempts):
+            return None
+        return self.b_usage.tool_seconds - self.a_usage.tool_seconds

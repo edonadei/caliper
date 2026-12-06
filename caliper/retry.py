@@ -35,10 +35,12 @@ def merge(runs: list[AttemptResult]) -> AttemptResult:
     if len(runs) == 1:
         return runs[0]
     earlier = [turn for run in runs[:-1] if not run.salvaged for turn in run.transcript]
+    tools = [run.tool_seconds for run in runs if run.tool_seconds is not None]
     return replace(
         runs[-1],
         transcript=[*earlier, *runs[-1].transcript],
         duration_seconds=sum(run.duration_seconds for run in runs),
+        tool_seconds=sum(tools) if tools else None,
         usage=TokenUsage.merge([run.usage for run in runs]),
     )
 

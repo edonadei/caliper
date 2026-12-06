@@ -7,6 +7,8 @@ and docs/adr/0019 (retries).
 
 from __future__ import annotations
 
+import math
+
 from hypothesis import given
 from hypothesis import strategies as st
 
@@ -37,6 +39,7 @@ usages = st.builds(
     cache_creation_tokens=token_counts,
 )
 durations = st.floats(min_value=0, max_value=1e4, allow_nan=False)
+opt_dur = st.none() | st.just(0.0) | durations
 
 
 def _counts(values: list[Outcome]) -> OutcomeCounts:
@@ -196,10 +199,44 @@ def test_noise_spend_never_moves_tokens_per_attempt(attempts, noise) -> None:
     assert per_attempt([*attempts, *noise]) == per_attempt(attempts)
 
 
+@given(
+    st.lists(
+        st.tuples(st.sampled_from(Outcome), durations, opt_dur, st.none() | usages),
+        max_size=15,
+    )
+)
+def test_usage_totals_tool_time_invariants_and_json_roundtrip(attempts) -> None:
+    recs = [
+        AttemptRecord(
+            attempt=i, output="", duration_seconds=w, outcome=o, tool_seconds=t, usage=u
+        )
+        for i, (o, w, t, u) in enumerate(attempts, 1)
+    ]
+    tot = UsageTotals.from_task_results([_task(recs)])
+    nt, nu = tot.tool_timed_attempts, tot.usable_tool_timed_attempts
+    assert nt == sum(t is not None for _, _, t, _ in attempts)
+    assert nu == sum(
+        t is not None and not o.is_execution_noise for o, _, t, _ in attempts
+    )
+    assert 0 <= nu <= nt <= tot.attempts
+    u, un = tot.usable_tool_seconds, tot.unusable_tool_seconds
+    assert u >= 0.0
+    assert math.isclose(u + un, tot.tool_seconds, rel_tol=1e-12, abs_tol=1e-12)
+    has_share = bool(nt and tot.tool_timed_wall_seconds > 0)
+    assert (tot.tool_share is None, tot.tool_per_attempt is None) == (
+        not has_share,
+        not nu,
+    )
+    assert tot.tool_share is None or 0.0 <= tot.tool_share <= 1.0
+    assert tot.tool_per_attempt is None or tot.tool_per_attempt >= 0.0
+    assert UsageTotals.model_validate_json(tot.model_dump_json()) == tot
+
+
 turns = st.builds(
     ConversationTurn,
-    role=st.sampled_from(["user", "assistant", "tool"]),
+    role=st.sampled_from(["user", "assistant", "tool_use", "tool_result"]),
     content=st.text(max_size=8),
+    duration_seconds=opt_dur,
 )
 invocation_results = st.builds(
     AttemptResult,
@@ -207,6 +244,7 @@ invocation_results = st.builds(
     final_output=st.text(max_size=8),
     exit_code=st.integers(min_value=-1, max_value=2),
     duration_seconds=durations,
+    tool_seconds=opt_dur,
     timed_out=st.booleans(),
     error=st.none() | st.text(max_size=4),
     resolved_model=st.none() | st.text(max_size=4),
@@ -254,3 +292,9 @@ def test_merge_sums_each_reported_token_field(invocations) -> None:
     for name in TokenUsage.model_fields:
         present = [getattr(u, name) for u in reported if getattr(u, name) is not None]
         assert getattr(merged.usage, name) == (sum(present) if present else None)
+
+
+@given(st.lists(invocation_results, min_size=1, max_size=5))
+def test_merge_sums_reported_tool_seconds(invocations) -> None:
+    reported = [inv.tool_seconds for inv in invocations if inv.tool_seconds is not None]
+    assert merge(invocations).tool_seconds == (sum(reported) if reported else None)

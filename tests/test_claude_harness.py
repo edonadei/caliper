@@ -7,7 +7,7 @@ import time
 from pathlib import Path
 
 import pytest
-from conftest import patch_cli_calls, run_context
+from conftest import patch_cli_calls, run_context, timed_proc
 
 from caliper.harness.base import (
     HarnessConfigurationError,
@@ -1221,3 +1221,115 @@ def test_claude_judge_cli_version_probes_the_claude_a_prompt_reaches(
 
     assert ClaudeCodeHarness().cli_version(prompt=True) == "2.1.281 (Claude Code)"
     assert probes == [[str(claude), "--version"]]
+
+
+def _c_use(tid: str, name: str = "Bash", parent: str | None = None, **inp) -> dict:
+    blk = {"type": "tool_use", "id": tid, "name": name, "input": inp or {"cmd": "ok"}}
+    msg = {"content": [blk]}
+    return {"type": "assistant", "parent_tool_use_id": parent, "message": msg}
+
+
+def _c_res(tid: str, text: str = "ok", parent: str | None = None) -> dict:
+    blk = {"type": "tool_result", "tool_use_id": tid, "content": text}
+    return {"type": "user", "parent_tool_use_id": parent, "message": {"content": [blk]}}
+
+
+def _c_read(entries, **kw):
+    return ClaudeCodeHarness()._read(timed_proc(entries, **kw), run_context())
+
+
+def _c_durs(report) -> list[float | None]:
+    return [t.duration_seconds for t in report.transcript if t.role == "tool_use"]
+
+
+def test_claude_tool_time_sequential_and_parallel_union() -> None:
+    seq = _c_read(
+        [
+            (10.0, _c_use("t1")),
+            (12.5, _c_res("t1", "a")),
+            (14.0, _c_use("t2", "Read", path="x.py")),
+            (15.5, _c_res("t2", "b")),
+            (16.0, {"type": "result", "result": "done"}),
+        ]
+    )
+    assert _c_durs(seq) == pytest.approx([2.5, 1.5])
+    assert seq.tool_seconds == pytest.approx(4.0)
+
+    par = _c_read(
+        [
+            (10.0, _c_use("t1")),
+            (11.0, _c_use("t2", "Read")),
+            (14.0, _c_res("t1", "a")),
+            (15.5, _c_res("t2", "b")),
+            (16.0, {"type": "result", "result": "done"}),
+        ]
+    )
+    assert _c_durs(par) == pytest.approx([4.0, 4.5])
+    assert par.tool_seconds == pytest.approx(5.5)
+
+
+def test_claude_tool_time_excludes_subagent_calls() -> None:
+    report = _c_read(
+        [
+            (10.0, _c_use("t_ag", "Agent", prompt="work")),
+            (12.0, _c_use("t_sub", "Bash", parent="t_ag")),
+            (15.0, _c_res("t_sub", "sub ok", parent="t_ag")),
+            (20.0, _c_res("t_ag", "agent done")),
+            (21.0, {"type": "result", "result": "done"}),
+        ]
+    )
+    assert _c_durs(report) == pytest.approx([10.0, 3.0])
+    assert report.tool_seconds == pytest.approx(10.0)
+
+
+def test_claude_tool_time_closes_hung_tool_on_timeout() -> None:
+    report = _c_read(
+        [
+            (10.0, _c_use("t1")),
+            (12.0, _c_res("t1", "done")),
+            (14.0, _c_use("t2")),
+            (15.0, _c_use("t_sub", "Read", parent="t2")),
+        ],
+        timed_out=True,
+        end_monotonic=22.0,
+    )
+    assert _c_durs(report) == pytest.approx([2.0, 8.0, 7.0])
+    assert report.tool_seconds == pytest.approx(10.0)
+
+
+def test_claude_tool_time_zero_tool_untimed_and_error_result() -> None:
+    msg = {
+        "type": "assistant",
+        "message": {"content": [{"type": "text", "text": "hi"}]},
+    }
+    zero = _c_read(
+        [
+            (1.0, {"type": "system", "subtype": "init"}),
+            (1.5, msg),
+            (2.0, {"type": "result", "result": "hi"}),
+        ]
+    )
+    err = {"type": "result", "is_error": True, "api_error_status": 500, "result": "err"}
+    assert zero.tool_seconds == 0.0
+    assert _c_read([(1.0, {"type": "result", "result": "ok"})]).tool_seconds == 0.0
+    assert _c_read([(1.0, err)]).tool_seconds is None
+    assert _c_read([(1.0, "not-json")], returncode=1).tool_seconds is None
+
+    raw = "\n".join(json.dumps(e) for e in (_c_use("t1"), _c_res("t1")))
+    untimed = ClaudeCodeHarness()._read(ProcessResult(raw, "", 0, False), run_context())
+    assert untimed.tool_seconds is None
+    assert _c_durs(untimed) == [None]
+
+
+def test_claude_tool_time_duplicate_start_and_non_finite_ts() -> None:
+    report = _c_read(
+        [
+            (10.0, _c_use("t1")),
+            (12.0, _c_use("t1")),
+            (14.5, _c_res("t1")),
+            (float("nan"), _c_use("t_bad", "Read")),
+            (True, _c_res("t_bad")),
+        ]
+    )
+    assert _c_durs(report) == [pytest.approx(4.5), None, None]
+    assert report.tool_seconds == pytest.approx(4.5)

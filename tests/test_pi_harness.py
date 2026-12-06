@@ -9,11 +9,11 @@ import sys
 from pathlib import Path
 
 import pytest
-from conftest import patch_cli_calls, run_context
+from conftest import patch_cli_calls, run_context, timed_proc
 
 from caliper.backends import mcp_server_of
 from caliper.environment import resolve_environment
-from caliper.harness.base import HarnessConfigurationError, LoginRequired
+from caliper.harness.base import HarnessConfigurationError, LoginRequired, ProcessResult
 from caliper.harness.pi import JUDGE_FLAGS, PiHarness, _windows_bash
 from caliper.harness.refusal import RefusalKind
 from caliper.schema.spec import EvalSpec, McpServer, TaskSpec
@@ -1614,3 +1614,126 @@ def test_pi_isolated_run_excludes_user_customizations(monkeypatch, tmp_path) -> 
     assert not (staged / "skills" / "helper").exists()
     assert not (staged / "AGENTS.md").exists()
     assert result.loaded_user_customizations is None
+
+
+def _pi_ev(kind: str, cid: str, tool: str = "bash", parent: str | None = None, **kw):
+    base = {"type": f"tool_execution_{kind}", "toolCallId": cid, "toolName": tool}
+    extra = {"args": {}} if kind == "start" else {"result": "ok"}
+    return {**base, **extra, **({"parentToolCallId": parent} if parent else {}), **kw}
+
+
+def _pi_read(entries, *, offline: bool = False, **kw):
+    if offline:
+        proc = ProcessResult("\n".join(json.dumps(e) for e in entries), "", 0, False)
+    else:
+        proc = timed_proc(entries, **kw)
+    return PiHarness()._read(proc, run_context())
+
+
+def _pi_durs(report) -> list[float | None]:
+    return [t.duration_seconds for t in report.transcript if t.role == "tool_use"]
+
+
+def test_pi_tool_time_live_sequential_and_parallel_union() -> None:
+    seq = _pi_read(
+        [
+            (10.0, _pi_ev("start", "c1")),
+            (12.0, _pi_ev("end", "c1", durationMs=1950)),
+            (13.0, _pi_ev("start", "c2", "read")),
+            (15.5, _pi_ev("end", "c2", "read", durationMs=2480)),
+            (16.0, _pi_message_end(text="done")),
+        ]
+    )
+    assert _pi_durs(seq) == pytest.approx([1.95, 2.48])
+    assert seq.tool_seconds == pytest.approx(4.5)
+
+    par = _pi_read(
+        [
+            (10.0, _pi_ev("start", "p1")),
+            (10.5, _pi_ev("start", "p2", "read")),
+            (13.0, _pi_ev("end", "p2", "read", durationMs=2400)),
+            (14.0, _pi_ev("end", "p1", durationMs=3900)),
+        ]
+    )
+    assert _pi_durs(par) == pytest.approx([3.9, 2.4])
+    assert par.tool_seconds == pytest.approx(4.0)
+
+
+def test_pi_tool_time_excludes_nested_parent_tool_call_id() -> None:
+    events = [
+        (10.0, _pi_ev("start", "c1", "codemode")),
+        (11.0, _pi_ev("start", "c1/1", "mcp__e__w", parent="c1")),
+        (14.0, _pi_ev("end", "c1/1", "mcp__e__w", parent="c1", durationMs=3000)),
+        (15.0, _pi_ev("end", "c1", "codemode", durationMs=5000)),
+        (15.5, _pi_message_end(text="ok")),
+    ]
+    for report in (_pi_read(events), _pi_read([e for _, e in events], offline=True)):
+        assert _pi_durs(report) == pytest.approx([5.0, 3.0])
+        assert report.tool_seconds == pytest.approx(5.0)
+
+
+def test_pi_tool_time_rescues_same_chunk_and_end_only_duration_ms() -> None:
+    report = _pi_read(
+        [
+            (10.0, _pi_ev("start", "c1")),
+            (10.0, _pi_ev("end", "c1", durationMs=450)),
+            (15.0, _pi_ev("end", "c_end_only", "read", durationMs=300)),
+        ]
+    )
+    assert _pi_durs(report) == pytest.approx([0.45])
+    assert report.tool_seconds == pytest.approx(0.75)
+
+
+def test_pi_tool_time_offline_duration_ms_and_legacy_none() -> None:
+    modern = _pi_read(
+        [
+            _pi_ev("start", "c1"),
+            _pi_ev("end", "c1", durationMs=1200),
+            _pi_ev("start", "c2", "read"),
+            _pi_ev("end", "c2", "read", durationMs=800),
+        ],
+        offline=True,
+    )
+    assert modern.tool_seconds == pytest.approx(2.0)
+    assert _pi_durs(modern) == pytest.approx([1.2, 0.8])
+
+    legacy = [_pi_ev("start", "c1"), _pi_ev("end", "c1")]
+    off = _pi_read(legacy, offline=True)
+    assert off.tool_seconds is None
+    assert _pi_durs(off) == [None]
+    live = _pi_read([(10.0, legacy[0]), (12.5, legacy[1])])
+    assert live.tool_seconds == pytest.approx(2.5)
+
+
+def test_pi_tool_time_closes_hung_tool_on_timeout() -> None:
+    report = _pi_read(
+        [
+            (10.0, _pi_ev("start", "c1")),
+            (11.5, _pi_ev("end", "c1")),
+            (13.0, _pi_ev("start", "c2", "codemode")),
+            (14.0, _pi_ev("start", "c2/1", "bash", parent="c2")),
+        ],
+        timed_out=True,
+        end_monotonic=20.0,
+    )
+    assert _pi_durs(report) == pytest.approx([1.5, 7.0, 6.0])
+    assert report.tool_seconds == pytest.approx(8.5)
+
+
+def test_pi_tool_time_zero_tool_untimed_and_edge_cases() -> None:
+    msg = _pi_message_end(text="done")
+    assert _pi_read([(1.0, msg)]).tool_seconds == 0.0
+    assert _pi_read([(1.0, "not-json")], returncode=1).tool_seconds is None
+    assert _pi_read([msg], offline=True).tool_seconds is None
+
+    report = _pi_read(
+        [
+            (10.0, _pi_ev("start", "c1")),
+            (12.0, _pi_ev("start", "c1")),
+            (13.5, _pi_ev("end", "c1")),
+            (float("nan"), _pi_ev("start", "c_bad", "read")),
+            (True, _pi_ev("end", "c_bad", "read")),
+        ]
+    )
+    assert _pi_durs(report) == [pytest.approx(3.5), None, None]
+    assert report.tool_seconds == pytest.approx(3.5)

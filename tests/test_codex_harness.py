@@ -12,7 +12,7 @@ except ModuleNotFoundError:  # Python 3.10, where tomllib is not yet stdlib
     import tomli as tomllib
 
 import pytest
-from conftest import patch_cli_calls, run_context
+from conftest import patch_cli_calls, run_context, timed_proc
 
 from caliper.harness.base import (
     HarnessConfigurationError,
@@ -1143,3 +1143,126 @@ def test_codex_judge_ignores_missing_or_untrusted_stderr_model(
     report = CodexHarness()._read_last_message(proc, out, "prompt")
 
     assert report.resolved_model is None
+
+
+def _cx(kind: str, itype: str, iid: str = "i0", **kw) -> dict:
+    return {"type": f"item.{kind}", "item": {"id": iid, "type": itype, **kw}}
+
+
+def _cx_sh(kind: str, iid: str, cmd: str, **kw) -> dict:
+    return _cx(kind, "command_execution", iid, command=cmd, **kw)
+
+
+def _cx_read(tmp_path: Path, entries, **kw):
+    ctx = run_context(isolated_home=str(tmp_path))
+    return CodexHarness()._read(timed_proc(entries, **kw), ctx)
+
+
+def _cx_tools(report):
+    return [t for t in report.transcript if t.role == "tool_use"]
+
+
+def test_codex_tool_time_sequential_and_parallel_union(tmp_path: Path) -> None:
+    mcp = {"server": "echo", "tool": "ping"}
+    seq = _cx_read(
+        tmp_path,
+        [
+            (10.0, _cx_sh("started", "i0", "echo hi")),
+            (12.0, _cx_sh("completed", "i0", "echo hi", exit_code=0)),
+            (13.0, _cx("started", "mcp_tool_call", "i1", **mcp)),
+            (15.5, _cx("completed", "mcp_tool_call", "i1", result="pong", **mcp)),
+            (16.0, _cx("completed", "agent_message", "m", text="done")),
+        ],
+    )
+    turns = _cx_tools(seq)
+    assert [t.tool_name for t in turns] == ["shell", "mcp__echo__ping"]
+    assert [t.duration_seconds for t in turns] == pytest.approx([2.0, 2.5])
+    assert seq.tool_seconds == pytest.approx(4.5)
+
+    par = _cx_read(
+        tmp_path,
+        [
+            (10.0, _cx_sh("started", "p0", "a")),
+            (11.0, _cx_sh("started", "p1", "b")),
+            (14.0, _cx_sh("completed", "p0", "a", exit_code=0)),
+            (15.0, _cx_sh("completed", "p1", "b", exit_code=0)),
+        ],
+    )
+    assert [t.duration_seconds for t in _cx_tools(par)] == pytest.approx([4.0, 4.0])
+    assert par.tool_seconds == pytest.approx(5.0)
+
+
+def test_codex_tool_time_filters_non_tools_and_keeps_extensions(tmp_path: Path) -> None:
+    non_r = _cx_read(
+        tmp_path,
+        [
+            (1.0, _cx("started", "reasoning", "r1")),
+            (3.0, _cx("completed", "reasoning", "r1", text="hmm")),
+            (3.5, _cx("started", "todo_list", "t1")),
+            (4.5, _cx("completed", "todo_list", "t1", items=[])),
+            (4.6, _cx("completed", "error", "e1", message="w")),
+            (4.7, _cx("completed", "user_message", "u1", text="hi")),
+            (4.8, _cx("completed", "hook_prompt", "h1", text="hk")),
+            (5.0, _cx("completed", "agent_message", "m1", text="ok")),
+        ],
+    )
+    assert [t.role for t in non_r.transcript] == ["assistant"]
+    assert non_r.tool_seconds == 0.0
+
+    ext_r = _cx_read(
+        tmp_path,
+        [
+            (1.0, _cx("started", "image_view", "img1", path="a.png")),
+            (2.25, _cx("completed", "image_view", "img1", path="a.png")),
+            (3.0, _cx("started", "extension", "ext1", name="lint")),
+            (3.75, _cx("completed", "extension", "ext1", name="lint")),
+        ],
+    )
+    turns = _cx_tools(ext_r)
+    assert [t.tool_name for t in turns] == ["image_view", "extension"]
+    assert [t.duration_seconds for t in turns] == pytest.approx([1.25, 0.75])
+    assert ext_r.tool_seconds == pytest.approx(2.0)
+
+
+def test_codex_tool_time_closes_hung_tools_on_timeout(tmp_path: Path) -> None:
+    mcp = _cx(
+        "started",
+        "mcp_tool_call",
+        "i2",
+        server="echo",
+        tool="slow",
+        arguments={"sec": 99},
+    )
+    report = _cx_read(
+        tmp_path,
+        [
+            (10.0, _cx_sh("started", "i0", "a")),
+            (12.0, _cx_sh("completed", "i0", "a", exit_code=0)),
+            (14.0, _cx_sh("started", "i1", "hang")),
+            (16.0, mcp),
+        ],
+        timed_out=True,
+        end_monotonic=21.0,
+    )
+    turns = _cx_tools(report)
+    assert [t.tool_name for t in turns] == ["shell", "shell", "mcp__echo__slow"]
+    assert [t.duration_seconds for t in turns] == pytest.approx([2.0, 7.0, 5.0])
+    assert turns[1].tool_input == {"command": "hang"}
+    assert turns[2].tool_input == {"sec": 99}
+    assert sum(t.role == "tool_result" for t in report.transcript) == 1
+    assert report.tool_seconds == pytest.approx(9.0)
+
+
+def test_codex_tool_time_zero_tool_untimed_and_edge_cases(tmp_path: Path) -> None:
+    msg = _cx("completed", "agent_message", "m", text="ok")
+    assert _cx_read(tmp_path, [(1.0, msg)]).tool_seconds == 0.0
+    assert _cx_read(tmp_path, [(1.0, "not-json")], returncode=1).tool_seconds is None
+
+    s, c = _cx_sh("started", "i0", "ls"), _cx_sh("completed", "i0", "ls")
+    raw = ProcessResult(f"{json.dumps(s)}\n{json.dumps(c)}", "", 0, False)
+    untimed = CodexHarness()._read(raw, run_context(isolated_home=str(tmp_path)))
+    assert untimed.tool_seconds is None
+    assert [t.duration_seconds for t in _cx_tools(untimed)] == [None]
+    assert _cx_read(
+        tmp_path, [(10.0, s), (12.0, s), (14.5, c)]
+    ).tool_seconds == pytest.approx(4.5)

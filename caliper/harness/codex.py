@@ -94,6 +94,9 @@ _MODEL_RE = re.compile(
     r"requires a newer version of codex|model is not (?:supported|available)"
     r"|please upgrade to the latest app or cli"
 )
+_NON_TOOL_STDOUT_TYPES = frozenset(
+    {"agent_message", "user_message", "reasoning", "todo_list", "error", "hook_prompt"}
+)
 
 
 def _message(role: str, text: str) -> dict:
@@ -220,7 +223,11 @@ class CodexHarness(base.CliHarness):
 
     def _read(self, proc: base.ProcessResult, ctx: base.RunContext) -> base.AgentReport:
         report, latest_usage = base.AgentReport(), None
-        for ev in stream_events(proc.stdout):
+        started: dict[str, tuple[float, dict]] = {}
+        intervals: list[tuple[float, float]] = []
+        seen_tool = False
+        for ts, ev in base.timed_stream_events(proc, stream_events):
+            ts_f = base.finite_number(ts)
             etype, error = ev.get("type"), ev.get("error")
             if etype in ("error", "turn.failed") or isinstance(error, dict):
                 msg = ev.get("message")
@@ -235,7 +242,17 @@ class CodexHarness(base.CliHarness):
             if item.get("type") == "agent_message":
                 if text := item.get("text", ""):
                     report.say(text)
+            elif (
+                isinstance(itype := item.get("type"), str)
+                and itype in _NON_TOOL_STDOUT_TYPES
+            ):
+                continue
+            elif etype == "item.started":
+                seen_tool = True
+                if isinstance(iid := item.get("id"), str) and iid and ts_f is not None:
+                    started.setdefault(iid, (ts_f, item))
             elif etype == "item.completed":
+                seen_tool = True
                 status = f"status={item['status']}" if item.get("status") else None
                 if item.get("type") == "command_execution":
                     cmd, ec = item.get("command", ""), item.get("exit_code")
@@ -243,13 +260,15 @@ class CodexHarness(base.CliHarness):
                     vals = (item.get("aggregated_output", ""), code, status)
                     args = {"command": cmd} if cmd else {}
                     out = "\n".join(p for p in vals if p)
-                    report.tool("shell", args, out, f"[tool: shell] {cmd}")
+                    turn = report.tool("shell", args, out, f"[tool: shell] {cmd}")
                 elif item.get("server") and (
                     tool := item.get("tool") or item.get("tool_name")
                 ):
                     name = mcp_tool_name(self.name, str(item["server"]), str(tool))
                     raw_args = item.get("arguments")
-                    report.tool(name, raw_args if isinstance(raw_args, dict) else item)
+                    turn = report.tool(
+                        name, raw_args if isinstance(raw_args, dict) else item
+                    )
                     res = (
                         item["result"]
                         if item.get("result") is not None
@@ -265,7 +284,39 @@ class CodexHarness(base.CliHarness):
                     ]:
                         report.tool_result("\n".join(parts))
                 else:
-                    report.tool(str(item.get("type") or "tool"), item)
+                    turn = report.tool(str(item.get("type") or "tool"), item)
+                iid = item.get("id")
+                entry = started.pop(iid, None) if isinstance(iid, str) else None
+                if entry and ts_f is not None and ts_f >= entry[0]:
+                    turn.duration_seconds = base.valid_seconds(ts_f - entry[0])
+                    intervals.append((entry[0], ts_f))
+        end = base.finite_number(proc.end_monotonic) if proc.timed_out else None
+        if end is not None:
+            for start_ts, item in started.values():
+                if end < start_ts:
+                    continue
+                d = end - start_ts
+                if item.get("type") == "command_execution":
+                    cmd = item.get("command", "")
+                    args, txt = {"command": cmd} if cmd else {}, f"[tool: shell] {cmd}"
+                    report.tool("shell", args, text=txt, duration_seconds=d)
+                elif item.get("server") and (
+                    t := item.get("tool") or item.get("tool_name")
+                ):
+                    name = mcp_tool_name(self.name, str(item["server"]), str(t))
+                    a = item.get("arguments")
+                    report.tool(
+                        name, a if isinstance(a, dict) else item, duration_seconds=d
+                    )
+                else:
+                    report.tool(
+                        str(item.get("type") or "tool"), item, duration_seconds=d
+                    )
+                intervals.append((start_ts, end))
+        if intervals:
+            report.read_tool_seconds = partial(base.merge_intervals, intervals)
+        elif not seen_tool and proc.stdout_lines is not None and report.transcript:
+            report.read_tool_seconds = lambda: 0.0
         if latest_usage is not None:
             # OpenAI input_tokens includes cached_input_tokens; subtract to keep fields disjoint.
             report.read_usage = partial(

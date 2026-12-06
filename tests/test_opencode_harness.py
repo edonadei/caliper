@@ -7,7 +7,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from conftest import patch_cli_calls, run_context
+from conftest import patch_cli_calls, run_context, timed_proc
 
 from caliper.harness.base import HarnessConfigurationError, LoginRequired, ProcessResult
 from caliper.harness.opencode import OPENCODE_CONFIG, OpenCodeHarness
@@ -1053,3 +1053,88 @@ def test_opencode_records_named_effort_not_reported_even_when_db_echoes_variant(
 
     without_effort = OpenCodeHarness().run(ctx)
     assert (without_effort.effort, without_effort.effort_source) == (None, None)
+
+
+# --- tool time ---------------------------------------------------------------
+
+
+def _tool_ev(tool: str, start: object = None, end: object = None, **kw) -> dict:
+    tm = {k: v for k, v in (("start", start), ("end", end)) if v is not None}
+    if "c" in kw:
+        tm["compacted"] = kw["c"]
+    err, out = kw.get("err"), kw.get("out", "ok")
+    st: dict[str, object] = {"status": "error" if err else "completed", "time": tm}
+    st |= {"output": out} if out is not None else {}
+    st |= {"error": err} if err is not None else {}
+    part = {"type": "tool", "tool": tool, "state": st}
+    part |= {k: kw[a] for a, k in (("pid", "id"), ("cid", "callID")) if kw.get(a)}
+    return {"type": "tool_use", "part": part, "timestamp": 1000}
+
+
+def test_opencode_tool_time_sequential_parallel_errored_and_zero(
+    monkeypatch, tmp_path
+) -> None:
+    approx = pytest.approx
+    seq = [_tool_ev("read", 0, 1250, pid="1"), _tool_ev("bash", 3000, 3750, pid="2")]
+    par = [_tool_ev("bash", 0, 2000, pid="a"), _tool_ev("read", 1000, 3500, pid="b")]
+    err = [_tool_ev("bash", 0, 850, pid="e", out=None, err="exit 1")]
+    cases = [
+        (seq, [1.25, 0.75], 2.0, "ok"),
+        (par, [2.0, 2.5], 3.5, "ok"),
+        (err, [0.85], 0.85, "exit 1"),
+        ([_tool_ev("read", 0, 0)], [0.0], 0.0, "ok"),
+    ]
+    for evs, durs, total, out in cases:
+        _, res = _spawned(monkeypatch, tmp_path, stdout=_stdout(evs))
+        uses = [t for t in res.transcript if t.role == "tool_use"]
+        assert [t.duration_seconds for t in uses] == [approx(d) for d in durs]
+        assert (res.transcript[1].tool_output, res.tool_seconds) == (out, approx(total))
+
+
+def test_opencode_dedupes_compaction_pruned_tool_parts(monkeypatch, tmp_path) -> None:
+    events = [
+        _tool_ev("bash", 0, 1500, pid="p1", cid="c1"),
+        _tool_ev("bash", 5000, 7000, pid="p1", cid="c1", c=9000),
+        _tool_ev("read", 10000, 10500, cid="c2"),
+        _tool_ev("read", 12000, 13000, cid="c2", c=14000),
+        _tool_ev("read", pid="pu"),
+        _tool_ev("read", pid="pu", c=20000),
+        _tool_ev("bash", 21000, 21500, cid="shared"),
+        _tool_ev("bash", 22000, 22500, cid="shared"),
+    ]
+    _, res = _spawned(monkeypatch, tmp_path, stdout=_stdout(events))
+    uses = [t for t in res.transcript if t.role == "tool_use"]
+    assert [t.tool_name for t in uses] == ["bash", "read", "read", "bash", "bash"]
+    want = [None if d is None else pytest.approx(d) for d in (1.5, 0.5, None, 0.5, 0.5)]
+    assert [t.duration_seconds for t in uses] == want
+    assert len([t for t in res.transcript if t.role == "tool_result"]) == 5
+    assert res.tool_seconds == pytest.approx(3.0)
+
+
+def test_opencode_zero_tool_vs_untimed_and_malformed(monkeypatch, tmp_path) -> None:
+    read = OpenCodeHarness()._read
+    zero = [
+        {"type": "step_start", "timestamp": 1000, "part": {}},
+        {"type": "text", "timestamp": 1500, "part": {"text": "No tools."}},
+    ]
+    assert _spawned(monkeypatch, tmp_path, stdout=_stdout(zero))[1].tool_seconds == 0.0
+    live = timed_proc([(1.0, {"type": "text", "part": {"text": "Hi"}})])
+    assert read(live).tool_seconds == 0.0
+    u = _spawned(monkeypatch, tmp_path, stdout=_stdout(_STREAM))[1]
+    assert (u.tool_seconds, u.transcript[0].duration_seconds) == (None, None)
+    bare = [{"type": "text", "part": {"text": "OK"}}]
+    assert _spawned(monkeypatch, tmp_path, stdout=_stdout(bare))[1].tool_seconds is None
+    err_data = {"name": "E", "data": {"message": "boom"}}
+    err_ev = [{"type": "error", "timestamp": 1000, "error": err_data}]
+    assert read(ProcessResult(_stdout(err_ev), "", 1, False)).tool_seconds is None
+    bad = [_tool_ev("r", True, 2000), _tool_ev("r", 3000, 2000), _tool_ev("r", 1000)]
+    b = _spawned(monkeypatch, tmp_path, stdout=_stdout(bad))[1]
+    assert b.tool_seconds is None
+    assert all(t.duration_seconds is None for t in b.transcript if t.role == "tool_use")
+    monkeypatch.setattr("caliper.harness.base.shutil.which", lambda _n, **_: "opencode")
+    monkeypatch.setattr(
+        OpenCodeHarness, "_execute", lambda *a, **kw: timed_proc([(1.0, "raw")])
+    )
+    ctx = run_context(isolated_home=str(tmp_path / "s"), workdir=str(tmp_path))
+    salv = OpenCodeHarness().run(ctx)
+    assert (salv.salvaged, salv.tool_seconds) == (True, None)

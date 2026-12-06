@@ -283,7 +283,7 @@ the [[non-inferiority bar]] (which tolerates a ≤5% margin) — a margin is a
 possible later refinement, not the initial rule.
 
 Regression is a **score-only** verdict.
-[[run usage totals|Token and wall-clock deltas]] are shown alongside it — coloured green when B is *cheaper* (fewer
+[[run usage totals|Token and wall-clock]] and [[tool time]] deltas are shown alongside it — coloured green when B is *cheaper* (fewer
 tokens / less time) and red when costlier — but they never feed `has_regression`:
 a token drop is a win, not a failure, and a token rise at an equal score is a
 trade-off to weigh, not a regression to flag. Only the score gets the bold
@@ -713,6 +713,18 @@ the harness's `_execute`. It is **not** part of [[attempt usage]]: it is univers
 top-level field. It sits alongside tokens as the latency half of the cost/latency
 axis: a skill edit that holds the score while cutting tokens *or* wall-time is a win.
 
+## Tool time
+
+`AttemptRecord.tool_seconds` — the wall-clock union of top-level tool execution
+intervals during one attempt. A **slice** of [[wall-clock time]], never added on
+top of it: overlapping parallel calls count once and nested/subagent calls do
+not double-count inside their parent. `None` means unmeasured (legacy runs,
+unsupported builds, or pre-stream failures); `0.0` means zero tools ran, so the
+run roll-up averages over timed usable attempts and takes its share over timed
+wall time. Across [[retry|retried]] invocations it sums across spawns, and
+`tool_use` turns may carry per-call `duration_seconds` for breakdown tables. See
+[ADR 0050](adr/0050-tool-time-is-the-wall-clock-union-of-tool-calls.md).
+
 ## Judge time
 
 `AttemptRecord.judge_seconds` — wall-clock seconds the LLM autorater spent
@@ -726,16 +738,16 @@ of them.
 
 ## Run usage totals
 
-The per-run roll-up of [[attempt usage]], [[wall-clock time]] and [[judge time]],
-**derived** at
+The per-run roll-up of [[attempt usage]], [[wall-clock time]], [[tool time]] and
+[[judge time]], **derived** at
 render time by summing over the run's `AttemptRecord`s — never stored on the
 schema (mirrors how [[run comparison (`compare`)|run comparison]] keeps usable/unusable counts derivable
 rather than persisted). Every attempt counts toward the run total, because the
 tokens and time were really spent; but the slice belonging to
 [[usable / unusable attempt|unusable attempts]] is reported on its own line (the unusable note) so a
 timed-out attempt's wasted tokens/time are visible without distorting per-attempt
-economics. The per-attempt average is taken over usable attempts only, matching
-the score denominator.
+economics. The per-attempt average is taken over usable attempts only (for
+[[tool time]], over timed usable attempts), matching the score denominator.
 
 ## Retry
 

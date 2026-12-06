@@ -267,7 +267,11 @@ class OpenCodeHarness(CliHarness):
         srvs = sorted(servers, key=len, reverse=True)
         ordered = [(s, re.sub(r"[^a-zA-Z0-9_-]", "_", s) + "_") for s in srvs]
         session_id: str | None = None
-        for ev in stream_events(proc.stdout):
+        seen_parts: set[str] = set()
+        intervals: list[tuple[float, float]] = []
+        seen_tool, saw_ts = False, proc.stdout_lines is not None
+        for _, ev in base.timed_stream_events(proc, stream_events):
+            saw_ts = saw_ts or base.finite_number(ev.get("timestamp")) is not None
             etype = ev.get("type")
             part = raw if isinstance(raw := ev.get("part"), dict) else {}
             if (
@@ -285,18 +289,40 @@ class OpenCodeHarness(CliHarness):
                 if text := t.strip():
                     report.say(text)
             elif etype == "tool_use":
+                seen_tool = True
+                st = raw_s if isinstance(raw_s := part.get("state"), dict) else {}
+                tm = raw_t if isinstance(raw_t := st.get("time"), dict) else {}
+                pid, cid = part.get("id"), part.get("callID")
+                pkey = f"id:{pid}" if isinstance(pid, str) and pid else None
+                ckey = f"call:{cid}" if isinstance(cid, str) and cid else None
+                # SessionCompaction.prune re-emits completed parts; skip duplicates.
+                if (pkey and pkey in seen_parts) or (
+                    ckey and tm.get("compacted") is not None and ckey in seen_parts
+                ):
+                    continue
+                seen_parts.update(k for k in (pkey, ckey) if k)
                 tool = part.get("tool")
                 if isinstance(tool, str):
                     for srv, pfx in ordered:
                         if tool.startswith(pfx):
                             tool = mcp_tool_name(self.name, srv, tool[len(pfx) :])
                             break
-                st = raw_s if isinstance(raw_s := part.get("state"), dict) else {}
                 raw_out = st.get("output")
                 out = raw_out if isinstance(raw_out, str) else st.get("error")
-                report.tool(tool, st.get("input"), out)
+                s = base.finite_number(tm.get("start"))
+                e = base.finite_number(tm.get("end"))
+                dur: float | None = None
+                if s is not None and e is not None:
+                    dur = base.valid_seconds((e - s) / 1000.0)
+                    if dur is not None:
+                        intervals.append((s / 1000.0, e / 1000.0))
+                report.tool(tool, st.get("input"), out, duration_seconds=dur)
             elif etype == "step_finish" and isinstance(tok := part.get("tokens"), dict):
                 usages.append(tok)
+        if intervals:
+            report.read_tool_seconds = partial(base.merge_intervals, intervals)
+        elif not seen_tool and saw_ts and report.transcript:
+            report.read_tool_seconds = lambda: 0.0
         if usages:
             # input is non-cached; fold reasoning back into output_tokens.
             keys = ("input", ("output", "reasoning"))

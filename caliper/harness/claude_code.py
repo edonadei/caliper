@@ -381,18 +381,31 @@ class ClaudeCodeHarness(base.CliHarness):
         self, proc: base.ProcessResult, ctx: base.RunContext | None = None
     ) -> base.AgentReport:
         report, init, first_result = base.AgentReport(), None, None
-        for ev in stream_events(proc.stdout):
+        pending: dict[str, tuple[float | None, base.ConversationTurn, bool]] = {}
+        top_intervals: list[tuple[float, float]] = []
+        seen_top = False
+        for ts, ev in base.timed_stream_events(proc, stream_events):
+            ts_f = base.finite_number(ts)
             etype = ev.get("type", "")
+            is_top = ev.get("parent_tool_use_id") is None
             if etype == "system" and ev.get("subtype") == "init":
                 init = init or ev
             elif etype == "assistant":
-                for blk in ev.get("message", {}).get("content", []):
+                msg = ev.get("message")
+                content = msg.get("content", []) if isinstance(msg, dict) else []
+                for blk in content if isinstance(content, list) else ():
+                    if not isinstance(blk, dict):
+                        continue
                     if (btype := blk.get("type")) == "text":
                         report.say(blk["text"], final=False)
                     elif btype == "tool_use":
-                        report.tool(blk.get("name"), blk.get("input"))
+                        turn = report.tool(blk.get("name"), blk.get("input"))
+                        seen_top |= is_top
+                        if isinstance(tid := blk.get("id"), str) and tid:
+                            pending.setdefault(tid, (ts_f, turn, is_top))
             elif etype in ("user", "tool_result"):
-                raw_c = ev.get("message", {}).get("content")
+                msg = ev.get("message")
+                raw_c = msg.get("content") if isinstance(msg, dict) else None
                 blocks = [ev] if etype == "tool_result" else raw_c
                 for blk in blocks if isinstance(blocks, list) else ():
                     if not (isinstance(blk, dict) and blk.get("type") == "tool_result"):
@@ -402,6 +415,13 @@ class ClaudeCodeHarness(base.CliHarness):
                         parts = (c.get("text", "") for c in val if isinstance(c, dict))
                         val = " ".join(parts)
                     report.tool_result(val)
+                    tid = blk.get("tool_use_id")
+                    if isinstance(tid, str) and (entry := pending.pop(tid, None)):
+                        start, turn, entry_top = entry
+                        if start is not None and ts_f is not None and ts_f >= start:
+                            turn.duration_seconds = base.valid_seconds(ts_f - start)
+                            if entry_top:
+                                top_intervals.append((start, ts_f))
             elif etype == "result":
                 report.final_output = res = ev.get("result", "")
                 first_result = first_result or ev
@@ -414,6 +434,22 @@ class ClaudeCodeHarness(base.CliHarness):
                         msg = f"API error {code}: {msg}".strip()
                     if msg:
                         report.cli_errors.append(msg)
+        if (
+            proc.timed_out
+            and (end := base.finite_number(proc.end_monotonic)) is not None
+        ):
+            for start, turn, entry_top in pending.values():
+                if start is not None and end >= start:
+                    turn.duration_seconds = base.valid_seconds(end - start)
+                    if entry_top:
+                        top_intervals.append((start, end))
+        ok = bool(report.transcript) or (
+            first_result is not None and not first_result.get("is_error")
+        )
+        if top_intervals:
+            report.read_tool_seconds = partial(base.merge_intervals, top_intervals)
+        elif not seen_top and proc.stdout_lines is not None and ok:
+            report.read_tool_seconds = lambda: 0.0
         if first_result and isinstance(u := first_result.get("usage"), dict):
             cache = ("cache_read_input_tokens", "cache_creation_input_tokens")
             report.read_usage = partial(base.sum_usage, [u], cache=cache)

@@ -45,14 +45,17 @@ def _result(
     timed_out: bool = False,
     salvaged: bool = False,
     refusal: CliRefusal | None = None,
+    tool_seconds: float | None = None,
+    transcript: list[ConversationTurn] | None = None,
 ) -> AttemptResult:
     """One invocation's result.
 
     ``refusal`` is what the harness read from what the CLI wrote; the retry
     seam acts on it alone (docs/adr/0030).
     """
+    turns = transcript or [ConversationTurn(role="assistant", content=output)]
     return AttemptResult(
-        transcript=[ConversationTurn(role="assistant", content=output)],
+        transcript=turns,
         final_output=output,
         exit_code=exit_code,
         duration_seconds=duration,
@@ -61,6 +64,7 @@ def _result(
         timed_out=timed_out,
         salvaged=salvaged,
         refusal=refusal,
+        tool_seconds=tool_seconds,
     )
 
 
@@ -217,6 +221,37 @@ def test_merge_keeps_what_every_conversing_invocation_did() -> None:
     # The salvaged one is the CLI talking, not the agent: it adds no turns.
     assert [t.content for t in merged.transcript] == ["wrote done.txt", "the answer"]
     assert merged.final_output == "the answer"
+
+
+@pytest.mark.parametrize(
+    ("vals", "exp"),
+    [
+        ([1.25, 2.5], 3.75),
+        ([None, 3.5], 3.5),
+        ([2.0, None], 2.0),
+        ([None, 0.0], 0.0),
+        ([None, None], None),
+        ([None], None),
+    ],
+)
+def test_merge_sums_tool_seconds(vals, exp) -> None:
+    assert merge([_result(tool_seconds=v) for v in vals]).tool_seconds == pytest.approx(
+        exp
+    )
+
+
+def test_invoke_with_retry_preserves_and_sums_tool_seconds() -> None:
+    for val in (4.2, 0.0, None):
+        inv = invoke_with_retry(_queue(_result(tool_seconds=val))[0], NO_WAIT)
+        assert (inv.retries, inv.result.tool_seconds) == (0, pytest.approx(val))
+    t = THROTTLED
+    q = [_result(**t, tool_seconds=1.5), _result(**t), _result(tool_seconds=2.25)]
+    invoke, calls = _queue(*q)
+    inv = invoke_with_retry(invoke, NO_WAIT)
+    assert (len(calls), inv.retries) == (3, 2)
+    assert inv.result.tool_seconds == pytest.approx(3.75)
+    inv_none = invoke_with_retry(_queue(_result(**t), _result())[0], NO_WAIT)
+    assert (inv_none.retries, inv_none.result.tool_seconds) == (1, None)
 
 
 class ThrottleThenPassHarness(HarnessBackend):
@@ -478,3 +513,27 @@ def test_each_invocation_of_an_attempt_gets_its_own_context(
     assert first is not second
     # Same shot, second spawn: everything the caller decides is identical.
     assert (first.task_id, first.attempt) == (second.task_id, second.attempt)
+
+
+def test_retried_run_preserves_prior_turn_durations_and_sums_tool_seconds(
+    tmp_path, monkeypatch
+) -> None:
+    """Non-salvaged prior spawns keep turn durations; salvaged turns are dropped."""
+    monkeypatch.setattr("caliper.retry.RetryPolicy", lambda: NO_WAIT)
+
+    def tu(n: str, d: float) -> ConversationTurn:
+        return ConversationTurn("tool_use", "", n, duration_seconds=d)
+
+    msg = ConversationTurn(role="assistant", content="done")
+    ns = {**THROTTLED, "salvaged": False}
+    s0 = _result(**THROTTLED, transcript=[tu("bad", 9.9)])
+    s1 = _result(**ns, tool_seconds=2.2, transcript=[tu("bash", 2.2), msg])
+    s2 = _result(tool_seconds=0.8, transcript=[tu("read", 0.8), msg])
+    h, j = ScriptedHarness(in_turn(s0, s1, s2)), ScriptedJudge()
+    res = run(_spec(), _spec_file(tmp_path), h, j, k=1, workers=1, timeout=5)
+    [att] = res.task_results[0].attempts
+    assert (att.retries, att.outcome) == (2, Outcome.PASS)
+    assert att.tool_seconds == pytest.approx(3.0)
+    assert att.transcript is not None
+    got = [(t.tool_name, t.duration_seconds) for t in att.transcript]
+    assert got == [("bash", 2.2), (None, None), ("read", 0.8), (None, None)]

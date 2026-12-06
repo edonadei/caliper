@@ -17,7 +17,7 @@ caliper compare .caliper/results/<spec>/<control-run>.json <spec>
 
 caliper list <spec>                                       # its runs, ablated ones marked
 caliper list <spec> --format json                         # the same, with each run's path
-caliper report <spec> --verbose                           # full output, passing tasks too
+caliper report <spec> --verbose                           # full output, passing tasks and Tools breakdown too
 caliper report <spec> --run 2026-06-21T14-53-12Z --verbose
 ```
 
@@ -189,8 +189,10 @@ Failed tasks are shown automatically with their output and `assert_evidence`.
 - A run stopped with Ctrl-C, by `--fail-fast` (`aborted`), or by a spending cap
   is scored over the attempts it has: a smaller sample, not a worse skill.
   Re-run before drawing a conclusion.
-- `compare` shows `Δ = b − a` per task; any drop is flagged. Token and wall-time
-  deltas are shown too, and are never a regression. It warns when a git-sourced
+- `report` shows a `tool time` note (`tool_seconds`, share of wall) and `MCP
+  servers` `time` when available; `--verbose` adds a per-tool `Tools` breakdown.
+- `compare` shows `Δ = b − a` per task; any drop is flagged. Token, wall-time,
+  and tool-time deltas are shown too (never a regression). It warns when a git-sourced
   skill's text drifted between the runs (pin `ref:`), when the declared skills
   differ, when the runs loaded user customizations differently, or when they
   were graded by different judges.
