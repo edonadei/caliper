@@ -189,12 +189,10 @@ Failed tasks are shown automatically with their output and `assert_evidence`.
 - A run stopped with Ctrl-C, by `--fail-fast` (`aborted`), or by a spending cap
   is scored over the attempts it has: a smaller sample, not a worse skill.
   Re-run before drawing a conclusion.
-- `report` shows a `tool time` note (the wall-clock union of top-level tool
-  calls, `tool_seconds`, as a share of wall time) and an `MCP servers` `time`
-  column when available; `--verbose` adds a per-tool timing breakdown.
+- `report` shows a `tool time` note (`tool_seconds`, share of wall) and `MCP
+  servers` `time` when available; `--verbose` adds a per-tool `Tools` breakdown.
 - `compare` shows `Δ = b − a` per task; any drop is flagged. Token, wall-time,
-  and (when both sides report it) tool-time deltas are shown too, and are never
-  a regression. It warns when a git-sourced
+  and tool-time deltas are shown too (never a regression). It warns when a git-sourced
   skill's text drifted between the runs (pin `ref:`), when the declared skills
   differ, when the runs loaded user customizations differently, or when they
   were graded by different judges.

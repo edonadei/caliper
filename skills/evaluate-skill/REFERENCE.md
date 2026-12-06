@@ -329,15 +329,13 @@ repo, so `caliper report <spec-name>` finds a run from anywhere in the project.
 Each run records every file each declared skill installed, the engine used
 for the skill and the judge (effort level included, in `effort`,
 `effort_source` and `judge_effort`) and each one's CLI version, what was ablated, and per attempt the outcome, token
-usage, wall time, tool time (`tool_seconds` — wall-clock union of top-level tool
-calls, a slice of wall time, `null` on legacy runs or older Hermes), judge time,
-and the transcript (with per-call `duration_seconds` on `tool_use` turns when
+usage, wall time, tool time (`tool_seconds`, a wall-clock slice), judge time,
+and transcript (with per-call `duration_seconds` on `tool_use` turns when
 available). It also keeps the judge's input
 for debugging a verdict: each task's `expect` and `prompt`, the judge prompt version, and any
 assertion script the judge wrote (`autorater_script`). `caliper report --verbose`
-shows the `expect`, any judge script, and a `Tools` table of per-call timing
-sums; the default report shows the `tool time` note, `(Xs tools)` on attempt
-rows, and a `time` column on `MCP servers` when timed calls are present.
+shows `expect`, any judge script, and a `Tools` per-call timing table; the
+default report shows the `tool time` note, `(Xs tools)`, and `MCP servers` `time`.
 
 ## Designing evals
 

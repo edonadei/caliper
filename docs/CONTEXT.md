@@ -716,23 +716,13 @@ axis: a skill edit that holds the score while cutting tokens *or* wall-time is a
 ## Tool time
 
 `AttemptRecord.tool_seconds` — the wall-clock union of top-level tool execution
-intervals during one attempt. It is a **slice** of [[wall-clock time]], never
-added on top of it: parallel tool calls count once over their overlap so tool
-time does not exceed wall time, and nested or subagent tool calls are not
-counted on top of their parent. `None` means unmeasured (a saved run from before
-tool time existed, a backend version without timing, or an attempt that failed
-before parsing a stream); `0.0` means measured on a supporting run where zero
-tools ran — a different claim, so the run roll-up averages it over timed usable
-attempts and computes its share against those timed attempts' wall time. On
-streaming backends (`claude-code`, `codex`, `pi`, `antigravity`), an in-flight
-tool on `timeout` closes at the timeout (recording both `tool_seconds` and a
-hung `tool_use` turn); `opencode` (stdout emits only on terminal tool states)
-and `hermes` (post-run session export without a live timeout anchor) time
-completed tools only. Across [[retry|retried]]
-invocations of one attempt, tool time sums across spawns just as
-[[wall-clock time]] does. Individual `tool_use` turns may also carry
-`duration_seconds` for per-tool attribution when the backend exposes per-call
-durations. See
+intervals during one attempt. A **slice** of [[wall-clock time]], never added on
+top of it: overlapping parallel calls count once and nested/subagent calls do
+not double-count inside their parent. `None` means unmeasured (legacy runs,
+unsupported builds, or pre-stream failures); `0.0` means zero tools ran, so the
+run roll-up averages over timed usable attempts and takes its share over timed
+wall time. Across [[retry|retried]] invocations it sums across spawns, and
+`tool_use` turns may carry per-call `duration_seconds` for breakdown tables. See
 [ADR 0050](adr/0050-tool-time-is-the-wall-clock-union-of-tool-calls.md).
 
 ## Judge time

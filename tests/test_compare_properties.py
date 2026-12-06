@@ -28,18 +28,12 @@ from caliper.schema.results import (
 
 NAMES = ["alpha", "beta", "gamma", "delta"]
 
-tool_seconds_values = (
-    st.none()
-    | st.just(0.0)
-    | st.floats(min_value=0.0, max_value=1e4, allow_nan=False, allow_infinity=False)
-)
-attempt_specs = st.lists(
-    st.tuples(st.sampled_from(Outcome), tool_seconds_values), min_size=1, max_size=5
-)
+tool_secs = st.none() | st.floats(0.0, 1e4, allow_nan=False)
+atts = st.lists(st.tuples(st.sampled_from(Outcome), tool_secs), min_size=1, max_size=5)
 # Names may repeat within a run: compare pairs a repeated name positionally.
-tasks = st.lists(st.tuples(st.sampled_from(NAMES), attempt_specs), max_size=6)
+tasks = st.lists(st.tuples(st.sampled_from(NAMES), atts), max_size=6)
 unique_tasks = st.lists(
-    st.tuples(st.sampled_from(NAMES), attempt_specs),
+    st.tuples(st.sampled_from(NAMES), atts),
     max_size=len(NAMES),
     unique_by=lambda task: task[0],
 )
@@ -68,10 +62,10 @@ def _run(
                     attempt=n,
                     output="",
                     duration_seconds=1.0,
-                    outcome=outcome,
-                    tool_seconds=tool_seconds,
+                    outcome=o,
+                    tool_seconds=ts,
                 )
-                for n, (outcome, tool_seconds) in enumerate(attempts, start=1)
+                for n, (o, ts) in enumerate(attempts, start=1)
             ],
         )
         for i, (name, attempts) in enumerate(task_specs)
@@ -119,36 +113,20 @@ def test_swapping_the_sides_negates_every_delta(a_tasks, b_tasks) -> None:
         name: [None if delta is None else -delta for delta in deltas]
         for name, deltas in _deltas(forward).items()
     }
-    both_timed = bool(
-        forward.a_usage.tool_timed_attempts and forward.b_usage.tool_timed_attempts
-    )
-    if not both_timed:
-        assert forward.tool_delta is None
-        assert backward.tool_delta is None
-    else:
-        assert forward.tool_delta is not None
-        assert backward.tool_delta is not None
-        assert backward.tool_delta == -forward.tool_delta
+    fd = forward.tool_delta
+    assert backward.tool_delta == (None if fd is None else -fd)
 
 
 @given(tasks, tasks)
 def test_tool_delta_never_flips_has_regression(a_tasks, b_tasks) -> None:
-    def strip(
-        specs: Sequence[tuple[str, list[tuple[Outcome, float | None]]]],
-    ) -> list[tuple[str, list[tuple[Outcome, float | None]]]]:
-        return [(name, [(o, None) for o, _ in atts]) for name, atts in specs]
+    def strip(xs):
+        return [(n, [(o, None) for o, _ in row]) for n, row in xs]
 
-    with_tools = diff_runs(_run(a_tasks), _run(b_tasks))
-    without_tools = diff_runs(_run(strip(a_tasks)), _run(strip(b_tasks)))
-    assert with_tools.has_regression == without_tools.has_regression
-    assert with_tools.regressions == without_tools.regressions
-
-    # Even when outcomes match and tool time strictly rises on B, never regress.
-    heavier = [
-        (name, [(o, (ts or 0.0) + 50.0) for o, ts in atts]) for name, atts in a_tasks
-    ]
-    same_outcomes = diff_runs(_run(a_tasks), _run(heavier))
-    assert same_outcomes.has_regression is False
+    c1 = diff_runs(_run(a_tasks), _run(b_tasks))
+    c2 = diff_runs(_run(strip(a_tasks)), _run(strip(b_tasks)))
+    assert (c1.has_regression, c1.regressions) == (c2.has_regression, c2.regressions)
+    heavier = [(n, [(o, (ts or 0.0) + 50.0) for o, ts in row]) for n, row in a_tasks]
+    assert diff_runs(_run(a_tasks), _run(heavier)).has_regression is False
 
 
 @given(unique_tasks, unique_tasks)
@@ -185,15 +163,11 @@ def test_reordering_b_changes_nothing(a_tasks, b_tasks, random) -> None:
     assert _deltas(reordered) == _deltas(original)
     assert reordered.aggregate_delta == original.aggregate_delta
     assert sorted(reordered.unmatched_b) == sorted(original.unmatched_b)
-    if original.tool_delta is None:
-        assert reordered.tool_delta is None
-    else:
-        assert reordered.tool_delta is not None
-        # Shuffling B reorders its float sum, so cancellation error scales with totals.
-        scale = max(original.a_usage.tool_seconds, original.b_usage.tool_seconds, 1.0)
-        assert math.isclose(
-            reordered.tool_delta, original.tool_delta, abs_tol=1e-12 * scale
-        )
+    d0, d1 = original.tool_delta, reordered.tool_delta
+    tol = 1e-12 * max(original.a_usage.tool_seconds, original.b_usage.tool_seconds, 1.0)
+    assert (d0 is None) == (d1 is None)
+    if d0 is not None and d1 is not None:
+        assert math.isclose(d1, d0, abs_tol=tol)
 
 
 skill_sets = st.frozensets(st.sampled_from(NAMES))

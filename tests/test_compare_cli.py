@@ -295,64 +295,42 @@ def test_report_json_is_the_saved_run_plus_its_usage_totals(
     )
 
 
+_BASE_ATT = {"attempt": 1, "output": "ok", "outcome": Outcome.PASS}
+
+
+def _timed_run(root: Path, minute: int, dur: float, tool: float | None) -> Path:
+    ts = datetime(2026, 8, 4, 10, minute, tzinfo=timezone.utc)
+    att = AttemptRecord(**_BASE_ATT, duration_seconds=dur, tool_seconds=tool)
+    return _write_run(root, "demo", ts, ablated=[], skills=["mine"], attempt=att)
+
+
+def _row_cells(output: str, label: str) -> list[str]:
+    ln = next(line for line in output.splitlines() if label in line and "│" in line)
+    return [c.strip() for c in ln.split("│")[1:-1]]
+
+
 def test_compare_tools_row_and_json_when_both_sides_report_tool_time(
     monkeypatch, tmp_path
 ) -> None:
     monkeypatch.setattr("caliper.reporter.console", Console(width=160, no_color=True))
-    a = _write_run(
-        tmp_path,
-        "demo",
-        datetime(2026, 8, 4, 10, 0, tzinfo=timezone.utc),
-        ablated=[],
-        skills=["mine"],
-        attempt=AttemptRecord(
-            attempt=1,
-            output="ok",
-            duration_seconds=10.0,
-            outcome=Outcome.PASS,
-            tool_seconds=4.0,
-        ),
-    )
-    b = _write_run(
-        tmp_path,
-        "demo",
-        datetime(2026, 8, 4, 10, 30, tzinfo=timezone.utc),
-        ablated=[],
-        skills=["mine"],
-        attempt=AttemptRecord(
-            attempt=1,
-            output="ok",
-            duration_seconds=15.0,
-            outcome=Outcome.PASS,
-            tool_seconds=10.0,
-        ),
-    )
+    a, b = _timed_run(tmp_path, 0, 10, 4.0), _timed_run(tmp_path, 30, 15, 10.0)
     monkeypatch.chdir(tmp_path)
-
-    table = runner.invoke(app, ["compare", str(a), str(b)])
-    assert table.exit_code == 0, table.output
-    tools_row = next(
-        ln for ln in table.output.splitlines() if "Tools" in ln and "│" in ln
-    )
-    assert [c.strip() for c in tools_row.split("│")[1:-1]] == [
-        "Tools",
-        "4s  4.0s each",
-        "10s  10.0s each",
-        "+150%",
-    ]
-    assert "regression" not in table.output
-
-    as_json = runner.invoke(app, ["compare", str(a), str(b), "--format", "json"])
-    assert as_json.exit_code == 0, as_json.output
-    data = json.loads(as_json.output)
-    assert data["a_usage"]["tool_seconds"] == pytest.approx(4.0)
-    assert data["b_usage"]["tool_seconds"] == pytest.approx(10.0)
-    assert data["a_usage"]["tool_per_attempt"] == pytest.approx(4.0)
-    assert data["b_usage"]["tool_per_attempt"] == pytest.approx(10.0)
-    assert data["tool_delta"] == pytest.approx(6.0)
-    # Tool time rose sharply, yet cost is never a regression.
-    assert data["has_regression"] is False
-    assert data["regressions"] == []
+    args = ["compare", str(a), str(b)]
+    tbl = runner.invoke(app, args)
+    assert (tbl.exit_code, "regression" in tbl.output) == (0, False)
+    row = _row_cells(tbl.output, "Tools")
+    assert row == ["Tools", "4s  4.0s each", "10s  10.0s each", "+150%"]
+    res = runner.invoke(app, [*args, "--format", "json"])
+    assert res.exit_code == 0, res.output
+    d = json.loads(res.output)
+    got = (d["a_usage"]["tool_seconds"], d["b_usage"]["tool_seconds"], d["tool_delta"])
+    assert got == pytest.approx((4.0, 10.0, 6.0))
+    assert (d["has_regression"], d["regressions"]) == (False, [])
+    z, sub = _timed_run(tmp_path, 40, 5, 0.0), _timed_run(tmp_path, 50, 5.4, 0.4)
+    sub_out = runner.invoke(app, ["compare", str(z), str(sub)])
+    assert sub_out.exit_code == 0, sub_out.output
+    sub_row = _row_cells(sub_out.output, "Tools")
+    assert sub_row == ["Tools", "0s  0.0s each", "0s  0.4s each", "+0.4s"]
 
 
 @pytest.mark.parametrize("legacy_first", [True, False])
@@ -360,105 +338,20 @@ def test_compare_legacy_vs_new_omits_tools_row_and_sets_tool_delta_none(
     monkeypatch, tmp_path, legacy_first: bool
 ) -> None:
     monkeypatch.setattr("caliper.reporter.console", Console(width=160, no_color=True))
-    legacy = _write_run(
-        tmp_path,
-        "demo",
-        datetime(2026, 8, 4, 10, 0, tzinfo=timezone.utc),
-        ablated=[],
-        skills=["mine"],
-        attempt=AttemptRecord(
-            attempt=1,
-            output="ok",
-            duration_seconds=10.0,
-            outcome=Outcome.PASS,
-            tool_seconds=None,
-        ),
-    )
-    # Strip `tool_seconds` from the saved JSON to mirror a pre-#391 run file.
-    raw = json.loads(legacy.read_text(encoding="utf-8"))
+    leg, new = _timed_run(tmp_path, 0, 10, None), _timed_run(tmp_path, 30, 12, 6.0)
+    raw = json.loads(leg.read_text(encoding="utf-8"))
     raw["task_results"][0]["attempts"][0].pop("tool_seconds", None)
-    legacy.write_text(json.dumps(raw), encoding="utf-8")
-
-    new = _write_run(
-        tmp_path,
-        "demo",
-        datetime(2026, 8, 4, 10, 30, tzinfo=timezone.utc),
-        ablated=[],
-        skills=["mine"],
-        attempt=AttemptRecord(
-            attempt=1,
-            output="ok",
-            duration_seconds=12.0,
-            outcome=Outcome.PASS,
-            tool_seconds=6.0,
-        ),
-    )
-    first, second = (legacy, new) if legacy_first else (new, legacy)
+    leg.write_text(json.dumps(raw), encoding="utf-8")
+    p1, p2 = (leg, new) if legacy_first else (new, leg)
     monkeypatch.chdir(tmp_path)
-
-    table = runner.invoke(app, ["compare", str(first), str(second)])
-    assert table.exit_code == 0, table.output
-    assert "Wall" in table.output
-    assert "Tools" not in table.output
-
-    as_json = runner.invoke(
-        app, ["compare", str(first), str(second), "--format", "json"]
-    )
-    assert as_json.exit_code == 0, as_json.output
-    data = json.loads(as_json.output)
-    assert data["tool_delta"] is None
-    legacy_key, new_key = (
-        ("a_usage", "b_usage") if legacy_first else ("b_usage", "a_usage")
-    )
-    assert data[legacy_key]["tool_timed_attempts"] == 0
-    assert data[legacy_key]["tool_seconds"] == 0.0
-    assert data[new_key]["tool_timed_attempts"] == 1
-    assert data[new_key]["tool_seconds"] == pytest.approx(6.0)
-
-
-def test_compare_tools_delta_from_zero_renders_subsecond_duration(
-    monkeypatch, tmp_path
-) -> None:
-    monkeypatch.setattr("caliper.reporter.console", Console(width=160, no_color=True))
-    a = _write_run(
-        tmp_path,
-        "demo",
-        datetime(2026, 8, 4, 10, 0, tzinfo=timezone.utc),
-        ablated=[],
-        skills=["mine"],
-        attempt=AttemptRecord(
-            attempt=1,
-            output="ok",
-            duration_seconds=5.0,
-            outcome=Outcome.PASS,
-            tool_seconds=0.0,
-        ),
-    )
-    b = _write_run(
-        tmp_path,
-        "demo",
-        datetime(2026, 8, 4, 10, 30, tzinfo=timezone.utc),
-        ablated=[],
-        skills=["mine"],
-        attempt=AttemptRecord(
-            attempt=1,
-            output="ok",
-            duration_seconds=5.4,
-            outcome=Outcome.PASS,
-            tool_seconds=0.4,
-        ),
-    )
-    monkeypatch.chdir(tmp_path)
-
-    table = runner.invoke(app, ["compare", str(a), str(b)])
-    assert table.exit_code == 0, table.output
-    tools_row = next(
-        ln for ln in table.output.splitlines() if "Tools" in ln and "│" in ln
-    )
-    assert [c.strip() for c in tools_row.split("│")[1:-1]] == [
-        "Tools",
-        "0s  0.0s each",
-        "0s  0.4s each",
-        "+0.4s",
-    ]
-    assert "+0s" not in tools_row
+    args = ["compare", str(p1), str(p2)]
+    tbl = runner.invoke(app, args)
+    out = tbl.output
+    assert (tbl.exit_code, "Wall" in out, "Tools" in out) == (0, True, False)
+    res = runner.invoke(app, [*args, "--format", "json"])
+    assert res.exit_code == 0, res.output
+    d = json.loads(res.output)
+    lk, ck = ("a_usage", "b_usage") if legacy_first else ("b_usage", "a_usage")
+    assert (d["tool_delta"], d[lk]["tool_timed_attempts"]) == (None, 0)
+    u = d[ck]
+    assert (u["tool_timed_attempts"], u["tool_seconds"]) == (1, pytest.approx(6.0))

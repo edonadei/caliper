@@ -394,19 +394,14 @@ class UsageTotals(BaseModel):
 
     @_computed
     def tool_per_attempt(self) -> float | None:
-        return (
-            self.usable_tool_seconds / cnt
-            if (cnt := self.usable_tool_timed_attempts)
-            else None
-        )
+        cnt = self.usable_tool_timed_attempts
+        return self.usable_tool_seconds / cnt if cnt else None
 
     @_computed
     def tool_share(self) -> float | None:
-        return (
-            min(1.0, self.tool_seconds / wall)
-            if self.tool_timed_attempts and (wall := self.tool_timed_wall_seconds) > 0
-            else None
-        )
+        if (w := self.tool_timed_wall_seconds) <= 0 or not self.tool_timed_attempts:
+            return None
+        return min(1.0, self.tool_seconds / w)
 
     @classmethod
     def from_task_results(cls, task_results: list[TaskResult]) -> UsageTotals:
@@ -589,7 +584,7 @@ class McpUsage:
         user = _mcp_names(results.run.loaded_user_customizations)
         servers = list(dict.fromkeys([*decl, *user]))
         used, calls, obs = Counter[str](), Counter[str](), 0
-        seconds: dict[str, float] = {}
+        secs: dict[str, float] = {}
         for att in _iter_attempts(results.task_results):
             if att.transcript is None or not att.outcome.is_activation_usable:
                 continue
@@ -602,12 +597,9 @@ class McpUsage:
                     calls[srv] += 1
                     seen.add(srv)
                     if turn.duration_seconds is not None:
-                        seconds[srv] = seconds.get(srv, 0.0) + turn.duration_seconds
+                        secs[srv] = secs.get(srv, 0.0) + turn.duration_seconds
             used.update(seen)
-        return [
-            cls(srv, srv in decl, used[srv], obs, calls[srv], seconds.get(srv))
-            for srv in servers
-        ]
+        return [cls(s, s in decl, used[s], obs, calls[s], secs.get(s)) for s in servers]
 
 
 # Per-call sums across all transcripts, including timeouts (docs/adr/0050).
@@ -624,24 +616,17 @@ class ToolUsage:
 
     @classmethod
     def from_run_results(cls, results: RunResults) -> list[ToolUsage]:
-        calls, timed = Counter[str](), Counter[str]()
-        totals: dict[str, float] = {}
+        calls, timed, totals = Counter[str](), Counter[str](), dict[str, float]()
         for att in _iter_attempts(results.task_results):
-            if att.transcript is None:
-                continue
-            for turn in att.transcript:
-                if turn.role != "tool_use" or not turn.tool_name:
+            for turn in att.transcript or ():
+                if turn.role != "tool_use" or not (name := turn.tool_name):
                     continue
-                calls[turn.tool_name] += 1
-                if turn.duration_seconds is not None:
-                    timed[turn.tool_name] += 1
-                    totals[turn.tool_name] = (
-                        totals.get(turn.tool_name, 0.0) + turn.duration_seconds
-                    )
-        rows = [
-            cls(tool, calls[tool], count, totals[tool]) for tool, count in timed.items()
-        ]
-        return sorted(rows, key=lambda row: (-row.total_seconds, row.tool))
+                calls[name] += 1
+                if (dur := turn.duration_seconds) is not None:
+                    timed[name] += 1
+                    totals[name] = totals.get(name, 0.0) + dur
+        rows = [cls(t, calls[t], n, totals[t]) for t, n in timed.items()]
+        return sorted(rows, key=lambda r: (-r.total_seconds, r.tool))
 
 
 class RunResults(BaseModel):

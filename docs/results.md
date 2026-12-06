@@ -234,10 +234,9 @@ How to read the diff:
   limit, timeout, judge error) shows `—` and never counts as a regression.
 - **Token, wall-clock, and tool-time deltas are secondary** and relative
   (`-30%`), never a regression: a drop is green (cheaper or faster), a rise red
-  (a trade-off to weigh). Each side also shows the cost of one attempt. When
-  both runs report tool time, a `Tools` footer row appears below `Wall`
-  (`tool_delta` in JSON, `null` when either side lacks tool timing). Only the
-  score feeds `has_regression`.
+  (a trade-off to weigh). Each side also shows per-attempt cost; when both runs
+  report tool time, `Tools` appears below `Wall` (`tool_delta` in JSON, else
+  `null`). Only the score feeds `has_regression`.
 - **Activation is its own table**, shown when a task's activation moved, and a
   single line when nothing did. `--verbose` adds a table of pass@k and pass^k.
 - **A different tool environment warns.** Two runs configured with different
@@ -297,18 +296,13 @@ about as often as on a real change. Gating a pipeline belongs on a bar you set
 
 The success rate tells you *whether* a skill works; usage tells you what it
 **costs**. Two runs can score the same while one burns twice the tokens or
-spends most of its wall time inside slow tools. Caliper records **token
-volume**, **wall-clock time**, and **tool time** (`tool_seconds`) per attempt
-and rolls them up per run.
-
-Tool time is the **wall-clock union** of top-level tool execution intervals
-during an attempt — a slice of wall-clock time (`part of wall`), never added on
-top of it, so parallel tool calls count once over their overlap and nested or
-subagent calls are not double-counted
-([ADR 0050](adr/0050-tool-time-is-the-wall-clock-union-of-tool-calls.md)). Judge
-latency is recorded separately as `judge_seconds` and summarized in its own
-`judge time` note; unlike tool time, it isn't part of wall time (`not in wall`),
-which stays the agent's own time, and it only appears when a judge ran.
+spends its wall time in slow tools. Caliper records **token volume**,
+**wall-clock time**, and **tool time** (`tool_seconds` — the wall-clock union of
+top-level tool intervals, a `part of wall` slice so parallel and nested calls
+never double-count;
+[ADR 0050](adr/0050-tool-time-is-the-wall-clock-union-of-tool-calls.md)) per
+attempt and rolls them up per run. Judge latency (`judge_seconds`) is summarized
+separately as `judge time` (`not in wall`, only when a judge ran).
 
 The footer of the results table, then the notes under it:
 
@@ -330,28 +324,20 @@ The footer of the results table, then the notes under it:
   output**. The **unusable** slice (timeout, infra error, judge error) is broken
   out separately, so wasted spend stays visible without distorting the
   per-attempt average.
-- In the `tool time` note, total tool time is followed by the per-attempt
-  average (over timed usable attempts) and the percentage of timed wall time.
-  In task panels, each attempt with recorded tool time shows `(Xs tools)` beside
-  its duration.
-- **Per-tool and MCP breakdowns:** when transcripts carry per-call tool
-  durations, the `MCP servers` table adds a `time` column showing each server's
-  cumulative tool time across activation-admissible attempts (matching its
-  `called in` denominator), and `--verbose` adds a `Tools` table (`Tool`,
-  `calls`, `total`, `avg`, slowest first, subtitled `per-call sums, from
-  transcripts`). `--verbose` `Tools` includes timed-out transcripts so hung
-  tools surface in diagnostics, and shows `timed/total` (for example `1/3`) in
-  `calls` when only a subset of a tool's calls were timed so `avg` stays
-  unambiguous. Because parallel tool calls overlap, these per-call sums can
-  exceed an attempt's wall-clock union `tool_seconds`.
-- **Support:** `claude-code`, `codex`, `pi`, `hermes`, `antigravity` and
-  `opencode` all report token usage, and all six report tool time (on `hermes`,
-  modern builds that expose `timings.available` do; legacy batch-flushed builds
-  leave `tool_seconds` as `null` — see
-  [Tool time by backend](backends.md#tool-time-by-backend)). A backend or saved
-  run that can't report tokens or tool time leaves the fields `null` and omits
-  the note (or renders `—`). `codex` includes cache in its `input_tokens`, so
-  it's normalized to the non-cached contract below.
+- **Tool and MCP breakdowns:** the `tool time` note shows total, per-attempt
+  average (timed usable attempts), and `% of wall`, while task panels show
+  `(Xs tools)` beside each timed attempt. When transcripts carry per-call
+  durations, `MCP servers` adds a `time` column (activation-admissible attempts)
+  and `--verbose` adds a slowest-first `Tools` table (`Tool`, `calls`, `total`,
+  `avg`, including timed-out transcripts, showing `timed/total` in `calls` when
+  partial). Per-call sums can exceed an attempt's union `tool_seconds` when
+  calls overlap.
+- **Support:** all six backends report tokens and tool time (`hermes` on builds
+  with `timings.available`; see
+  [Tool time by backend](backends.md#tool-time-by-backend)). Missing tokens or
+  tool time stay `null` and omit the note (or render `—`). `codex` includes
+  cache in its `input_tokens`, so it's normalized to the non-cached contract
+  below.
 - **Dollar cost is deliberately not tracked**, because it's inconsistent across
   backends. Tokens are the volume signal; derive a dollar figure downstream if
   you need one.
@@ -393,23 +379,15 @@ than rendered.
   The four are **disjoint**, so the computed `total_tokens` never double-counts.
   Wall-clock time comes from `duration_seconds`.
 - Each `AttemptRecord` has an optional `tool_seconds`: the wall-clock union of
-  top-level tool execution intervals during the attempt (a slice of
-  `duration_seconds`, never added on top of it). `null` means unmeasured (a
-  legacy saved run, older batch-flushed Hermes, or an attempt that failed before
-  parsing a stream); `0.0` means measured on a supporting run where zero tools
-  ran. On streaming backends (`claude-code`, `codex`, `pi`, `antigravity`),
-  in-flight tools on `timeout` close at the timeout (recording both
-  `tool_seconds` and a hung `TranscriptTurn`); `opencode` (stdout emits only on
-  terminal tool states) and `hermes` (post-run session export without a live
-  timeout anchor) time completed tools only. Throttled retries sum
-  `tool_seconds` across spawns (staying `null` when none reported it).
+  top-level tool intervals (a slice of `duration_seconds`). `null` means
+  unmeasured (legacy runs, older Hermes, pre-stream failures); `0.0` means
+  measured zero tools. Streaming backends close in-flight tools on `timeout`;
+  `opencode` and `hermes` time completed tools only. Retries sum `tool_seconds`
+  across spawns (staying `null` if none reported it).
 - Each `AttemptRecord` also has an optional `transcript` array of ordered turns
-  (`role`, `content`, `tool_name`/`tool_input`/`tool_output` when present, and
-  per-call `duration_seconds` on `role: "tool_use"` turns when the backend
-  exposes individual call durations — `null` on non-tool turns, parallel Hermes
-  batches, unpaired or untimed calls, or legacy runs). It preserves the full
-  tool-call trace for later inspection. Older JSON without the field still loads
-  (`transcript` is `null`).
+  (`role`, `content`, `tool_name`/`tool_input`/`tool_output`, and per-call
+  `duration_seconds` on `tool_use` turns when available — `null` otherwise). It
+  preserves the full tool-call trace; older JSON loads with `transcript: null`.
 - Each `SkillSnapshot` records `source_kind` (`"path"` or `"git"`) alongside
   `git_repo`/`git_sha`, so a saved run says how each member of the neighbourhood
   was obtained and, for a git source, the exact commit. Older JSON without the
@@ -487,18 +465,13 @@ recorded. Only the version is saved, never the binary's path.
   judge graded. Each is `null` when there is nothing to divide by: no usable
   attempt, no tokens reported by a usable attempt (`usable_tokens_reported` is
   `false`), no timed usable attempt, or no judge.
-- For tool time, `UsageTotals` exposes `tool_seconds` (sum across all timed
-  attempts), `unusable_tool_seconds` (the execution-noise slice),
-  `tool_timed_attempts` (attempts with `tool_seconds` present),
-  `usable_tool_timed_attempts` (usable timed attempts), and
-  `tool_timed_wall_seconds` (wall time of those timed attempts), plus computed
-  `usable_tool_seconds` (`tool_seconds - unusable_tool_seconds`),
-  `tool_per_attempt` (`usable_tool_seconds / usable_tool_timed_attempts`, or
-  `null`), and `tool_share` (`min(1.0, tool_seconds / tool_timed_wall_seconds)`,
-  or `null` when there are no timed attempts or timed wall time is `0`).
-- `RunComparison` adds `tool_delta` (`b_usage.tool_seconds - a_usage.tool_seconds`
-  when both sides have timed attempts, else `null`) alongside `token_delta` and
-  `wall_delta`. None of the three ever feeds `has_regression`.
+- `UsageTotals` also carries tool-time fields: `tool_seconds`,
+  `unusable_tool_seconds`, `tool_timed_attempts`, `usable_tool_timed_attempts`,
+  and `tool_timed_wall_seconds`, plus computed `usable_tool_seconds`,
+  `tool_per_attempt`, and `tool_share` (`min(1.0, tool_seconds /
+  tool_timed_wall_seconds)`, else `null`). `RunComparison` adds `tool_delta`
+  (`b_usage.tool_seconds - a_usage.tool_seconds` when both sides timed, else
+  `null`) alongside `token_delta` and `wall_delta`; none feeds `has_regression`.
 
 ### Activation fields
 
