@@ -5,12 +5,17 @@ on:
   push:
     branches: [main]
 
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
 jobs:
   lint:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
+      - name: Install pinned Rust toolchain
+        run: rustup show active-toolchain
       - uses: Swatinem/rust-cache@v2
       - name: Check Rust formatting
         run: cargo fmt --all -- --check
@@ -27,7 +32,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
+      - name: Install pinned Rust toolchain
+        run: rustup show active-toolchain
       - uses: Swatinem/rust-cache@v2
       - name: Test workspace and enforce per-module coverage floor
         run: python3 scripts/coverage_floor.py --run
@@ -37,7 +43,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
+      - name: Install pinned Rust toolchain
+        run: rustup show active-toolchain
       - uses: Swatinem/rust-cache@v2
       - name: Install Kani
         run: |
@@ -58,7 +65,8 @@ jobs:
         os: [macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
+      - name: Install pinned Rust toolchain
+        run: rustup show active-toolchain
       - uses: Swatinem/rust-cache@v2
       - uses: actions/setup-node@v4
         with:

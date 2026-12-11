@@ -22,7 +22,8 @@ jobs:
             manylinux: auto
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
+      - name: Install pinned Rust toolchain
+        run: rustup show active-toolchain
       - name: Build wheels
         uses: PyO3/maturin-action@v1
         with:
@@ -46,7 +47,8 @@ jobs:
             target: x86_64-apple-darwin
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
+      - name: Install pinned Rust toolchain
+        run: rustup show active-toolchain
       - name: Build wheels
         uses: PyO3/maturin-action@v1
         with:
@@ -61,7 +63,8 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
+      - name: Install pinned Rust toolchain
+        run: rustup show active-toolchain
       - name: Build wheels
         uses: PyO3/maturin-action@v1
         with:

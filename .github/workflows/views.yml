@@ -16,6 +16,10 @@ on:
       - scripts/view_summary.py
       - .github/workflows/views.yml
 
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
 permissions:
   contents: read
 
@@ -27,7 +31,8 @@ jobs:
         with:
           # The "before" images come from where the PR branched off.
           fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@master
+      - name: Install pinned Rust toolchain
+        run: rustup show active-toolchain
       - uses: Swatinem/rust-cache@v2
       - name: Check the committed views are the real renders
         run: cargo test -p caliper-cli --test readme_renders
