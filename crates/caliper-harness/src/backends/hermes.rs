@@ -639,16 +639,30 @@ impl CliHarnessHooks for HermesHooks {
         } else {
             r#"-z "$CALIPER_PROMPT""#
         };
+        // Unwrap `.cmd`/`.bat` shims on Windows so multi-line prompts bypass `cmd.exe`.
+        #[cfg(windows)]
+        let (invoker, mut extra_args) = {
+            let cli = resolve_cli(self, false)?;
+            let env_map = isolated_env(self, ctx, None);
+            match crate::base::unwrap_cmd_shim(Path::new(&cli), &env_map, Path::new(&ctx.workdir)) {
+                Some((exe, mut prefix)) => {
+                    let mut args = vec!["hermes".to_string(), exe.to_string_lossy().into_owned()];
+                    args.append(&mut prefix);
+                    (r#""$@""#, args)
+                }
+                None => (r#""$CALIPER_HERMES""#, Vec::new()),
+            }
+        };
+        #[cfg(not(windows))]
+        let (invoker, mut extra_args): (&str, Vec<String>) = (r#""$CALIPER_HERMES""#, Vec::new());
         let script = format!(
-            "\"$CALIPER_HERMES\" {oneshot}{flags} --yolo --ignore-rules 1>&2\n\
-             rc=$?\n\"$CALIPER_HERMES\" sessions export - 2>/dev/null\nexit $rc\n"
+            "{invoker} {oneshot}{flags} --yolo --ignore-rules 1>&2\n\
+             rc=$?\n{invoker} sessions export - 2>/dev/null\nexit $rc\n"
         );
         let shell = if cfg!(windows) { "sh" } else { "/bin/sh" };
-        Ok(CommandSpec::new(vec![
-            shell.to_string(),
-            "-c".to_string(),
-            script,
-        ]))
+        let mut argv = vec![shell.to_string(), "-c".to_string(), script];
+        argv.append(&mut extra_args);
+        Ok(CommandSpec::new(argv))
     }
 
     fn environment(&self, ctx: &RunContext) -> Result<BTreeMap<String, String>, HarnessError> {

@@ -1846,7 +1846,7 @@ fn expand_cmd_dir_var(raw: &str, dir: &Path) -> PathBuf {
 
 /// Unwrap `.cmd`/`.bat` launcher shims (npm or test scripts) so multi-line args bypass `cmd.exe`.
 #[cfg(windows)]
-fn unwrap_cmd_shim(
+pub(crate) fn unwrap_cmd_shim(
     program: &Path,
     env: &BTreeMap<String, String>,
     cwd: &Path,
