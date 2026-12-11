@@ -1,7 +1,20 @@
 # Run `pre-commit install` once to enable these hooks locally.
-# The ruff version here is pinned to match `ruff==0.15.20` in pyproject.toml,
-# .github/CONTRIBUTING.md, and AGENTS.md — keep all four in lockstep.
+# Rust toolchain version is pinned in `rust-toolchain.toml` (single authority).
 repos:
+  - repo: local
+    hooks:
+      - id: cargo-fmt
+        name: cargo fmt
+        entry: cargo fmt --all --
+        language: system
+        types: [rust]
+        pass_filenames: false
+      - id: cargo-clippy
+        name: cargo clippy
+        entry: cargo clippy --workspace --all-targets -- -D warnings
+        language: system
+        types: [rust]
+        pass_filenames: false
   - repo: https://github.com/astral-sh/ruff-pre-commit
     rev: v0.15.20
     hooks:

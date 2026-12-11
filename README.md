@@ -461,13 +461,15 @@ It needs an eval with at least 8 tasks; build one with `grill-skill` first.
 | **[Glossary](docs/CONTEXT.md)** | Spec, neighbourhood, activation, ablation, attempt… |
 | **[Feature map](docs/feature-map.md)** | Every command, spec feature and backend, and the test that proves it |
 | **[State machines](docs/statecharts.md)** | How an attempt ends, how a stop reaches an agent, and hillclimb's held-out split |
+| **[Formal verification](docs/formal-verification.md)** | Kani bounded model-checking proofs over scoring, comparisons, and state machines |
+| **[Benchmarks](docs/benchmarks.md)** | Rust vs legacy Python CLI performance measurements |
 | **[Design decisions](docs/adr/)** | Architecture Decision Records |
 
 ## Contributing
 
 Contributions are welcome. See [`CONTRIBUTING.md`](.github/CONTRIBUTING.md) for
-good first areas, the pre-PR checklist, the ruff formatting convention and
-pinned version, and the one-time `pre-commit install` step.
+good first areas, the pre-PR checklist, the pinned Rust toolchain formatting and
+clippy convention, and the one-time `pre-commit install` step.
 
 ## License
 

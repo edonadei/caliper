@@ -1,0 +1,474 @@
+mod common;
+
+use std::fs;
+use std::path::Path;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use caliper_core::McpServer;
+use caliper_harness::mcp::{
+    interpolate, preflight_stdio_servers, resolve_declared_paths, resolve_servers,
+    McpPreflightInterrupted, PreflightOptions,
+};
+use caliper_harness::HarnessError;
+use caliper_runtime::cancel;
+use indexmap::IndexMap;
+use serde_json::{json, Value};
+use tempfile::TempDir;
+
+use common::{echo_server_fixture, global_lock, mcp_stdio, python_bin, EnvGuard};
+
+const TOOL_INIT: &str = r#"{'protocolVersion': '2025-03-26', 'capabilities': {'tools': {}}, 'serverInfo': {'name': 'test', 'version': '1'}}"#;
+const EMPTY_INIT: &str = r#"{'protocolVersion': '2025-03-26', 'capabilities': {}, 'serverInfo': {'name': 'test', 'version': '1'}}"#;
+const TOOLS_REPLY: &str = concat!(
+    "sys.stdin.readline()\n",
+    "request = json.loads(sys.stdin.readline())\n",
+    "print(json.dumps({'jsonrpc': '2.0', 'id': request['id'], 'result': {'tools': []}}), flush=True)\n",
+    "sys.stdin.readline()\n",
+);
+
+fn write_py(dir: &Path, name: &str, code: &str) -> IndexMap<String, McpServer> {
+    let script = dir.join(name);
+    fs::write(&script, code).unwrap();
+    let mut map = IndexMap::new();
+    map.insert(
+        name.trim_end_matches(".py").to_string(),
+        mcp_stdio(python_bin(), vec![script.to_str().unwrap()]),
+    );
+    map
+}
+
+fn modern_server(
+    dir: &Path,
+    discover_reply: &str,
+    tools_reply: &str,
+) -> IndexMap<String, McpServer> {
+    let code = format!(
+        concat!(
+            "import json, sys\n",
+            "for line in sys.stdin:\n",
+            "    request = json.loads(line)\n",
+            "    if 'id' not in request: continue\n",
+            "    if request['method'] == 'initialize':\n",
+            "        body = {{'error': {{'code': -32601, 'message': 'Method not found'}}}}\n",
+            "    elif request['params']['_meta']['io.modelcontextprotocol/protocolVersion'] != '2026-07-28':\n",
+            "        sys.exit(2)\n",
+            "    elif request['method'] == 'server/discover':\n",
+            "        body = {discover_reply}\n",
+            "    else:\n",
+            "        body = {tools_reply}\n",
+            "    print(json.dumps({{'jsonrpc': '2.0', 'id': request['id'], **body}}), flush=True)\n",
+        ),
+        discover_reply = discover_reply,
+        tools_reply = tools_reply,
+    );
+    write_py(dir, "modern.py", &code)
+}
+
+#[test]
+fn resolve_servers_interpolates_env_url_headers_and_refuses_unset() {
+    let _lock = global_lock();
+    let mut env = EnvGuard::new();
+    env.set("CALIPER_TEST_MCP_TOKEN", "sk-secret");
+    env.set("CALIPER_TEST_MCP_HOST", "mcp.example.com");
+    env.remove("CALIPER_TEST_MCP_MISSING");
+
+    let mut declared = IndexMap::new();
+    let mut stdio = mcp_stdio("python3", vec!["server.py"]);
+    stdio.env.insert(
+        "API_TOKEN".to_string(),
+        "${CALIPER_TEST_MCP_TOKEN}".to_string(),
+    );
+    declared.insert("weather".to_string(), stdio);
+
+    let mut remote = McpServer::remote("sse", "https://${CALIPER_TEST_MCP_HOST}/gdrive");
+    remote.headers.insert(
+        "Authorization".to_string(),
+        "Bearer ${CALIPER_TEST_MCP_TOKEN}".to_string(),
+    );
+    declared.insert("gdrive".to_string(), remote);
+    declared.insert("bare".to_string(), McpServer::stdio("python3"));
+
+    let resolved = resolve_servers(Some(&declared)).unwrap();
+    assert_eq!(resolved["weather"].env["API_TOKEN"], "sk-secret");
+    assert_eq!(
+        Value::Object(resolved["weather"].entry()),
+        json!({"command": "python3", "args": ["server.py"], "env": {"API_TOKEN": "sk-secret"}})
+    );
+    assert_eq!(
+        Value::Object(resolved["gdrive"].entry()),
+        json!({"url": "https://mcp.example.com/gdrive", "headers": {"Authorization": "Bearer sk-secret"}})
+    );
+    assert_eq!(
+        Value::Object(resolved["bare"].entry()),
+        json!({"command": "python3"})
+    );
+
+    let err = interpolate("${CALIPER_TEST_MCP_MISSING}", "weather", "env.TOKEN").unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("CALIPER_TEST_MCP_MISSING"));
+    assert!(msg.contains("weather"));
+    assert!(msg.contains("env.TOKEN"));
+}
+
+#[test]
+fn resolve_declared_paths_anchors_relative_stdio_paths() {
+    let tmp = TempDir::new().unwrap();
+    let spec_dir = tmp.path().join("specs");
+    fs::create_dir_all(&spec_dir).unwrap();
+    let mut declared = IndexMap::new();
+    declared.insert(
+        "echo".to_string(),
+        mcp_stdio(
+            "./bin/server",
+            vec![
+                "./servers/weather.py",
+                "../shared/data",
+                "bare",
+                "/absolute",
+            ],
+        ),
+    );
+    declared.insert(
+        "remote".to_string(),
+        McpServer::remote("http", "https://example.com/mcp"),
+    );
+
+    let anchored = resolve_declared_paths(&declared, &spec_dir);
+    let canon_specs = common::canon(&spec_dir);
+    let canon_root = common::canon(tmp.path());
+
+    assert_eq!(
+        anchored["echo"].command.as_deref(),
+        Some(canon_specs.join("bin").join("server").to_str().unwrap())
+    );
+    assert_eq!(
+        anchored["echo"].args,
+        vec![
+            canon_specs
+                .join("servers")
+                .join("weather.py")
+                .to_string_lossy()
+                .into_owned(),
+            canon_root
+                .join("shared")
+                .join("data")
+                .to_string_lossy()
+                .into_owned(),
+            "bare".to_string(),
+            "/absolute".to_string(),
+        ]
+    );
+    // Original map was not mutated
+    assert_eq!(declared["echo"].args[0], "./servers/weather.py");
+    assert_eq!(
+        anchored["remote"].url.as_deref(),
+        Some("https://example.com/mcp")
+    );
+}
+
+#[test]
+fn preflight_accepts_real_bundled_echo_server_fixture() {
+    let _lock = global_lock();
+    cancel::reset();
+
+    let fixture = echo_server_fixture();
+    let mut servers = IndexMap::new();
+    servers.insert(
+        "echo".to_string(),
+        mcp_stdio(python_bin(), vec![fixture.to_str().unwrap()]),
+    );
+
+    preflight_stdio_servers(&servers, PreflightOptions::default()).unwrap();
+    // Modern-speaking backend also succeeds via fallback on echo_server.py
+    let modern_opts = PreflightOptions {
+        speaks_modern: true,
+        ..Default::default()
+    };
+    preflight_stdio_servers(&servers, modern_opts).unwrap();
+}
+
+#[test]
+fn preflight_handles_notifications_ping_and_resource_only_server() {
+    let _lock = global_lock();
+    cancel::reset();
+    let tmp = TempDir::new().unwrap();
+
+    // Server sends notifications + colliding ping before answering initialize
+    let ping_code = format!(
+        "import json, sys\n\
+         request = json.loads(sys.stdin.readline())\n\
+         print(json.dumps({{'jsonrpc': '2.0', 'method': 'notifications/message', 'params': {{'level': 'info'}}}}), flush=True)\n\
+         print(json.dumps({{'jsonrpc': '2.0', 'id': request['id'], 'method': 'ping'}}), flush=True)\n\
+         reply = json.loads(sys.stdin.readline())\n\
+         if reply != {{'jsonrpc': '2.0', 'id': request['id'], 'result': {{}}}}: sys.exit(2)\n\
+         print(json.dumps({{'jsonrpc': '2.0', 'id': request['id'], 'result': {TOOL_INIT}}}), flush=True)\n\
+         {TOOLS_REPLY}"
+    );
+    let servers = write_py(tmp.path(), "ping.py", &ping_code);
+    preflight_stdio_servers(&servers, PreflightOptions::default()).unwrap();
+
+    // Resource-only server (no tools capability) does not get tools/list
+    let res_code = "import json, sys, threading\n\
+        request = json.loads(sys.stdin.readline())\n\
+        print(json.dumps({'jsonrpc': '2.0', 'id': request['id'], 'result': {'protocolVersion': '2025-03-26', 'capabilities': {'resources': {}}, 'serverInfo': {'name': 'test', 'version': '1'}}}), flush=True)\n\
+        threading.Event().wait()\n";
+    let res_servers = write_py(tmp.path(), "resources.py", res_code);
+    preflight_stdio_servers(&res_servers, PreflightOptions::default()).unwrap();
+}
+
+#[test]
+fn preflight_validates_legacy_envelopes_versions_tools_and_exit() {
+    let _lock = global_lock();
+    cancel::reset();
+    let tmp = TempDir::new().unwrap();
+
+    // Exits right after initialize -> rejected
+    let one_reply = format!(
+        "import json, sys\n\
+         request = json.loads(sys.stdin.readline())\n\
+         print(json.dumps({{'jsonrpc': '2.0', 'id': request['id'], 'result': {EMPTY_INIT}}}), flush=True)\n"
+    );
+    let err = preflight_stdio_servers(
+        &write_py(tmp.path(), "exits.py", &one_reply),
+        PreflightOptions::default(),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("MCP server 'exits'"));
+
+    // Invalid protocolVersion
+    let bad_ver = "import json, sys\n\
+        request = json.loads(sys.stdin.readline())\n\
+        print(json.dumps({'jsonrpc': '2.0', 'id': request['id'], 'result': {'protocolVersion': 'unsupported', 'capabilities': {}, 'serverInfo': {'name': 't', 'version': '1'}}}), flush=True)\n\
+        sys.stdin.readline()\n";
+    let err2 = preflight_stdio_servers(
+        &write_py(tmp.path(), "badver.py", bad_ver),
+        PreflightOptions::default(),
+    )
+    .unwrap_err();
+    assert!(err2.to_string().contains("invalid initialization"));
+
+    // Legacy null error beside result is tolerated
+    let null_err = format!(
+        "import json, sys\n\
+         request = json.loads(sys.stdin.readline())\n\
+         print(json.dumps({{'jsonrpc': '2.0', 'id': request['id'], 'error': None, 'result': {TOOL_INIT}}}), flush=True)\n\
+         {TOOLS_REPLY}"
+    );
+    preflight_stdio_servers(
+        &write_py(tmp.path(), "nullerr.py", &null_err),
+        PreflightOptions::default(),
+    )
+    .unwrap();
+
+    // Result + non-null error is rejected
+    let both_err = format!(
+        "import json, sys\n\
+         request = json.loads(sys.stdin.readline())\n\
+         print(json.dumps({{'jsonrpc': '2.0', 'id': request['id'], 'error': {{'code': -32603, 'message': 'boom'}}, 'result': {TOOL_INIT}}}), flush=True)\n\
+         sys.stdin.readline()\n"
+    );
+    let err3 = preflight_stdio_servers(
+        &write_py(tmp.path(), "both.py", &both_err),
+        PreflightOptions::default(),
+    )
+    .unwrap_err();
+    assert!(err3.to_string().contains("sent an invalid"));
+
+    // Malformed tool entry (missing inputSchema)
+    let bad_tool = format!(
+        "import json, sys\n\
+         request = json.loads(sys.stdin.readline())\n\
+         print(json.dumps({{'jsonrpc': '2.0', 'id': request['id'], 'result': {TOOL_INIT}}}), flush=True)\n\
+         sys.stdin.readline()\n\
+         req2 = json.loads(sys.stdin.readline())\n\
+         print(json.dumps({{'jsonrpc': '2.0', 'id': req2['id'], 'result': {{'tools': [{{'name': 'echo'}}]}}}}), flush=True)\n\
+         sys.stdin.readline()\n"
+    );
+    let err4 = preflight_stdio_servers(
+        &write_py(tmp.path(), "badtool.py", &bad_tool),
+        PreflightOptions::default(),
+    )
+    .unwrap_err();
+    assert!(err4
+        .to_string()
+        .contains("listed a tool without a name and inputSchema"));
+}
+
+#[test]
+fn preflight_modern_2026_07_28_gating_validation_and_fallback() {
+    let _lock = global_lock();
+    cancel::reset();
+    let tmp = TempDir::new().unwrap();
+
+    let disc_ok =
+        "{'result': {'supportedVersions': ['2026-07-28'], 'capabilities': {'tools': {}}}}";
+    let tools_ok =
+        "{'result': {'resultType': 'complete', 'tools': [], 'ttlMs': 1.0, 'cacheScope': 'public'}}";
+
+    let srv = modern_server(tmp.path(), disc_ok, tools_ok);
+
+    // Accepted when speaks_modern = true
+    let modern_opts = PreflightOptions {
+        speaks_modern: true,
+        ..Default::default()
+    };
+    preflight_stdio_servers(&srv, modern_opts).unwrap();
+
+    // Rejected with exact message when speaks_modern = false
+    let err = preflight_stdio_servers(&srv, PreflightOptions::default()).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "MCP server 'modern' speaks only MCP 2026-07-28, which this backend's agent cannot connect \
+         to. Use a server that also answers initialize, or a backend that speaks 2026-07-28."
+    );
+
+    // -32022 unsupported version with data.supported
+    let disc_32022 = "{'error': {'code': -32022, 'message': 'Unsupported', 'data': {'supported': ['2027-01-01']}}}";
+    let err2 = preflight_stdio_servers(
+        &modern_server(tmp.path(), disc_32022, tools_ok),
+        modern_opts,
+    )
+    .unwrap_err();
+    assert_eq!(
+        err2.to_string(),
+        "MCP server 'modern' does not support MCP 2026-07-28 (it supports 2027-01-01)"
+    );
+
+    // Modern tool-list field validation (dropped by Claude Code)
+    for bad_tools in [
+        "{'result': {'resultType': 'partial', 'tools': [], 'ttlMs': 0, 'cacheScope': 'public'}}",
+        "{'result': {'resultType': 'complete', 'tools': [], 'ttlMs': 1.5, 'cacheScope': 'public'}}",
+        "{'result': {'resultType': 'complete', 'tools': [], 'ttlMs': -1, 'cacheScope': 'public'}}",
+        "{'result': {'resultType': 'complete', 'tools': [], 'ttlMs': 2**60, 'cacheScope': 'public'}}",
+        "{'result': {'resultType': 'complete', 'tools': [], 'ttlMs': 0, 'cacheScope': 'shared'}}",
+    ] {
+        let e = preflight_stdio_servers(
+            &modern_server(tmp.path(), disc_ok, bad_tools),
+            modern_opts,
+        )
+        .unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "MCP server 'modern' listed tools with an invalid resultType, ttlMs or cacheScope"
+        );
+    }
+
+    // Modern reply with `error: null` is rejected
+    let tools_null_err = "{'result': {'resultType': 'complete', 'tools': []}, 'error': None}";
+    let e_null = preflight_stdio_servers(
+        &modern_server(tmp.path(), disc_ok, tools_null_err),
+        modern_opts,
+    )
+    .unwrap_err();
+    assert_eq!(e_null.to_string(), "MCP server 'modern' did not list tools");
+
+    // Legacy server that exits on server/discover gets restarted cleanly on fresh process
+    let exit_on_discover = format!(
+        concat!(
+            "import json, sys\n",
+            "for line in sys.stdin:\n",
+            "    req = json.loads(line)\n",
+            "    if 'id' not in req: continue\n",
+            "    if req['method'] == 'initialize':\n",
+            "        body = {{'result': {tool_init}}}\n",
+            "    elif req['method'] == 'tools/list':\n",
+            "        body = {{'result': {{'tools': []}}}}\n",
+            "    else:\n",
+            "        sys.exit(1)\n",
+            "    print(json.dumps({{'jsonrpc': '2.0', 'id': req['id'], **body}}), flush=True)\n",
+        ),
+        tool_init = TOOL_INIT,
+    );
+    preflight_stdio_servers(
+        &write_py(tmp.path(), "exitdisc.py", &exit_on_discover),
+        modern_opts,
+    )
+    .unwrap();
+}
+
+#[test]
+fn preflight_timeout_shared_deadline_and_cancellation() {
+    let _lock = global_lock();
+    cancel::reset();
+    let tmp = TempDir::new().unwrap();
+
+    // Shared deadline across two slow servers (1.0s each -> ~2.0s total > 1.6s budget)
+    let slow_code = format!(
+        "import json, sys, time\n\
+         req = json.loads(sys.stdin.readline())\n\
+         time.sleep(1.0)\n\
+         print(json.dumps({{'jsonrpc': '2.0', 'id': req['id'], 'result': {EMPTY_INIT}}}), flush=True)\n\
+         sys.stdin.readline()\n\
+         sys.stdin.readline()\n"
+    );
+    let script = tmp.path().join("slow.py");
+    fs::write(&script, &slow_code).unwrap();
+    let mut pair = IndexMap::new();
+    pair.insert(
+        "first".to_string(),
+        mcp_stdio(python_bin(), vec![script.to_str().unwrap()]),
+    );
+    pair.insert(
+        "second".to_string(),
+        mcp_stdio(python_bin(), vec![script.to_str().unwrap()]),
+    );
+    let opts = PreflightOptions {
+        timeout: 1.6,
+        ..Default::default()
+    };
+    let err = preflight_stdio_servers(&pair, opts).unwrap_err();
+    assert!(
+        err.to_string().contains("MCP server 'second'"),
+        "expected second server to hit shared deadline, got: {err}"
+    );
+
+    // Cancellation interrupts stalled preflight quickly and skips the next server
+    let ready = tmp.path().join("ready");
+    let second = tmp.path().join("second");
+    let stalled = tmp.path().join("stalled.py");
+    fs::write(
+        &stalled,
+        "import pathlib, sys, time\npathlib.Path(sys.argv[1]).write_text('started')\ntime.sleep(30)\n",
+    )
+    .unwrap();
+    let mut stalled_servers = IndexMap::new();
+    stalled_servers.insert(
+        "first".to_string(),
+        mcp_stdio(
+            python_bin(),
+            vec![stalled.to_str().unwrap(), ready.to_str().unwrap()],
+        ),
+    );
+    stalled_servers.insert(
+        "second".to_string(),
+        mcp_stdio(
+            python_bin(),
+            vec![stalled.to_str().unwrap(), second.to_str().unwrap()],
+        ),
+    );
+
+    cancel::reset();
+    let handle = thread::spawn(move || {
+        let o = PreflightOptions {
+            timeout: 10.0,
+            ..Default::default()
+        };
+        preflight_stdio_servers(&stalled_servers, o)
+    });
+
+    let wait_start = Instant::now();
+    while !ready.exists() && wait_start.elapsed() < Duration::from_secs(5) {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(ready.exists());
+    cancel::request();
+
+    let res = handle.join().unwrap();
+    cancel::reset();
+    assert_eq!(
+        res,
+        Err(HarnessError::PreflightInterrupted(McpPreflightInterrupted))
+    );
+    assert!(!second.exists());
+}
