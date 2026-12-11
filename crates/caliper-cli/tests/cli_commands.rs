@@ -246,7 +246,7 @@ fn binary_exit_codes_for_help_no_args_and_parse_errors() {
 
     let ver = caliper_bin().arg("--version").output().unwrap();
     assert_eq!(ver.status.code(), Some(0));
-    assert!(String::from_utf8_lossy(&ver.stdout).contains("0.26.0"));
+    assert!(String::from_utf8_lossy(&ver.stdout).contains(env!("CARGO_PKG_VERSION")));
 
     // ALL parse/usage errors MUST exit 1 (BadInput), NEVER clap's default 2!
     let bad_invocations: &[&[&str]] = &[

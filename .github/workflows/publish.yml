@@ -3,6 +3,7 @@ name: Publish
 on:
   release:
     types: [published]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -79,6 +80,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Install pinned Rust toolchain
+        run: rustup show active-toolchain
       - name: Build sdist
         uses: PyO3/maturin-action@v1
         with:
@@ -90,6 +93,7 @@ jobs:
           path: dist
 
   pypi:
+    if: github.event_name == 'release'
     needs: [linux, macos, windows, sdist]
     runs-on: ubuntu-latest
     environment: pypi
