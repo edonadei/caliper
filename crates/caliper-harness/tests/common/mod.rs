@@ -36,6 +36,11 @@ impl EnvGuard {
     pub fn set(&mut self, key: &str, val: &str) {
         self.save_once(key);
         std::env::set_var(key, val);
+        #[cfg(windows)]
+        if key == "HOME" {
+            self.save_once("USERPROFILE");
+            std::env::set_var("USERPROFILE", val);
+        }
     }
 
     pub fn remove(&mut self, key: &str) {
@@ -66,6 +71,38 @@ pub fn python_bin() -> &'static str {
         "python"
     } else {
         "python3"
+    }
+}
+
+/// Write a Python fake-CLI script that executes on both Unix (`0o755`) and Windows (`.cmd` shim).
+pub fn write_python_cli(path: &Path, body: &str) -> PathBuf {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, body).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path.to_path_buf()
+    }
+    #[cfg(windows)]
+    {
+        let py_path = path.with_extension("py");
+        let cmd_path = path.with_extension("cmd");
+        std::fs::write(&py_path, body).unwrap();
+        let py_exe = std::env::var_os("PATH")
+            .and_then(|p| {
+                std::env::split_paths(&p)
+                    .map(|dir| dir.join("python.exe"))
+                    .find(|cand| cand.is_file())
+            })
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "python".to_string());
+        let py_name = py_path.file_name().unwrap().to_string_lossy();
+        let shim = format!("@echo off\r\n\"{py_exe}\" \"%~dp0\\{py_name}\" %*\r\n");
+        std::fs::write(&cmd_path, shim).unwrap();
+        cmd_path
     }
 }
 

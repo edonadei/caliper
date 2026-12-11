@@ -55,23 +55,37 @@ fn echo_server_fixture() -> PathBuf {
         .expect("echo_server.py fixture must exist")
 }
 
-#[cfg(unix)]
-fn make_executable(path: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    let mut perms = fs::metadata(path).unwrap().permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(path, perms).unwrap();
-}
-
-#[cfg(not(unix))]
-fn make_executable(_path: &Path) {}
-
-fn write_script(path: &Path, content: &str) {
+fn write_script(path: &Path, content: &str) -> PathBuf {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).unwrap();
     }
-    fs::write(path, content).unwrap();
-    make_executable(path);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::write(path, content).unwrap();
+        let mut perms = fs::metadata(path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(path, perms).unwrap();
+        path.to_path_buf()
+    }
+    #[cfg(windows)]
+    {
+        let py_path = path.with_extension("py");
+        let cmd_path = path.with_extension("cmd");
+        fs::write(&py_path, content).unwrap();
+        let py_exe = std::env::var_os("PATH")
+            .and_then(|p| {
+                std::env::split_paths(&p)
+                    .map(|dir| dir.join("python.exe"))
+                    .find(|cand| cand.is_file())
+            })
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "python".to_string());
+        let py_name = py_path.file_name().unwrap().to_string_lossy();
+        let shim = format!("@echo off\r\n\"{py_exe}\" \"%~dp0\\{py_name}\" %*\r\n");
+        fs::write(&cmd_path, shim).unwrap();
+        cmd_path
+    }
 }
 
 /// Execute a `caliper` binary with clean deterministic environment.
@@ -92,6 +106,10 @@ fn run_bin(bin: &Path, args: &[&str], cwd: Option<&Path>, env_extra: &[(&str, &s
     }
     for (k, v) in env_extra {
         cmd.env(k, v);
+        #[cfg(windows)]
+        if *k == "HOME" {
+            cmd.env("USERPROFILE", v);
+        }
     }
     cmd.output()
         .unwrap_or_else(|e| panic!("failed to run {}: {e}", bin.display()))
@@ -1581,8 +1599,9 @@ for ev in events:
         fs::create_dir_all(&work).unwrap();
         let spec = write_e2e_spec_workspace(&work, true);
         let out_copy = tmp.path().join("custom/out.json");
+        let sep = if cfg!(windows) { ';' } else { ':' };
         let path_env = format!(
-            "{}:{}",
+            "{}{sep}{}",
             nvm_bin.display(),
             std::env::var("PATH").unwrap_or_default()
         );
@@ -1674,9 +1693,8 @@ for ev in events:
         fs::create_dir_all(real_home.join(".codex")).unwrap();
         let xdg = tmp.path().join("xdg");
         fs::create_dir_all(&xdg).unwrap();
-        let cli = tmp.path().join("bin/fake-codex");
-        write_script(
-            &cli,
+        let cli = write_script(
+            &tmp.path().join("bin/fake-codex"),
             r#"#!/usr/bin/env python3
 import json, os, pathlib, sys
 if sys.argv[1:] == ["--version"]:
@@ -1752,9 +1770,8 @@ for ev in events:
         fs::create_dir_all(real_home.join(".hermes")).unwrap();
         fs::write(real_home.join(".hermes/auth.json"), "{}").unwrap();
         fs::write(real_home.join(".hermes/config.yaml"), "model: test\n").unwrap();
-        let cli = tmp.path().join("bin/fake-hermes");
-        write_script(
-            &cli,
+        let cli = write_script(
+            &tmp.path().join("bin/fake-hermes"),
             r#"#!/usr/bin/env python3
 import json, os, pathlib, sys
 if sys.argv[1:] == ["--version"]:
@@ -1823,9 +1840,8 @@ print("All done.")
         let tmp = TempDir::new().unwrap();
         let real_home = tmp.path().join("home");
         fs::create_dir_all(real_home.join(".pi/agent")).unwrap();
-        let cli = tmp.path().join("bin/fake-pi");
-        write_script(
-            &cli,
+        let cli = write_script(
+            &tmp.path().join("bin/fake-pi"),
             r#"#!/usr/bin/env python3
 import json, os, pathlib, sys
 if sys.argv[1:] == ["--version"]:
@@ -1918,9 +1934,8 @@ for ev in events:
         let tmp = TempDir::new().unwrap();
         let real_home = tmp.path().join("home");
         fs::create_dir_all(real_home.join(".config/opencode")).unwrap();
-        let cli = tmp.path().join("bin/fake-opencode");
-        write_script(
-            &cli,
+        let cli = write_script(
+            &tmp.path().join("bin/fake-opencode"),
             r#"#!/usr/bin/env python3
 import json, os, pathlib, sys
 if sys.argv[1:] == ["--version"]:
@@ -2000,9 +2015,8 @@ for ev in events:
         let tmp = TempDir::new().unwrap();
         let real_home = tmp.path().join("home");
         fs::create_dir_all(real_home.join(".gemini/antigravity-cli")).unwrap();
-        let cli = tmp.path().join("bin/fake-agy");
-        write_script(
-            &cli,
+        let cli = write_script(
+            &tmp.path().join("bin/fake-agy"),
             r#"#!/usr/bin/env python3
 import json, os, pathlib, sys
 if sys.argv[1:] == ["--version"]:
@@ -2507,8 +2521,9 @@ for ev in events:
         "#!/usr/bin/env python3\nimport sys; sys.exit(44)\n",
     );
 
+    let sep = if cfg!(windows) { ';' } else { ':' };
     let path_env = format!(
-        "{}:{}",
+        "{}{sep}{}",
         nvm_bin.display(),
         std::env::var("PATH").unwrap_or_default()
     );

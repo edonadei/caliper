@@ -29,6 +29,7 @@ use crate::mcp::{self, McpPreflightInterrupted, PreflightOptions};
 use crate::path_util::{expand_tilde, home_dir, shell_join, truncate_chars};
 use crate::user_layer::{self, StagedUserLayer};
 
+#[cfg(unix)]
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Default host environment variables passed through into isolated attempt environments.

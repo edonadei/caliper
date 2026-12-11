@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+#[cfg(unix)]
 use std::fs;
 use std::net::TcpListener;
 use std::path::Path;

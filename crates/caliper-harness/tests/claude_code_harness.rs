@@ -13,19 +13,9 @@ use serde_json::{json, Value};
 use tempfile::TempDir;
 
 use common::{
-    echo_server_fixture, global_lock, python_bin, run_context, skill_ref, write_skill, EnvGuard,
+    echo_server_fixture, global_lock, python_bin, run_context, skill_ref, write_python_cli,
+    write_skill, EnvGuard,
 };
-
-#[cfg(unix)]
-fn make_executable(path: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    let mut perms = fs::metadata(path).unwrap().permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(path, perms).unwrap();
-}
-
-#[cfg(not(unix))]
-fn make_executable(_path: &Path) {}
 
 fn write_script(dir: &Path, name: &str, record: &Path, mode: &Path, body: &str) -> PathBuf {
     let path = dir.join(name);
@@ -34,9 +24,7 @@ fn write_script(dir: &Path, name: &str, record: &Path, mode: &Path, body: &str) 
         record.to_string_lossy(),
         mode.to_string_lossy(),
     );
-    fs::write(&path, format!("{header}{body}")).unwrap();
-    make_executable(&path);
-    path
+    write_python_cli(&path, &format!("{header}{body}"))
 }
 
 struct FakeClaudeEnv {
@@ -84,10 +72,16 @@ impl FakeClaudeEnv {
 
         let mut env = EnvGuard::new();
         env.set("HOME", &real_home.to_string_lossy());
-        env.set(
-            "PATH",
-            &format!("{}:/usr/bin:/bin", nvm_bin.to_string_lossy()),
-        );
+        let path_val = if cfg!(windows) {
+            format!(
+                "{};{}",
+                nvm_bin.to_string_lossy(),
+                std::env::var("PATH").unwrap_or_default()
+            )
+        } else {
+            format!("{}:/usr/bin:/bin", nvm_bin.to_string_lossy())
+        };
+        env.set("PATH", &path_val);
         env.remove("CLAUDE_CONFIG_DIR");
         env.remove("ANTHROPIC_API_KEY");
         env.remove("OPENAI_API_KEY");

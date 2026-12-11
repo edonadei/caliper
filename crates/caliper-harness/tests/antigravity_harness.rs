@@ -10,7 +10,8 @@ use serde_json::{json, Value};
 use tempfile::TempDir;
 
 use common::{
-    echo_server_fixture, global_lock, mcp_stdio, python_bin, run_context, write_skill, EnvGuard,
+    echo_server_fixture, global_lock, mcp_stdio, python_bin, run_context, write_python_cli,
+    write_skill, EnvGuard,
 };
 
 fn fixture_path(rel: &str) -> PathBuf {
@@ -19,16 +20,6 @@ fn fixture_path(rel: &str) -> PathBuf {
         .join(rel)
         .canonicalize()
         .expect("fixture must exist")
-}
-
-#[cfg(unix)]
-fn write_executable(path: &Path, body: &str) {
-    use std::os::unix::fs::PermissionsExt;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).unwrap();
-    }
-    fs::write(path, body).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
 fn make_fake_agy(
@@ -73,8 +64,7 @@ sys.exit({rc})
         err = stderr_file.to_string_lossy(),
         rc = rc,
     );
-    write_executable(&script_path, &script);
-    script_path
+    write_python_cli(&script_path, &script)
 }
 
 fn read_calls(log_path: &Path) -> Vec<Value> {
@@ -740,7 +730,7 @@ ev = {'event': 'step_update', 'step_update': {
 print(json.dumps(ev), flush=True)
 time.sleep(10)
 "#;
-    write_executable(&script_path, script);
+    let script_path = write_python_cli(&script_path, script);
     clean_agy_env(&mut env, &real_home, Some(&script_path));
 
     let mut ctx = run_context(iso_home.to_string_lossy(), work.to_string_lossy());

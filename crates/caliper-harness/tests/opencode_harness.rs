@@ -10,17 +10,10 @@ use indexmap::IndexMap;
 use serde_json::{json, Value};
 use tempfile::TempDir;
 
-use common::{echo_server_fixture, global_lock, mcp_stdio, python_bin, run_context, EnvGuard};
-
-#[cfg(unix)]
-fn write_executable(path: &Path, body: &str) {
-    use std::os::unix::fs::PermissionsExt;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).unwrap();
-    }
-    fs::write(path, body).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
-}
+use common::{
+    echo_server_fixture, global_lock, mcp_stdio, python_bin, run_context, write_python_cli,
+    EnvGuard,
+};
 
 /// Write a fake `opencode` executable handling `--version`, `import`, and `run`.
 #[allow(clippy::too_many_arguments)]
@@ -89,8 +82,7 @@ sys.exit({rc})
         rc = rc,
         import_rc = import_rc,
     );
-    write_executable(&script_path, &script);
-    script_path
+    write_python_cli(&script_path, &script)
 }
 
 fn read_calls(log_path: &Path) -> Vec<Value> {
