@@ -66,6 +66,20 @@ impl Drop for EnvGuard {
     }
 }
 
+pub fn canon(path: &Path) -> PathBuf {
+    let p = std::fs::canonicalize(path).unwrap();
+    #[cfg(windows)]
+    if let Some(raw) = p.to_str() {
+        if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = raw.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+    }
+    p
+}
+
 pub fn python_bin() -> &'static str {
     if cfg!(windows) {
         "python"

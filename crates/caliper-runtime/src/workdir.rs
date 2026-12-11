@@ -170,8 +170,10 @@ impl AttemptWorkdir {
             StepCommand::Shell(cmd) => {
                 #[cfg(windows)]
                 {
+                    use std::os::windows::process::CommandExt;
+                    // /S strips one outer quote pair so cmd.exe keeps inner quotes verbatim.
                     let mut c = Command::new("cmd");
-                    c.args(["/C", cmd]);
+                    c.args(["/S", "/C"]).raw_arg(format!("\"{cmd}\""));
                     c
                 }
                 #[cfg(not(windows))]

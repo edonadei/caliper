@@ -608,6 +608,20 @@ fn clone_url_shorthand_and_cache_key_parity() {
     assert!(sym_dir.starts_with("repo-"));
 }
 
+fn canon(path: &Path) -> PathBuf {
+    let p = fs::canonicalize(path).unwrap();
+    #[cfg(windows)]
+    if let Some(raw) = p.to_str() {
+        if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = raw.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+    }
+    p
+}
+
 #[test]
 fn relative_paths_pin_to_cwd_and_expand_short_pin() {
     let _g = CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -618,7 +632,7 @@ fn relative_paths_pin_to_cwd_and_expand_short_pin() {
     let origin = make_origin(tmp.path());
     allow_partial_fetches(&origin);
     let pinned = head(&origin);
-    let canon_tmp = fs::canonicalize(tmp.path()).unwrap();
+    let canon_tmp = canon(tmp.path());
     std::env::set_current_dir(&canon_tmp).unwrap();
 
     assert_eq!(SkillFetcher::remote("."), canon_tmp.to_string_lossy());
@@ -656,7 +670,7 @@ fn relative_paths_pin_to_cwd_and_expand_short_pin() {
 
     // 2. Same relative path from two directories names two repos in one shared cache.
     let tmp2 = TempDir::new().unwrap();
-    let base2 = fs::canonicalize(tmp2.path()).unwrap();
+    let base2 = canon(tmp2.path());
     let mut shas = std::collections::HashMap::new();
     for project in ["a", "b"] {
         let repo = base2.join(project).join("origin");

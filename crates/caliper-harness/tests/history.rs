@@ -209,6 +209,20 @@ fn all_four_formats_plant_under_home_and_expand_installed_skills_case_sensitivel
     }
 }
 
+fn canon(path: &Path) -> std::path::PathBuf {
+    let p = fs::canonicalize(path).unwrap();
+    #[cfg(windows)]
+    if let Some(raw) = p.to_str() {
+        if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+            return std::path::PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = raw.strip_prefix(r"\\?\") {
+            return std::path::PathBuf::from(rest);
+        }
+    }
+    p
+}
+
 #[test]
 fn claude_code_session_format_details() {
     let tmp = TempDir::new().unwrap();
@@ -219,7 +233,7 @@ fn claude_code_session_format_details() {
         sample_history(),
         vec![],
     );
-    let real_work = fs::canonicalize(tmp.path().join("work")).unwrap();
+    let real_work = canon(&tmp.path().join("work"));
     let slug: String = real_work
         .to_string_lossy()
         .chars()
@@ -228,7 +242,9 @@ fn claude_code_session_format_details() {
     assert_eq!(
         planted.path,
         tmp.path()
-            .join("home/.claude/projects")
+            .join("home")
+            .join(".claude")
+            .join("projects")
             .join(&slug)
             .join(format!("{}.jsonl", planted.id))
     );

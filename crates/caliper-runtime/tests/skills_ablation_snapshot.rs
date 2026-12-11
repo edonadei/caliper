@@ -124,6 +124,20 @@ fn frontmatter_and_name_and_body_parsing() {
 // resolve_skills (from tests/test_skills.py)
 // ---------------------------------------------------------------------------
 
+fn canon(path: &Path) -> PathBuf {
+    let p = fs::canonicalize(path).unwrap();
+    #[cfg(windows)]
+    if let Some(raw) = p.to_str() {
+        if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = raw.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+    }
+    p
+}
+
 #[test]
 fn resolve_skills_handles_valid_order_empty_and_all_rejection_cases() {
     let tmp = TempDir::new().unwrap();
@@ -133,12 +147,9 @@ fn resolve_skills_handles_valid_order_empty_and_all_rejection_cases() {
     assert_eq!(refs[0].name, "mine");
     assert_eq!(
         refs[0].path,
-        fs::canonicalize(tmp.path().join("mine").join("SKILL.md")).unwrap()
+        canon(&tmp.path().join("mine").join("SKILL.md"))
     );
-    assert_eq!(
-        refs[0].directory(),
-        fs::canonicalize(tmp.path().join("mine")).unwrap()
-    );
+    assert_eq!(refs[0].directory(), canon(&tmp.path().join("mine")));
 
     // Peers in order.
     write_skill(&tmp.path().join("a"), "alpha", None);

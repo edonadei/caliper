@@ -409,6 +409,20 @@ fn load_names_unreadable_files_and_rejects_invalid_json_or_impossible_numbers() 
 
 // --- discovery ---------------------------------------------------------------
 
+fn canon(path: &std::path::Path) -> PathBuf {
+    let p = fs::canonicalize(path).unwrap();
+    #[cfg(windows)]
+    if let Some(raw) = p.to_str() {
+        if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = raw.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+    }
+    p
+}
+
 #[test]
 fn discover_finds_nearest_root_repo_boundary_and_fallback() {
     let _g = CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -416,7 +430,7 @@ fn discover_finds_nearest_root_repo_boundary_and_fallback() {
 
     // 1. Nearest .caliper wins over parent .caliper and .git.
     let tmp = TempDir::new().unwrap();
-    let root = fs::canonicalize(tmp.path()).unwrap();
+    let root = canon(tmp.path());
     fs::create_dir(root.join(".git")).unwrap();
     let package = root.join("packages").join("foo");
     fs::create_dir_all(package.join(".caliper")).unwrap();
@@ -435,7 +449,7 @@ fn discover_finds_nearest_root_repo_boundary_and_fallback() {
 
     // 4. Names repo root when no .caliper exists, without creating .caliper.
     let tmp2 = TempDir::new().unwrap();
-    let root2 = fs::canonicalize(tmp2.path()).unwrap();
+    let root2 = canon(tmp2.path());
     fs::create_dir(root2.join(".git")).unwrap();
     let spec_dir = root2.join("evals");
     fs::create_dir(&spec_dir).unwrap();
@@ -446,7 +460,7 @@ fn discover_finds_nearest_root_repo_boundary_and_fallback() {
 
     // 5. Does not reach past .git boundary (including .git worktree file).
     let tmp3 = TempDir::new().unwrap();
-    let root3 = fs::canonicalize(tmp3.path()).unwrap();
+    let root3 = canon(tmp3.path());
     fs::create_dir(root3.join(".caliper")).unwrap();
     let repo = root3.join("repo");
     fs::create_dir(&repo).unwrap();
@@ -455,7 +469,7 @@ fn discover_finds_nearest_root_repo_boundary_and_fallback() {
 
     // 6. Falls back to start directory outside any repo or .caliper.
     let tmp4 = TempDir::new().unwrap();
-    let work = fs::canonicalize(tmp4.path()).unwrap().join("work");
+    let work = canon(tmp4.path()).join("work");
     fs::create_dir(&work).unwrap();
     assert_eq!(RunStore::discover(Some(&work)).root(), work.as_path());
 

@@ -135,22 +135,24 @@ fn resolve_declared_paths_anchors_relative_stdio_paths() {
     );
 
     let anchored = resolve_declared_paths(&declared, &spec_dir);
-    let canon_specs = fs::canonicalize(&spec_dir).unwrap();
-    let canon_root = fs::canonicalize(tmp.path()).unwrap();
+    let canon_specs = common::canon(&spec_dir);
+    let canon_root = common::canon(tmp.path());
 
     assert_eq!(
         anchored["echo"].command.as_deref(),
-        Some(canon_specs.join("bin/server").to_str().unwrap())
+        Some(canon_specs.join("bin").join("server").to_str().unwrap())
     );
     assert_eq!(
         anchored["echo"].args,
         vec![
             canon_specs
-                .join("servers/weather.py")
+                .join("servers")
+                .join("weather.py")
                 .to_string_lossy()
                 .into_owned(),
             canon_root
-                .join("shared/data")
+                .join("shared")
+                .join("data")
                 .to_string_lossy()
                 .into_owned(),
             "bare".to_string(),

@@ -651,11 +651,25 @@ fn entering_makes_empty_workdir_beside_home_and_leaving_removes_both() {
     assert!(!root_path.exists());
 }
 
+fn canon(path: &Path) -> std::path::PathBuf {
+    let p = fs::canonicalize(path).unwrap();
+    #[cfg(windows)]
+    if let Some(raw) = p.to_str() {
+        if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+            return std::path::PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = raw.strip_prefix(r"\\?\") {
+            return std::path::PathBuf::from(rest);
+        }
+    }
+    p
+}
+
 #[test]
 fn steps_run_in_workdir_with_both_dirs_in_environment() {
     let _g = lock_global();
     let tmp = TempDir::new().unwrap();
-    let expected_spec = fs::canonicalize(tmp.path()).unwrap();
+    let expected_spec = canon(tmp.path());
     let script = format!(
         "import os, pathlib\n\
          assert pathlib.Path.cwd().resolve() == pathlib.Path(os.environ['CALIPER_WORKDIR']).resolve()\n\

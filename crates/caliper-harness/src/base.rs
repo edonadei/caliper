@@ -1833,6 +1833,60 @@ fn resolve_spawn_program(program: &str, env: &BTreeMap<String, String>, cwd: &Pa
     PathBuf::from(program)
 }
 
+#[cfg(windows)]
+fn expand_cmd_dir_var(raw: &str, dir: &Path) -> PathBuf {
+    for prefix in ["%~dp0\\", "%~dp0/", "%~dp0", "%dp0%\\", "%dp0%/", "%dp0%"] {
+        if let Some(rest) = raw.strip_prefix(prefix) {
+            let trimmed = rest.trim_start_matches(['\\', '/']);
+            return dir.join(trimmed);
+        }
+    }
+    PathBuf::from(raw)
+}
+
+/// Unwrap `.cmd`/`.bat` launcher shims (npm or test scripts) so multi-line args bypass `cmd.exe`.
+#[cfg(windows)]
+fn unwrap_cmd_shim(
+    program: &Path,
+    env: &BTreeMap<String, String>,
+    cwd: &Path,
+) -> Option<(PathBuf, Vec<String>)> {
+    let ext = program.extension()?.to_str()?;
+    if !ext.eq_ignore_ascii_case("cmd") && !ext.eq_ignore_ascii_case("bat") {
+        return None;
+    }
+    let meta = fs::metadata(program).ok()?;
+    if meta.len() > 8192 {
+        return None;
+    }
+    let dir = program.parent()?;
+    let body = fs::read_to_string(program).ok()?;
+    let last = body.lines().rev().map(str::trim).find(|l| !l.is_empty())?;
+    let head = last.strip_suffix("%*")?.trim_end();
+
+    // Standard npm global shim: `... "%_prog%" "<script>" %*`.
+    if let Some((_, tail)) = head.rsplit_once("\"%_prog%\"") {
+        let rest = tail.trim();
+        let script_raw = rest.strip_prefix('"')?.strip_suffix('"')?;
+        let script = expand_cmd_dir_var(script_raw, dir);
+        let local_node = dir.join("node.exe");
+        let exe = if local_node.is_file() {
+            local_node
+        } else {
+            resolve_spawn_program("node", env, cwd)
+        };
+        return Some((exe, vec![script.to_string_lossy().into_owned()]));
+    }
+
+    // Direct 2-token launcher shim: `"<exe>" "<script>" %*`.
+    let after_exe_open = head.strip_prefix('"')?;
+    let (exe_raw, after_exe) = after_exe_open.split_once('"')?;
+    let script_raw = after_exe.trim().strip_prefix('"')?.strip_suffix('"')?;
+    let exe = resolve_spawn_program(exe_raw, env, cwd);
+    let script = expand_cmd_dir_var(script_raw, dir);
+    Some((exe, vec![script.to_string_lossy().into_owned()]))
+}
+
 /// Spawn `cmd` in its own session/pgrp, track via `cancel`, stream stdout with live per-line
 /// monotonic arrival timestamps, capture stderr concurrently, and enforce timeout/cancellation.
 pub fn execute_subprocess(
@@ -1876,8 +1930,14 @@ pub fn execute_subprocess(
     };
 
     let resolved_program = resolve_spawn_program(program, env, cwd);
-    let mut command = Command::new(resolved_program);
+    #[cfg(windows)]
+    let (spawn_program, prefix_args) = unwrap_cmd_shim(&resolved_program, env, cwd)
+        .unwrap_or_else(|| (resolved_program, Vec::new()));
+    #[cfg(not(windows))]
+    let (spawn_program, prefix_args): (PathBuf, Vec<String>) = (resolved_program, Vec::new());
+    let mut command = Command::new(spawn_program);
     command
+        .args(prefix_args)
         .args(args)
         .stdin(stdin_stdio)
         .stdout(Stdio::piped())
