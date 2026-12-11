@@ -29,4 +29,7 @@ pub use skills::{
     MAX_FILE_BYTES,
 };
 pub use skillsnapshot::snapshot_skill;
-pub use workdir::{AttemptWorkdir, StepCancelled, WorkdirError, STEP_TIMEOUTS};
+pub use workdir::{
+    find_python, python_executable, verify_python_executable, AttemptWorkdir, StepCancelled,
+    WorkdirError, STEP_TIMEOUTS,
+};

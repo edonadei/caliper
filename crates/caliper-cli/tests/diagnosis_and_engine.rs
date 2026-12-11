@@ -3,7 +3,9 @@
 use caliper_cli::commands::diagnosis::{
     diagnose, format_diagnosis, render_diagnosis_to, CliError, CommandError, ExitCode,
 };
-use caliper_cli::commands::engine::{check_judge_cli_with, resolve_engine, Engine};
+use caliper_cli::commands::engine::{
+    check_assert_python_with, check_judge_cli_with, resolve_engine, Engine,
+};
 use caliper_cli::reporter::RenderOptions;
 use caliper_core::{parse_spec_str, AggregateScore, RunMeta, RunResults, SpecError};
 use caliper_domain::{IncomparableRunsError, SpendingCapReached};
@@ -509,4 +511,37 @@ fn engine_builds_named_harness_and_judge_with_efforts() {
     assert_eq!(judge.backend(), "pi");
     assert_eq!(judge.model(), Some("m"));
     assert_eq!(judge.effort(), Some("low"));
+}
+
+#[test]
+fn check_assert_python_refuses_missing_or_stub_python_only_for_assert_specs() {
+    let expect_spec = parse_spec_str(
+        "tasks:\n  - {name: t, prompt: p, expect: it worked}\n",
+        None,
+    )
+    .unwrap();
+    let assert_spec = parse_spec_str(
+        "tasks:\n  - {name: t, prompt: p, assert: 'assert True'}\n",
+        None,
+    )
+    .unwrap();
+
+    // Expect-only specs never probe Python at startup.
+    assert!(check_assert_python_with(&expect_spec, || {
+        panic!("probe must not run for expect-only spec");
+    })
+    .is_ok());
+
+    // Assert specs pass when Python 3 is available.
+    assert!(check_assert_python_with(&assert_spec, || Ok("python3".to_string())).is_ok());
+
+    // Assert specs fail fast with ExitCode::CannotRun and "No Python" panel when unavailable.
+    let err = check_assert_python_with(&assert_spec, || {
+        Err("`python3` not found on PATH".to_string())
+    })
+    .unwrap_err();
+    assert_eq!(err.code, ExitCode::CannotRun);
+    assert_eq!(err.title.as_deref(), Some("No Python"));
+    assert!(err.body.contains("Python 3"));
+    assert!(err.body.contains("`python3` not found on PATH"));
 }

@@ -6,7 +6,7 @@ allowed-tools: Bash, Read, Write, Edit
 
 # Grill Skill
 
-Interview the user to design a skill's eval, then loop run → diagnose → improve until it ships. Requires `caliper` (`pipx install caliper-eval` if missing). Commands, spec skeleton, and task-writing rules: [REFERENCE.md](REFERENCE.md).
+Interview the user to design a skill's eval, then loop run → diagnose → improve until it ships. Requires `caliper` (`uv tool install caliper-eval` or `pipx install caliper-eval` if missing). Commands, spec skeleton, and task-writing rules: [REFERENCE.md](REFERENCE.md).
 
 An eval answers four questions, and the interview covers each:
 

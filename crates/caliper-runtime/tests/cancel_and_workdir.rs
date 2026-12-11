@@ -8,7 +8,9 @@ use std::time::{Duration, Instant};
 
 use caliper_runtime::cancel::{self, ProcessHandle, TrackGuard};
 use caliper_runtime::fs_util::write_private;
-use caliper_runtime::workdir::{AttemptWorkdir, StepCancelled, WorkdirError};
+use caliper_runtime::workdir::{
+    find_python, verify_python_executable, AttemptWorkdir, StepCancelled, WorkdirError,
+};
 use proptest::prelude::*;
 use sysinfo::{Pid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System};
 use tempfile::TempDir;
@@ -847,4 +849,79 @@ fn cleanup_still_runs_after_the_run_was_cancelled() {
     assert!(step.ok());
     assert_eq!(step.output, "tidied");
     cancel::reset();
+}
+
+#[test]
+fn missing_and_stub_python_return_python_unavailable_while_real_failure_stays_step_result() {
+    let _g = lock_global();
+    let tmp = TempDir::new().unwrap();
+
+    // Real Python 3 is present in test/CI environments.
+    assert!(find_python().is_ok());
+
+    // Missing executable -> WorkdirError::PythonUnavailable (naming the missing binary).
+    let missing_wd =
+        AttemptWorkdir::new(tmp.path()).with_python("caliper-nonexistent-python-binary-9f8e7d");
+    let missing_err = missing_wd
+        .run_python("assert", "assert True\n")
+        .unwrap_err();
+    match missing_err {
+        WorkdirError::PythonUnavailable(detail) => {
+            assert!(detail.contains("caliper-nonexistent-python-binary-9f8e7d"));
+        }
+        other => panic!("expected PythonUnavailable, got {other:?}"),
+    }
+
+    // Fake OS stub (Windows MS Store exit 9009 / macOS Xcode CLT exit 1) -> PythonUnavailable.
+    #[cfg(unix)]
+    let (stub_path, py2_path) = {
+        use std::os::unix::fs::PermissionsExt;
+        let stub = tmp.path().join("fake-python-stub.sh");
+        fs::write(
+            &stub,
+            "#!/bin/sh\necho 'xcode-select: note: No developer tools were found' >&2\nexit 1\n",
+        )
+        .unwrap();
+        fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let py2 = tmp.path().join("fake-python2.sh");
+        fs::write(&py2, "#!/bin/sh\necho 'Python 2.7.18'\nexit 0\n").unwrap();
+        fs::set_permissions(&py2, fs::Permissions::from_mode(0o755)).unwrap();
+        (stub, py2)
+    };
+    #[cfg(windows)]
+    let (stub_path, py2_path) = {
+        let stub = tmp.path().join("fake-python-stub.cmd");
+        fs::write(
+            &stub,
+            "@echo off\r\necho Python was not found; run without arguments to install from the Microsoft Store\r\nexit /b 9009\r\n",
+        )
+        .unwrap();
+
+        let py2 = tmp.path().join("fake-python2.cmd");
+        fs::write(&py2, "@echo off\r\necho Python 2.7.18\r\nexit /b 0\r\n").unwrap();
+        (stub, py2)
+    };
+
+    let stub_wd = AttemptWorkdir::new(tmp.path()).with_python(stub_path.to_string_lossy());
+    let stub_err = stub_wd.run_python("assert", "assert True\n").unwrap_err();
+    assert!(
+        matches!(stub_err, WorkdirError::PythonUnavailable(_)),
+        "expected PythonUnavailable for OS stub, got {stub_err:?}"
+    );
+
+    // Python 2 is explicitly rejected by verify_python_executable.
+    let py2_err = verify_python_executable(&py2_path.to_string_lossy()).unwrap_err();
+    assert!(
+        py2_err.contains("not Python 3"),
+        "expected Python 2 rejection, got: {py2_err}"
+    );
+
+    // Real Python 3 assertion failure still returns Ok(StepResult) with nonzero exit.
+    let real_wd = AttemptWorkdir::new(tmp.path());
+    let fail = real_wd
+        .run_python("assert", "assert False, 'genuine failure'\n")
+        .unwrap();
+    assert!(!fail.ok());
+    assert!(fail.output.contains("genuine failure"));
 }

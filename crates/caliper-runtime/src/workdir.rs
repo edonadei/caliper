@@ -41,6 +41,8 @@ pub enum WorkdirError {
     Cancelled(#[from] StepCancelled),
     #[error("unknown step phase: {0}")]
     UnknownPhase(String),
+    #[error("Python 3 is required to run assertion scripts ({0}).")]
+    PythonUnavailable(String),
     #[error(transparent)]
     Io(#[from] io::Error),
 }
@@ -53,6 +55,7 @@ pub struct AttemptWorkdir {
     spec_dir: PathBuf,
     root: OnceLock<PathBuf>,
     timeouts: HashMap<String, u64>,
+    python: Option<String>,
 }
 
 impl AttemptWorkdir {
@@ -66,7 +69,14 @@ impl AttemptWorkdir {
             spec_dir: resolve_path(spec_dir.as_ref()),
             root: OnceLock::new(),
             timeouts,
+            python: None,
         }
+    }
+
+    /// Override the Python executable used by [`AttemptWorkdir::run_python`].
+    pub fn with_python(mut self, exe: impl Into<String>) -> Self {
+        self.python = Some(exe.into());
+        self
     }
 
     /// Override the timeout (in seconds) for a given phase (e.g. `"assert"`, `"setup"`).
@@ -147,7 +157,58 @@ impl AttemptWorkdir {
         let script = home.join(format!("step-{}.py", Uuid::new_v4().simple()));
         fs::write(&script, code)?;
         let _cleanup = UnlinkGuard(script.clone());
-        self.run_inner(phase, StepCommand::Python(&script), timeout_secs)
+        self.run_python_script(phase, &script, timeout_secs)
+    }
+
+    fn run_python_script(
+        &self,
+        phase: &str,
+        script: &Path,
+        limit: u64,
+    ) -> Result<StepResult, WorkdirError> {
+        let (primary, allow_fallback) = match self.python.as_deref() {
+            Some(exe) => (exe, false),
+            None => (python_executable(), true),
+        };
+        match self.run_inner(phase, StepCommand::Python(primary, script), limit) {
+            Ok(step) if !step.ok() && step.timed_out_after.is_none() => {
+                // Reject Windows Store / macOS Xcode CLT stubs that exit nonzero without Python 3.
+                if let Err(reason) = verify_python_executable(primary) {
+                    if allow_fallback {
+                        if let Ok(fallback) = find_python() {
+                            if fallback != primary {
+                                return self.run_inner(
+                                    phase,
+                                    StepCommand::Python(&fallback, script),
+                                    limit,
+                                );
+                            }
+                        }
+                    }
+                    return Err(WorkdirError::PythonUnavailable(reason));
+                }
+                Ok(step)
+            }
+            Err(WorkdirError::Io(ref err)) if err.kind() == io::ErrorKind::NotFound => {
+                if allow_fallback {
+                    match find_python() {
+                        Ok(fallback) if fallback != primary => {
+                            return self.run_inner(
+                                phase,
+                                StepCommand::Python(&fallback, script),
+                                limit,
+                            );
+                        }
+                        Ok(_) => {}
+                        Err(reason) => return Err(WorkdirError::PythonUnavailable(reason)),
+                    }
+                }
+                Err(WorkdirError::PythonUnavailable(format!(
+                    "`{primary}` not found on PATH"
+                )))
+            }
+            other => other,
+        }
     }
 
     fn phase_timeout(&self, phase: &str) -> Result<u64, WorkdirError> {
@@ -183,8 +244,8 @@ impl AttemptWorkdir {
                     c
                 }
             }
-            StepCommand::Python(script) => {
-                let mut c = Command::new(python_executable());
+            StepCommand::Python(exe, script) => {
+                let mut c = Command::new(exe);
                 c.arg(script);
                 c.env_remove("PYTHONOPTIMIZE");
                 c
@@ -260,7 +321,7 @@ impl Drop for AttemptWorkdir {
 
 enum StepCommand<'a> {
     Shell(&'a str),
-    Python(&'a Path),
+    Python(&'a str, &'a Path),
 }
 
 struct UnlinkGuard(PathBuf);
@@ -271,7 +332,8 @@ impl Drop for UnlinkGuard {
     }
 }
 
-fn python_executable() -> &'static str {
+/// Primary Python 3 executable name for the current platform.
+pub fn python_executable() -> &'static str {
     #[cfg(windows)]
     {
         "python"
@@ -280,6 +342,66 @@ fn python_executable() -> &'static str {
     {
         "python3"
     }
+}
+
+fn python_candidates() -> &'static [&'static str] {
+    #[cfg(windows)]
+    {
+        &["python", "python3"]
+    }
+    #[cfg(not(windows))]
+    {
+        &["python3", "python"]
+    }
+}
+
+/// Verify `exe` launches a real Python 3 interpreter, rejecting missing binaries and OS stubs.
+pub fn verify_python_executable(exe: &str) -> Result<(), String> {
+    let output = match Command::new(exe)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .output()
+    {
+        Ok(out) => out,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Err(format!("`{exe}` not found on PATH"));
+        }
+        Err(err) => return Err(format!("could not run `{exe}`: {err}")),
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let has_py3 = stdout
+        .lines()
+        .chain(stderr.lines())
+        .any(|line| line.trim().starts_with("Python 3."));
+    if output.status.success() && has_py3 {
+        return Ok(());
+    }
+    if !output.status.success() {
+        return Err(format!(
+            "`{exe} --version` exited {} (stub or unusable Python)",
+            exit_code_of(output.status)
+        ));
+    }
+    let reported = stdout
+        .lines()
+        .chain(stderr.lines())
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("unknown version");
+    Err(format!("`{exe}` is not Python 3 ({reported})"))
+}
+
+/// Locate a working Python 3 executable on `PATH`, rejecting OS stubs and Python 2.
+pub fn find_python() -> Result<String, String> {
+    let mut reasons = Vec::new();
+    for &candidate in python_candidates() {
+        match verify_python_executable(candidate) {
+            Ok(()) => return Ok(candidate.to_string()),
+            Err(reason) => reasons.push(reason),
+        }
+    }
+    Err(reasons.join("; "))
 }
 
 fn push_tail(tail: &mut Vec<u8>, chunk: &[u8]) {

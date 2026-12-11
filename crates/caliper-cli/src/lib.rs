@@ -10,4 +10,4 @@ pub use cli::{dispatch, exit_code_for_clap_error, parse_from, run_from, Cli, Com
 pub use commands::diagnosis::{
     diagnose, render_diagnosis, CliError, CommandError, Diagnosis, ExitCode,
 };
-pub use commands::engine::{check_judge_cli, resolve_engine, Engine};
+pub use commands::engine::{check_assert_python, check_judge_cli, resolve_engine, Engine};

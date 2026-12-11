@@ -72,7 +72,7 @@ npx skills@latest add edonadei/caliper
 the tasks without your skill, then with it, and diff the two runs:
 
 ```bash
-pipx install caliper-eval
+pipx install caliper-eval   # or: uv tool install caliper-eval
 
 # Baseline: the same tasks with your skill removed
 caliper run inbox-triage/inbox-triage.eval.yaml --ablate inbox-triage

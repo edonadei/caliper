@@ -4,6 +4,7 @@ use caliper_core::{
     get_backend, is_valid_backend, parse_target, EvalSpec, DEFAULT_BACKEND, VALID_BACKENDS,
 };
 use caliper_harness::{get_harness, EvalJudge, HarnessBackend, HarnessError};
+use caliper_runtime::{find_python, python_executable};
 
 use crate::commands::diagnosis::{py_repr, CommandError};
 
@@ -188,4 +189,33 @@ where
     };
     let msg = format!("{head}\n\nInstall and sign in to the {j} CLI, or {way}.");
     Err(CommandError::cannot_run_titled(msg, "No judge"))
+}
+
+/// Refuse an `assert:` spec before any attempt when no working Python 3 interpreter is available.
+pub fn check_assert_python(spec: &EvalSpec) -> Result<(), CommandError> {
+    check_assert_python_with(spec, find_python)
+}
+
+/// Testable seam for [`check_assert_python`] accepting a custom Python 3 probe.
+pub fn check_assert_python_with<F>(spec: &EvalSpec, probe: F) -> Result<(), CommandError>
+where
+    F: FnOnce() -> Result<String, String>,
+{
+    let has_assert = spec
+        .tasks
+        .iter()
+        .any(|t| t.assert_script.as_deref().is_some_and(|s| !s.is_empty()));
+    if !has_assert {
+        return Ok(());
+    }
+    match probe() {
+        Ok(_) => Ok(()),
+        Err(detail) => {
+            let exe = python_executable();
+            let msg = format!(
+                "This spec has `assert:` checks, which run under Python 3, but no working Python 3 interpreter was found ({detail}).\n\nInstall Python 3 and ensure `{exe}` is on your PATH, then rerun."
+            );
+            Err(CommandError::cannot_run_titled(msg, "No Python"))
+        }
+    }
 }

@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 
 use crate::backends::get_harness;
 use crate::base::{HarnessBackend, HarnessError};
-use crate::judge::base::{Judge, WorkdirAdapter, STEP_CANCELLED_PREFIX};
+use crate::judge::base::{Judge, WorkdirAdapter, PYTHON_UNAVAILABLE_PREFIX, STEP_CANCELLED_PREFIX};
 use crate::path_util::{tail_chars, truncate_chars};
 
 const SYSTEM_PROMPT: &str = concat!(
@@ -287,11 +287,18 @@ pub fn compute_prompt_version() -> String {
     hex::encode(digest)[..12].to_string()
 }
 
+enum ScriptOutcome {
+    Passed,
+    Failed(String),
+    TimedOut(String),
+    Errored(String),
+}
+
 fn run_script(
     code: &str,
     wd: &dyn AttemptWorkdirLike,
     phase: &str,
-) -> Result<(Option<bool>, String), HarnessError> {
+) -> Result<ScriptOutcome, HarnessError> {
     let step = match wd.run_python(phase, code) {
         Ok(s) => s,
         Err(err) => {
@@ -300,16 +307,25 @@ fn run_script(
                     phase: cancelled_phase.to_string(),
                 }));
             }
-            return Ok((None, err));
+            if let Some(detail) = err.strip_prefix(PYTHON_UNAVAILABLE_PREFIX) {
+                return Err(HarnessError::Configuration(format!(
+                    "Python 3 is required to run `{phase}` scripts ({detail}).\n\nInstall Python 3 and ensure it is on your PATH, then rerun."
+                )));
+            }
+            return Ok(ScriptOutcome::Errored(err));
         }
     };
     if let Some(secs) = step.timed_out_after {
-        return Ok((None, format!("{phase} timed out after {secs}s")));
+        return Ok(ScriptOutcome::TimedOut(format!(
+            "{phase} timed out after {secs}s"
+        )));
     }
     if step.ok() {
-        Ok((Some(true), String::new()))
+        Ok(ScriptOutcome::Passed)
     } else {
-        Ok((Some(false), tail_chars(&step.output, 500).to_string()))
+        Ok(ScriptOutcome::Failed(
+            tail_chars(&step.output, 500).to_string(),
+        ))
     }
 }
 
@@ -344,7 +360,11 @@ fn apply_verdict(
     if mode == Some("script") {
         if let Some(code) = data.get("code").and_then(Value::as_str) {
             if !code.trim().is_empty() {
-                let (ok, ev) = run_script(code, wd, "check")?;
+                let (ok, ev) = match run_script(code, wd, "check")? {
+                    ScriptOutcome::Passed => (Some(true), String::new()),
+                    ScriptOutcome::Failed(ev) => (Some(false), ev),
+                    ScriptOutcome::TimedOut(ev) | ScriptOutcome::Errored(ev) => (None, ev),
+                };
                 out.autorater_passed = ok;
                 out.autorater_script = Some(code.to_string());
                 let suffix = if ok == Some(true) { "ok" } else { ev.as_str() };
@@ -451,43 +471,63 @@ impl Judge for EvalJudge {
         history: Option<&[PlantedTurn]>,
     ) -> Result<JudgeResult, HarnessError> {
         let mut out = JudgeResult::new(false);
+        let mut assert_exec_error = false;
 
         if let Some(script) = task.assert_script.as_deref().filter(|s| !s.is_empty()) {
-            let (ok, ev) = match assert_script_path(script, workdir.spec_dir()) {
-                Some(path) if !path.is_file() => (
-                    Some(false),
-                    format!("assert script not found: {}", path.display()),
-                ),
+            let outcome = match assert_script_path(script, workdir.spec_dir()) {
+                Some(path) if !path.is_file() => {
+                    ScriptOutcome::Failed(format!("assert script not found: {}", path.display()))
+                }
                 Some(path) => match fs::read_to_string(&path) {
                     Ok(code) => run_script(&code, workdir, "assert")?,
-                    Err(e) => (
-                        Some(false),
-                        format!("cannot read assert script {}: {e}", path.display()),
-                    ),
+                    Err(e) => ScriptOutcome::Failed(format!(
+                        "cannot read assert script {}: {e}",
+                        path.display()
+                    )),
                 },
                 None => run_script(script.trim(), workdir, "assert")?,
             };
-            out.assert_passed = ok;
-            out.assert_evidence = Some(ev);
+            match outcome {
+                ScriptOutcome::Passed => {
+                    out.assert_passed = Some(true);
+                    out.assert_evidence = Some(String::new());
+                }
+                ScriptOutcome::Failed(ev) => {
+                    out.assert_passed = Some(false);
+                    out.assert_evidence = Some(ev);
+                }
+                // Timeouts yield no verdict under ADR 0029 (Rule B); spawn errors must never pass.
+                ScriptOutcome::TimedOut(ev) => {
+                    out.assert_passed = None;
+                    out.assert_evidence = Some(ev);
+                }
+                ScriptOutcome::Errored(ev) => {
+                    out.assert_passed = None;
+                    out.assert_evidence = Some(ev);
+                    assert_exec_error = true;
+                }
+            }
         }
 
-        if let Some(expect) = task.expect.as_deref().filter(|s| !s.is_empty()) {
-            match self.prompt_harness() {
-                None => {
-                    out.autorater_reasoning =
-                        Some(format!("Unknown judge backend: '{}'", self.backend));
-                }
-                Some(harness) => {
-                    let prompt = render_judge_prompt(expect, &task.prompt, transcript, history);
-                    let started = Instant::now();
-                    let res = harness.run_prompt(&prompt, &workdir.path(), 60)?;
-                    let elapsed = started.elapsed().as_secs_f64();
-                    out.autorater_seconds = Some(res.seconds.unwrap_or(elapsed));
-                    out.resolved_model = res.resolved_model;
-                    if let Some(err) = res.error.filter(|s| !s.is_empty()) {
-                        out.autorater_reasoning = Some(err);
-                    } else {
-                        apply_verdict(&res.text, workdir, &mut out)?;
+        if !assert_exec_error {
+            if let Some(expect) = task.expect.as_deref().filter(|s| !s.is_empty()) {
+                match self.prompt_harness() {
+                    None => {
+                        out.autorater_reasoning =
+                            Some(format!("Unknown judge backend: '{}'", self.backend));
+                    }
+                    Some(harness) => {
+                        let prompt = render_judge_prompt(expect, &task.prompt, transcript, history);
+                        let started = Instant::now();
+                        let res = harness.run_prompt(&prompt, &workdir.path(), 60)?;
+                        let elapsed = started.elapsed().as_secs_f64();
+                        out.autorater_seconds = Some(res.seconds.unwrap_or(elapsed));
+                        out.resolved_model = res.resolved_model;
+                        if let Some(err) = res.error.filter(|s| !s.is_empty()) {
+                            out.autorater_reasoning = Some(err);
+                        } else {
+                            apply_verdict(&res.text, workdir, &mut out)?;
+                        }
                     }
                 }
             }
@@ -497,8 +537,13 @@ impl Judge for EvalJudge {
             .into_iter()
             .flatten()
             .collect();
-        out.passed = !checks.is_empty() && checks.iter().all(|&c| c);
-        out.errored = checks.is_empty();
+        if assert_exec_error {
+            out.passed = false;
+            out.errored = true;
+        } else {
+            out.passed = !checks.is_empty() && checks.iter().all(|&c| c);
+            out.errored = checks.is_empty();
+        }
         Ok(out)
     }
 }

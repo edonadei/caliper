@@ -518,3 +518,148 @@ fn judge_refusals_config_login_spending_cap_throttle_and_cancel() {
     // Verify RefusalKind::Throttle stays on PromptResult if unrecovered (not fatal)
     let _ = RefusalKind::Throttle;
 }
+
+#[test]
+fn assert_execution_errors_never_flatten_into_pass_and_missing_python_aborts() {
+    use caliper_core::StepResult;
+    use caliper_domain::attempt::AttemptWorkdirLike;
+
+    type PythonReplyFn = Box<dyn Fn(&str, &str) -> Result<StepResult, String>>;
+
+    struct CustomPythonWorkdir {
+        dir: std::path::PathBuf,
+        reply: PythonReplyFn,
+    }
+
+    impl AttemptWorkdirLike for CustomPythonWorkdir {
+        fn spec_dir(&self) -> &Path {
+            &self.dir
+        }
+        fn path(&self) -> std::path::PathBuf {
+            self.dir.clone()
+        }
+        fn run_python(&self, phase: &str, code: &str) -> Result<StepResult, String> {
+            (self.reply)(phase, code)
+        }
+    }
+
+    let _lock = global_lock();
+    cancel::reset();
+    let tmp = TempDir::new().unwrap();
+
+    // 1. Generic execution error on `assert:` paired with a passing `expect:` MUST error, never Pass,
+    //    and skips invoking the paid LLM autorater.
+    let prompt_calls = Arc::new(AtomicUsize::new(0));
+    let pc = Arc::clone(&prompt_calls);
+    let counting_pass = ScriptedHarness::new().with_prompt_fn(move |_, _, _| {
+        pc.fetch_add(1, Ordering::SeqCst);
+        Ok(PromptResult::new(
+            json!({"mode": "verdict", "passed": true, "reasoning": "looks good"}).to_string(),
+        ))
+    });
+    let judge_counting = EvalJudge::with_harness("codex", None, None, Box::new(counting_pass));
+    let failing_wd = CustomPythonWorkdir {
+        dir: tmp.path().to_path_buf(),
+        reply: Box::new(|_, _| Err("No such file or directory (os error 2)".to_string())),
+    };
+    let dual_res = judge_counting
+        .evaluate(
+            &task_with(Some("looks good"), Some("assert True")),
+            &[],
+            &failing_wd,
+            None,
+        )
+        .unwrap();
+    assert!(!dual_res.passed, "errored assert must never silently pass");
+    assert!(dual_res.errored, "errored assert must set errored=true");
+    assert_eq!(dual_res.assert_passed, None);
+    assert_eq!(
+        dual_res.assert_evidence.as_deref(),
+        Some("No such file or directory (os error 2)")
+    );
+    assert_eq!(prompt_calls.load(Ordering::SeqCst), 0);
+
+    // 2. ADR 0029 timeout Rule B is preserved: timed-out `assert:` drops when `expect:` passes,
+    //    and yields JudgeError on assert-only tasks.
+    let timeout_wd = CustomPythonWorkdir {
+        dir: tmp.path().to_path_buf(),
+        reply: Box::new(|_, _| {
+            Ok(StepResult {
+                exit_code: -9,
+                output: "[caliper: assert timed out after 30s]".to_string(),
+                timed_out_after: Some(30),
+            })
+        }),
+    };
+    let j_pass = EvalJudge::with_harness("codex", None, None, verdict_harness(true, None));
+    let dual_timeout = j_pass
+        .evaluate(
+            &task_with(Some("looks good"), Some("assert True")),
+            &[],
+            &timeout_wd,
+            None,
+        )
+        .unwrap();
+    assert!(dual_timeout.passed);
+    assert!(!dual_timeout.errored);
+    assert_eq!(dual_timeout.assert_passed, None);
+
+    let assert_only_timeout = j_pass
+        .evaluate(
+            &task_with(None, Some("assert True")),
+            &[],
+            &timeout_wd,
+            None,
+        )
+        .unwrap();
+    assert!(!assert_only_timeout.passed);
+    assert!(assert_only_timeout.errored);
+    assert_eq!(assert_only_timeout.assert_passed, None);
+
+    // 3. Missing Python via real WorkdirAdapter aborts cleanly with HarnessError::Configuration
+    //    for both static `assert:` and LLM judge `"mode": "script"`.
+    let missing_wd =
+        AttemptWorkdir::new(tmp.path()).with_python("caliper-nonexistent-python-binary-9f8e7d");
+    let missing_adapter = WorkdirAdapter::new(&missing_wd);
+    let err_assert = j_pass
+        .evaluate(
+            &task_with(Some("looks good"), Some("assert True")),
+            &[],
+            &missing_adapter,
+            None,
+        )
+        .unwrap_err();
+    match err_assert {
+        HarnessError::Configuration(msg) => {
+            assert!(msg.contains("Python 3"), "unexpected message: {msg}");
+        }
+        other => panic!("expected HarnessError::Configuration, got {other:?}"),
+    }
+
+    let script_reply = json!({
+        "mode": "script",
+        "code": "assert True",
+        "reasoning": "verify via script"
+    })
+    .to_string();
+    let j_script = EvalJudge::with_harness(
+        "codex",
+        None,
+        None,
+        raw_prompt_harness(PromptResult::new(script_reply)),
+    );
+    let err_script = j_script
+        .evaluate(
+            &task_with(Some("check file"), None),
+            &[],
+            &missing_adapter,
+            None,
+        )
+        .unwrap_err();
+    match err_script {
+        HarnessError::Configuration(msg) => {
+            assert!(msg.contains("Python 3"), "unexpected message: {msg}");
+        }
+        other => panic!("expected HarnessError::Configuration, got {other:?}"),
+    }
+}

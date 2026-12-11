@@ -36,8 +36,10 @@ We package the compiled `caliper` binary as prebuilt wheels on PyPI via
 `maturin` (`bindings = "bin"` in `pyproject.toml`, built in
 `.github/workflows/publish.yml` for Linux x86_64/aarch64, macOS arm64/x86_64,
 and Windows x64). Existing `pipx install caliper-eval`, `pip install
-caliper-eval`, and `uvx caliper-eval` workflows continue to work with zero
-Python runtime dependencies.
+caliper-eval`, `uv tool install caliper-eval`, and `uvx --from caliper-eval
+caliper` workflows continue to work with zero Python runtime dependencies
+(because the distribution is `caliper-eval` while the binary is `caliper`,
+`uvx` needs `--from caliper-eval`).
 
 Task `assert:` scripts continue to execute via the user's `python3` interpreter
 in the attempt workdir, and `skills/hillclimb-skill/climb.py` remains a
@@ -50,7 +52,7 @@ stdlib-only Python script bundled with its skill folder.
   release remains tagged (`v0.26.0`) and branched (`legacy/python-v0.26.0`).
 - **Publish only on crates.io / GitHub Releases and drop PyPI.** Rejected: every
   existing doc, skill (`evaluate-skill`, `grill-skill`, `hillclimb-skill`), and
-  user installs `caliper-eval` from PyPI via `pipx` or `uvx`.
+  user installs `caliper-eval` from PyPI via `pipx`, `uv tool`, or `pip`.
 - **Add PyO3 Python API bindings immediately.** Deferred: `caliper` previously
   shipped no public Python module API (`caliper/__init__.py` was empty). Because
   the workspace separates library crates from `caliper-cli`, a future
