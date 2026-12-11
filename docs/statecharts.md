@@ -1,13 +1,14 @@
 # State machines
 
 Three parts of Caliper are state machines whose order matters more than any one
-step. Each chart below is checked: `tests/test_state_machines.py` runs it as a
-Hypothesis rule-based machine against the real code, and fails if a chart's
-edges differ from the ones that machine moves along.
+step. Each chart below is checked: `crates/caliper-cli/tests/state_machines.rs`
+and `crates/caliper-domain/tests/state_machines.rs` drive the real code with
+property tests (backed by Kani proofs in `caliper-domain`), and fail if a
+chart's edges differ from the ones that machine moves along.
 
 ## How an attempt ends
 
-`caliper/attempt.py` grades an attempt by trying these exits in order, and the
+`crates/caliper-domain/src/attempt.rs` grades an attempt by trying these exits in order, and the
 first one that holds decides the [outcome](CONTEXT.md#outcome). Several can
 hold at once: an attempt can time out *and* read a forbidden file, and it ends
 as `Timeout`.
@@ -51,7 +52,7 @@ stateDiagram-v2
 
 ## A tracked agent process
 
-`caliper/cancel.py` registers every agent process while it runs, so a stop can
+`crates/caliper-runtime/src/cancel.rs` registers every agent process while it runs, so a stop can
 reach it. A kill also reaches the tools the agent started, even after the agent
 exits and leaves them behind. An agent that comes back after a stop killed it
 is discarded, not recorded. A timeout kills through the same module, but that

@@ -1,0 +1,68 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/caliper-core",
+    "crates/caliper-domain",
+    "crates/caliper-runtime",
+    "crates/caliper-harness",
+    "crates/caliper-cli",
+]
+
+[workspace.package]
+version = "0.26.0"
+edition = "2021"
+license = "MIT"
+authors = ["Emrick Donadei"]
+description = "A lightweight evaluation harness for agent skills"
+repository = "https://github.com/edonadei/caliper"
+
+[workspace.dependencies]
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive", "env", "wrap_help"] }
+ctrlc = "3"
+dirs = "5"
+fancy-regex = "0.14"
+fs2 = "0.4"
+hex = "0.4"
+indexmap = { version = "2", features = ["serde"] }
+indicatif = "0.17"
+json5 = "0.4"
+libc = "0.2"
+owo-colors = "4"
+rand = "0.8"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+sha2 = "0.10"
+sysinfo = "0.33"
+tempfile = "3"
+thiserror = "2"
+tiny_http = "0.12"
+toml = "0.8"
+unicode-width = "0.2"
+ureq = { version = "2", features = ["json"] }
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+walkdir = "2"
+webbrowser = "1"
+which = "7"
+
+# Dev dependencies
+assert_cmd = "2"
+criterion = { version = "0.5", features = ["html_reports"] }
+predicates = "3"
+proptest = "1"
+
+# Workspace crates
+caliper-core = { path = "crates/caliper-core" }
+caliper-domain = { path = "crates/caliper-domain" }
+caliper-runtime = { path = "crates/caliper-runtime" }
+caliper-harness = { path = "crates/caliper-harness" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

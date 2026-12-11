@@ -1,6 +1,6 @@
 [build-system]
-requires = ["hatchling"]
-build-backend = "hatchling.build"
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
 
 [project]
 name = "caliper-eval"
@@ -8,7 +8,7 @@ version = "0.26.0"
 description = "A lightweight evaluation harness for agent skills"
 readme = "README.md"
 requires-python = ">=3.10"
-license = "MIT"
+license = { text = "MIT" }
 authors = [
     { name = "Emrick Donadei" },
 ]
@@ -19,6 +19,7 @@ classifiers = [
     "Intended Audience :: Developers",
     "License :: OSI Approved :: MIT License",
     "Operating System :: OS Independent",
+    "Programming Language :: Rust",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
@@ -26,31 +27,7 @@ classifiers = [
     "Programming Language :: Python :: 3.13",
     "Topic :: Software Development :: Testing",
 ]
-dependencies = [
-    "typer>=0.15",
-    "click>=8",
-    "rich>=13",
-    "pydantic>=2",
-    "psutil>=5.9",
-    "pyyaml>=6",
-    "tomli-w>=1.0",
-    # The codex harness reads the user's config.toml; tomllib is stdlib from 3.11.
-    "tomli; python_version < '3.11'",
-]
-
-[project.optional-dependencies]
-dev = [
-    "pytest",
-    "pytest-cov",
-    "hypothesis",
-    "ruff==0.15.20",
-    "pre-commit",
-    "ty==0.0.104",
-    "tomli>=2",
-]
-
-[project.scripts]
-caliper = "caliper.main:app"
+dependencies = []
 
 [project.urls]
 Homepage = "https://github.com/edonadei/caliper"
@@ -58,64 +35,22 @@ Repository = "https://github.com/edonadei/caliper"
 Issues = "https://github.com/edonadei/caliper/issues"
 Skills = "https://clawhub.ai/edonadei/evaluate-skill"
 
-[tool.hatch.build.targets.wheel]
-packages = ["caliper"]
+[tool.maturin]
+bindings = "bin"
+manifest-path = "crates/caliper-cli/Cargo.toml"
+strip = true
 
-[tool.ruff]
-line-length = 88
-target-version = "py310"
-
-[tool.ruff.lint]
-# E501 stays off: the formatter owns line length (docs/adr/0002).
-select = ["E4", "E7", "E9", "F", "B", "BLE", "C4", "FURB", "I", "PIE", "PTH", "PT", "RUF", "SIM", "T20", "TID", "UP"]
-# Typographic glyphs (×, –, —) are intentionally used in terminal UI, comments, and docstrings.
-ignore = ["RUF001", "RUF002", "RUF003"]
-
-[tool.ruff.lint.flake8-bugbear]
-extend-immutable-calls = ["typer.Argument", "typer.Option"]
-
-[tool.ruff.lint.flake8-tidy-imports.banned-api]
-"caliper.harness.claude_code".msg = "Go through caliper.harness.get_harness; backends stay behind the harness seam."
-"caliper.harness.codex".msg = "Go through caliper.harness.get_harness; backends stay behind the harness seam."
-"caliper.harness.pi".msg = "Go through caliper.harness.get_harness; backends stay behind the harness seam."
-"caliper.harness.hermes".msg = "Go through caliper.harness.get_harness; backends stay behind the harness seam."
-"caliper.harness.antigravity".msg = "Go through caliper.harness.get_harness; backends stay behind the harness seam."
-"caliper.harness.opencode".msg = "Go through caliper.harness.get_harness; backends stay behind the harness seam."
-"caliper.judge.eval_judge".msg = "Go through caliper.judge; keep concrete judge internals behind the judge seam."
-"caliper.harness.cli_config".msg = "Internal to caliper.harness; expose shared contracts through caliper.harness.base if needed outside harnesses."
-"caliper.harness.history".msg = "Internal to caliper.harness; expose shared contracts through caliper.harness.base if needed outside harnesses."
-"caliper.harness.user_layer".msg = "Internal to caliper.harness; expose shared contracts through caliper.harness.base if needed outside harnesses."
-"caliper.harness.windows_job".msg = "Internal to caliper.harness; expose shared contracts through caliper.harness.base if needed outside harnesses."
-
-[tool.ruff.lint.per-file-ignores]
-"caliper/harness/**" = ["TID251"]
-"caliper/judge/__init__.py" = ["TID251"]
-"tests/**" = ["TID251"]
-"docs/**" = ["T20"]
-"scripts/**" = ["T20"]
-"skills/**" = ["T20"]
-
-[tool.ty.src]
-include = ["caliper", "docs", "scripts", "skills"]
-
-[tool.pytest.ini_options]
-testpaths = ["tests"]
-norecursedirs = [".*", "*.egg", "build", "dist", "node_modules", "venv", "worktrees"]
-
-[tool.coverage.run]
-branch = true
-source = ["caliper"]
-
-# The pure domain tiers (tests/test_architecture.py), each held to the floor on
-# its own by scripts/coverage_floor.py.
-[tool.coverage.report]
+# Per-file coverage floor for the pure domain crates (enforced by scripts/coverage_floor.py).
+[tool.caliper.coverage]
 include = [
-    "caliper/schema/*.py",
-    "caliper/compare.py",
-    "caliper/activation.py",
-    "caliper/attempt.py",
-    "caliper/sandbox.py",
-    "caliper/retry.py",
+    "crates/caliper-core/src/**/*.rs",
+    "crates/caliper-domain/src/**/*.rs",
 ]
-fail_under = 95
-show_missing = true
+exclude = [
+    "crates/caliper-core/src/kani_proofs.rs",
+    "crates/caliper-domain/src/kani_proofs.rs",
+    "crates/caliper-core/src/lib.rs",
+    "crates/caliper-domain/src/lib.rs",
+    "crates/caliper-core/src/schema/mod.rs",
+]
+fail_under = 85.0

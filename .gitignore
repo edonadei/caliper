@@ -13,3 +13,6 @@ venv/
 skills/*/evals/results/
 .hypothesis/
 .coverage
+target/
+*.profraw
+*.profdata

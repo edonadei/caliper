@@ -1,8 +1,8 @@
 # Caliper — agent instructions
 
-> Contributor setup, formatting, and linting details live in
-> **`.github/CONTRIBUTING.md`** — GitHub's conventional location, not the repo
-> root. Read it there.
+> Contributor setup, formatting, linting, coverage, and formal verification
+> details live in **`.github/CONTRIBUTING.md`** — GitHub's conventional
+> location, not the repo root. Read it there.
 
 ## Updating docs after API changes
 
@@ -24,24 +24,40 @@ When any of the following change, update every location below that covers it bef
 7. `skills/hillclimb-skill/` — the commands its `REFERENCE.md` and `SKILL.md`
    run, and the results and `compare` JSON that `climb.py` reads
 8. `docs/feature-map.md` — a row per command, flag and backend, naming the
-   test that proves it
+   Rust test that proves it
 
-`tests/test_doc_sync.py` locks CLI subcommands, `caliper run` flags (and that
-skill docs pass only real flags to any command), the feature map's rows and
-the tests they name, exit codes,
-registered backends, `.eval.yaml` keys, `Outcome` values, and `RunResults`
-schema fields across those files; keep the surrounding prose and judging rules
-aligned when behavior changes. Run
-`pytest tests/test_doc_sync.py tests/test_architecture.py` after any such change:
-doc sync, version pins, and module boundaries are checked there.
+`crates/caliper-cli/tests/architecture_and_doc_sync.rs` locks CLI subcommands,
+`caliper run` flags (and that skill docs pass only real flags to any command),
+the feature map's rows and the tests they name, exit codes, registered backends,
+`.eval.yaml` keys, `Outcome` values, `RunResults` schema fields, toolchain pin,
+and the 5-crate Cargo dependency DAG (ADR 0044); keep surrounding prose and
+judging rules aligned when behavior changes. Run:
 
-## Formatting
+```bash
+cargo test -p caliper-cli --test architecture_and_doc_sync --test comment_policy --test state_machines
+```
 
-`ruff` is the single formatting and linting authority for this repo, pinned to
-`ruff==0.15.20`. `ty` is the static type checker, pinned to `ty==0.0.104`. Run
-`ruff format .`, `ruff check .`, and `ty check` before finishing. Leave lines
-outside your change as they are: the formatter is the only style authority, and
-manual reflow inflates diffs.
+## Formatting, linting, and verification
+
+The pinned Rust toolchain in `rust-toolchain.toml` (**`1.100.1`**) provides the
+single formatting and linting authority (`rustfmt` + `clippy`). Run:
+
+```bash
+cargo fmt --all
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+Leave lines outside your change as they are: `rustfmt` is the only style
+authority, and manual reflow inflates diffs. When changing `caliper-core` or
+`caliper-domain`, also re-verify the Kani formal proofs (`cargo kani -p
+caliper-core --output-format=terse -j` and `cargo kani -p caliper-domain
+--output-format=terse -j`) and the per-module coverage floor (`python3
+scripts/coverage_floor.py --run`).
+
+For the small helper Python scripts (`skills/hillclimb-skill/climb.py`,
+`scripts/*.py`, `docs/render_readme_hero.py`, `tests/fixtures/`), `ruff` stays
+pinned at `ruff==0.15.20`.
 
 ## Decision docs
 
@@ -58,11 +74,12 @@ Both ship with the repo, so **link them freely** from code comments,
 docstrings, and docs — e.g. `see docs/CONTEXT.md → Regression` or
 `docs/adr/0001-attempt-outcome-taxonomy.md`.
 
-## Comments
+## Comments and lint suppressions
 
-A comment in `caliper/` says what the code cannot: why, a quirk and its
+A comment in `crates/*/src/` says what the code cannot: why, a quirk and its
 reproducer test, or a link to the record holding the reasoning. Aim for three
-lines; five is the ceiling, for docstrings too. A `TODO` cites its issue (`# TODO(#123): ...`), and a `# noqa` names
-its rule and why it does not apply. `tests/test_comment_policy.py` checks the
-ceiling, the `TODO`s and the `noqa`s, allowing the longer blocks that predate it,
-and fails on any `# type: ignore` or `# ty: ignore`.
+lines; five is the ceiling, for doc comments (`///` / `//!`) too. A `TODO` cites
+its issue (`// TODO(#123): ...`), every `#[allow(...)]` or `#[expect(...)]`
+includes `reason = "..."`, silencing `warnings` is forbidden, and
+`caliper-core`/`caliper-domain` carry `#![forbid(unsafe_code)]`.
+`crates/caliper-cli/tests/comment_policy.rs` enforces all of these.

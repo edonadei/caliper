@@ -1,8 +1,8 @@
 """Print a PR's terminal views as Markdown for the job summary, before and after.
 
 Images load from the two commits' raw files, which the README freshness test
-keeps equal to what the scripts render. Usage:
-``python scripts/view_summary.py <base-repo> <base-sha> <head-repo> <head-sha>``.
+keeps equal to what the renderers emit. Usage:
+``python3 scripts/view_summary.py <base-repo> <base-sha> <head-repo> <head-sha>``.
 It reruns itself as ``view_summary.py --views <tree>`` to list a commit's views.
 """
 
@@ -20,28 +20,64 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 ASSETS = "docs/assets"
 RAW = "https://raw.githubusercontent.com"
-RENDERERS = ("docs/render_readme_samples.py", "docs/render_readme_hero.py")
-# Rich's class prefix hashes its own version; tests/test_readme_renders.py
-# ignores it the same way.
+HERO_SCRIPT = "docs/render_readme_hero.py"
+LEGACY_SAMPLE_SCRIPT = "docs/render_readme_samples.py"
+RUST_SAMPLE_EXAMPLE = "crates/caliper-cli/examples/render_readme_samples.rs"
 _RICH_HASH_RE = re.compile(r"\bterminal-\d+-")
 
 
-def views(root: Path = ROOT) -> list[str]:
-    """The SVGs the README scripts under ``root`` render into ``docs/assets``."""
-    names: set[str] = set()
-    for rel_path in RENDERERS:
-        path = root / rel_path
-        if not path.exists():
-            continue
-        spec = importlib.util.spec_from_file_location(path.stem, path)
-        assert spec is not None
-        assert spec.loader is not None
+def _hero_views(root: Path) -> set[str]:
+    path = root / HERO_SCRIPT
+    if not path.exists():
+        return set()
+    spec = importlib.util.spec_from_file_location(path.stem, path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return set(module.render_all()) if hasattr(module, "render_all") else set()
+
+
+def _sample_views(root: Path) -> set[str]:
+    if (root / RUST_SAMPLE_EXAMPLE).exists():
+        out = subprocess.run(
+            [
+                "cargo",
+                "run",
+                "--quiet",
+                "--example",
+                "render_readme_samples",
+                "--",
+                "--list",
+            ],
+            cwd=root,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+        return set(json.loads(out))
+    legacy = root / LEGACY_SAMPLE_SCRIPT
+    if legacy.exists():
+        spec = importlib.util.spec_from_file_location(legacy.stem, legacy)
+        assert spec is not None and spec.loader is not None
         module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        # Scripts older than #352 write their files rather than return them.
-        if hasattr(module, "render_all"):
-            names |= set(module.render_all())
-    return sorted(names)
+        try:
+            spec.loader.exec_module(module)
+        except ImportError:
+            # Older Python base commit inspected from a Rust-only environment:
+            # fall back to committed SVGs under docs/assets/.
+            assets_dir = root / ASSETS
+            return {
+                p.name
+                for p in assets_dir.glob("*.svg")
+                if not p.name.startswith("icon-")
+            }
+        return set(module.render_all()) if hasattr(module, "render_all") else set()
+    return set()
+
+
+def views(root: Path = ROOT) -> list[str]:
+    """The SVGs the README renderers under ``root`` produce into ``docs/assets``."""
+    return sorted(_hero_views(root) | _sample_views(root))
 
 
 def state(before: str | None, after: str | None) -> str:
@@ -100,7 +136,7 @@ def _show(root: Path, commit: str, name: str) -> str | None:
 
 
 def _views_at(root: Path, commit: str) -> set[str]:
-    """The views ``commit``'s own scripts rendered, run against its own caliper."""
+    """The views ``commit``'s own renderers produce."""
     with tempfile.TemporaryDirectory() as tree:
         _git(root, "worktree", "add", "-q", "--detach", tree, commit)
         try:
@@ -122,9 +158,7 @@ def main(argv: list[str], root: Path = ROOT) -> int:
         print(json.dumps(views(Path(argv[1]))))
         return 0
     base_repo, base_sha, head_repo, head_sha = argv
-    # "Before" is where the PR branched off, as the PR's own diff shows it.
     fork_point = _git(root, "merge-base", base_sha, head_sha)
-    # Each side's own scripts: CI checks out the merge commit, not the head.
     names = _views_at(root, fork_point) | _views_at(root, head_sha)
     states = {
         name: state(_show(root, fork_point, name), _show(root, head_sha, name))

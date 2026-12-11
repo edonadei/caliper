@@ -5,13 +5,14 @@ name: views
 on:
   pull_request:
     paths:
-      - caliper/reporter.py
-      - caliper/compare.py
-      - caliper/schema/results.py
-      - docs/render_readme_*.py
+      - crates/caliper-cli/src/reporter.rs
+      - crates/caliper-cli/src/svg.rs
+      - crates/caliper-cli/examples/render_readme_samples.rs
+      - crates/caliper-domain/src/compare.rs
+      - crates/caliper-core/src/schema/results.rs
+      - docs/render_readme_hero.py
       - docs/assets/**
-      # A Rich upgrade can move a view as well.
-      - pyproject.toml
+      - Cargo.toml
       - scripts/view_summary.py
       - .github/workflows/views.yml
 
@@ -26,13 +27,10 @@ jobs:
         with:
           # The "before" images come from where the PR branched off.
           fetch-depth: 0
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - name: Install dependencies
-        run: pip install -e ".[dev]"
+      - uses: dtolnay/rust-toolchain@master
+      - uses: Swatinem/rust-cache@v2
       - name: Check the committed views are the real renders
-        run: pytest -q tests/test_readme_renders.py
+        run: cargo test -p caliper-cli --test readme_renders
       - name: Show the views in the job summary
         env:
           BASE_REPO: ${{ github.repository }}
@@ -41,5 +39,5 @@ jobs:
           HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: >
-          python scripts/view_summary.py "$BASE_REPO" "$BASE_SHA" "$HEAD_REPO" "$HEAD_SHA"
+          python3 scripts/view_summary.py "$BASE_REPO" "$BASE_SHA" "$HEAD_REPO" "$HEAD_SHA"
           >> "$GITHUB_STEP_SUMMARY"
