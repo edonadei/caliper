@@ -331,14 +331,25 @@ jobs:
             exit 0
           fi
           npm --version
+          chmod 755 npm-dist/platforms/*/bin/caliper npm-dist/root/bin/caliper.js
           python3 - <<'PY'
           import json
+          import os
           import subprocess
           from pathlib import Path
 
           root = Path("npm-dist")
           manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
           version = manifest["version"]
+
+          # Guard against actions/download-artifact stripping Unix executable bits.
+          launcher = root / "root" / "bin" / "caliper.js"
+          assert os.access(launcher, os.X_OK), f"{launcher} is not executable"
+          for entry in manifest["packages"]:
+              if entry["role"] == "platform":
+                  unix_bin = root / entry["dir"] / "bin" / "caliper"
+                  if unix_bin.exists():
+                      assert os.access(unix_bin, os.X_OK), f"{unix_bin} is not executable"
 
           for entry in manifest["packages"]:
               name = entry["name"]
