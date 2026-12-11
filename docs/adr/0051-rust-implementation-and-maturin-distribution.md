@@ -30,6 +30,12 @@ Every backend (`claude-code`, `codex`, `hermes`, `pi`, `opencode`,
 checked by Kani bounded model-checking proofs (`docs/formal-verification.md`)
 and a per-file LLVM coverage floor (`scripts/coverage_floor.py`).
 
+> **Extended by [ADR 0052](0052-multi-channel-binary-distribution-from-maturin-wheels.md):**
+> the binaries built inside those `maturin` wheels are now also repackaged into
+> GitHub Release archives (`install.sh`/`install.ps1`), a Homebrew tap Formula
+> (`edonadei/tap/caliper`), and npm `optionalDependencies` packages
+> (`caliper-eval`).
+
 ## Distribution
 
 We package the compiled `caliper` binary as prebuilt wheels on PyPI via

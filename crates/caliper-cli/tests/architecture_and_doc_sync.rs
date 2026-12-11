@@ -1389,3 +1389,21 @@ fn workspace_and_pyproject_versions_stay_in_sync() {
         "Cargo.toml [workspace.package].version ({cargo_ver}) and pyproject.toml [project].version ({py_ver}) must match"
     );
 }
+
+#[test]
+fn release_packager_script_tests_pass() {
+    let root = repo_root();
+    let py =
+        caliper_runtime::find_python().expect("Python 3 must be available in test environment");
+    let out = Command::new(&py)
+        .args(["-m", "unittest", "scripts/test_package_release.py"])
+        .current_dir(&root)
+        .output()
+        .expect("failed to execute release packager unittest suite");
+    assert!(
+        out.status.success(),
+        "scripts/test_package_release.py failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

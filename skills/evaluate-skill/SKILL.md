@@ -10,10 +10,13 @@ Operate Caliper: run a skill's eval, read what the results say, and trace each f
 
 ## Prerequisites
 
-The `caliper` CLI must be on `PATH`. This skill can be copied into an agent without the Caliper repo, so install it if missing:
+The `caliper` CLI must be on `PATH`. This skill can be copied into an agent without the Caliper repo, so check `command -v caliper` first and install if missing (pick the first manager available):
 
 ```bash
-uv tool install caliper-eval   # or: pipx install caliper-eval
+brew install edonadei/tap/caliper                                                         # macOS / Linux Homebrew
+curl -fsSL https://github.com/edonadei/caliper/releases/latest/download/install.sh | sh   # macOS / Linux standalone
+npm install -g caliper-eval                                                               # Node / Windows
+uv tool install caliper-eval                                                              # or: pipx install caliper-eval
 ```
 
 `caliper <command> --help` is the authority on flags. [REFERENCE.md](REFERENCE.md) covers the full spec format, engines, and what the results mean.
