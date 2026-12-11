@@ -215,6 +215,18 @@ def write_release_archive(data: bytes, spec: TargetSpec, out_dir: Path) -> Path:
     return archive_path
 
 
+def pack_binary(binary_path: Path, triple: str, out_dir: Path) -> Path:
+    if triple not in TARGETS_BY_TRIPLE:
+        raise SystemExit(
+            f"Unknown target triple {triple!r}; expected one of {sorted(TARGETS_BY_TRIPLE)}"
+        )
+    spec = TARGETS_BY_TRIPLE[triple]
+    data = binary_path.read_bytes()
+    if not data:
+        raise SystemExit(f"Binary {binary_path} is empty")
+    return write_release_archive(data, spec, out_dir)
+
+
 def extract_wheel(
     wheel_dir: Path,
     triple: str,
@@ -557,6 +569,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_extract.add_argument("--out-dir", type=Path, required=True)
     p_extract.add_argument("--bin-out", type=Path, default=None)
 
+    p_pack = sub.add_parser(
+        "pack-binary", help="Package a standalone binary into a release archive"
+    )
+    p_pack.add_argument("--binary", type=Path, required=True)
+    p_pack.add_argument("--target", required=True)
+    p_pack.add_argument("--out-dir", type=Path, required=True)
+
     p_sums = sub.add_parser("checksums", help="Generate SHA256SUMS.txt")
     p_sums.add_argument("--assets-dir", type=Path, required=True)
     p_sums.add_argument("--out", type=Path, required=True)
@@ -585,6 +604,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.command == "extract-wheel":
         archive = extract_wheel(args.wheel_dir, args.target, args.out_dir, args.bin_out)
+        print(archive)
+        return 0
+    if args.command == "pack-binary":
+        archive = pack_binary(args.binary, args.target, args.out_dir)
         print(archive)
         return 0
     if args.command == "checksums":

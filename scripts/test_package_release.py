@@ -187,6 +187,25 @@ class PackageReleaseTests(unittest.TestCase):
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertEqual(res.stdout.strip(), "caliper-smoke:--version")
 
+    def test_pack_binary_repacks_archive_and_updates_sha256(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            bin_path = tmp / "caliper"
+            payload = b"SIGNED-MACHO-BINARY\n"
+            bin_path.write_bytes(payload)
+            out_dir = tmp / "out"
+            archive = pr.pack_binary(bin_path, "x86_64-apple-darwin", out_dir)
+            self.assertEqual(
+                pr.read_binary_from_archive(
+                    archive, pr.TARGETS_BY_TRIPLE["x86_64-apple-darwin"]
+                ),
+                payload,
+            )
+            sha_file = out_dir / "caliper-x86_64-apple-darwin.tar.gz.sha256"
+            self.assertTrue(
+                sha_file.read_text(encoding="utf-8").startswith(pr.sha256_file(archive))
+            )
+
     def test_install_sh_passes_posix_syntax_check(self) -> None:
         if platform.system().lower() == "windows":
             self.skipTest("POSIX sh syntax check is Unix-only")

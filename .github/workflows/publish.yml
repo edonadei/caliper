@@ -103,6 +103,13 @@ jobs:
             --out-dir release-assets \
             --bin-out extracted/caliper
           lipo -archs extracted/caliper | grep -qx "${{ matrix.arch }}"
+          if ! codesign -v extracted/caliper 2>/dev/null; then
+            codesign -s - --force extracted/caliper
+            python3 scripts/package_release.py pack-binary \
+              --binary extracted/caliper \
+              --target "${{ matrix.target }}" \
+              --out-dir release-assets
+          fi
           codesign -v extracted/caliper
           if otool -L extracted/caliper | grep -E '/opt/homebrew|/usr/local'; then
             echo "Unexpected non-system dylib dependency in macOS binary"
