@@ -589,3 +589,107 @@ elif mode == "judge_ok":
         ]
     );
 }
+
+#[test]
+fn hermes_leading_dash_prompts_use_oneshot_equals_for_attempts_and_judge() {
+    let _lock = global_lock();
+    // Parse with real Python argparse so `-z --version` would fail just like real Hermes.
+    let script = r#"
+import argparse, json, sys
+if sys.argv[1:] == ["--version"]:
+    print("Hermes Agent v0.21.4")
+    sys.exit(0)
+if sys.argv[1:3] == ["sessions", "export"]:
+    rec = json.loads(RECORD_FILE.read_text()) if RECORD_FILE.exists() else {}
+    print(json.dumps({
+        "source": "oneshot",
+        "model": "openai-codex/gpt-5",
+        "messages": [
+            {"role": "user", "content": rec.get("prompt", "")},
+            {"role": "assistant", "content": "ECHO:" + rec.get("prompt", "")}
+        ]
+    }))
+    sys.exit(0)
+p = argparse.ArgumentParser()
+p.add_argument("-z", "--oneshot", required=True)
+p.add_argument("--model")
+p.add_argument("--reasoning")
+p.add_argument("--yolo", action="store_true")
+p.add_argument("--ignore-rules", action="store_true")
+ns = p.parse_args()
+RECORD_FILE.write_text(json.dumps({"argv": sys.argv[1:], "prompt": ns.oneshot}))
+print("JUDGE:" + ns.oneshot)
+"#;
+    let env = FakeHermesEnv::new(script);
+    let harness = get_harness("hermes", None, None).unwrap();
+
+    for prompt in ["--version", "- item 1\n- item 2", "--model=bogus"] {
+        let mut ctx = env.ctx();
+        ctx.prompt = prompt.to_string();
+        let res = harness.run(&ctx).unwrap();
+        assert_eq!(res.exit_code, 0, "attempt failed for prompt {prompt:?}");
+        assert_eq!(res.final_output, format!("ECHO:{prompt}"));
+        let rec = env.recorded();
+        assert_eq!(rec["prompt"].as_str(), Some(prompt));
+        assert_eq!(
+            rec["argv"].as_array().unwrap()[0].as_str(),
+            Some(format!("--oneshot={prompt}").as_str())
+        );
+
+        let jres = harness.run_prompt(prompt, &env.workdir, 10).unwrap();
+        assert_eq!(jres.error, None, "judge failed for prompt {prompt:?}");
+        assert_eq!(jres.text, format!("JUDGE:{prompt}"));
+        let jrec = env.recorded();
+        assert_eq!(jrec["prompt"].as_str(), Some(prompt));
+        assert_eq!(
+            jrec["argv"].as_array().unwrap()[0].as_str(),
+            Some(format!("--oneshot={prompt}").as_str())
+        );
+    }
+}
+
+#[test]
+fn hermes_unsupported_codex_model_reports_configuration_not_login_required() {
+    let _lock = global_lock();
+    let script = r#"
+import sys
+if sys.argv[1:] == ["--version"]:
+    print("Hermes Agent v0.21.4")
+    sys.exit(0)
+if sys.argv[1:3] == ["sessions", "export"]:
+    sys.exit(0)
+sys.stderr.write(
+    "ChatGPT or Codex Subscription rejected the request and retrying won't help. "
+    "Pick another model with /model, or check the details in `~/.hermes/logs/agent.log`.\n\n"
+    "Provider said: HTTP 400: The 'bogus-nonexistent-999' model is not supported "
+    "when using Codex with a ChatGPT account.\n"
+)
+sys.exit(2)
+"#;
+    let env = FakeHermesEnv::new(script);
+    let harness = get_harness("hermes", Some("openai-codex/bogus-nonexistent-999"), None).unwrap();
+
+    let err = harness.run(&env.ctx()).unwrap_err();
+    match err {
+        HarnessError::Configuration(msg) => {
+            assert!(
+                msg.contains("hermes could not run the requested model"),
+                "{msg}"
+            );
+            assert!(msg.contains("bogus-nonexistent-999"), "{msg}");
+        }
+        other => panic!("expected Configuration (not LoginRequired), got {other:?}"),
+    }
+
+    let jerr = harness
+        .run_prompt("Grade this", &env.workdir, 10)
+        .unwrap_err();
+    match jerr {
+        HarnessError::Configuration(msg) => {
+            assert!(msg.contains("The hermes judge cannot run"), "{msg}");
+            assert!(msg.contains("--judge-model hermes:"), "{msg}");
+            assert!(msg.contains("bogus-nonexistent-999"), "{msg}");
+        }
+        other => panic!("expected judge Configuration (not LoginRequired), got {other:?}"),
+    }
+}

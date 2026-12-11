@@ -529,7 +529,7 @@ impl CliHarnessHooks for HermesHooks {
 
     fn model_error(&self) -> Option<(&str, &str, &str)> {
         Some((
-            r"(?s)\A(?=.*model)(?=.*(?:404|not found|does not exist|unknown model|invalid model)).{1,500}",
+            r"(?s)\A(?=.*model)(?=.*(?:404|not found|does not exist|unknown model|invalid model|not supported|not available|unsupported)).{1,500}",
             "hermes could not run the requested model.",
             "Check `--model hermes:<provider>/<model>` (`hermes -z 'Reply OK' --model <model>`), \
              then rerun caliper.",
@@ -633,8 +633,14 @@ impl CliHarnessHooks for HermesHooks {
         if self.effort.as_deref().is_some_and(|s| !s.is_empty()) {
             flags.push_str(r#" --reasoning "$CALIPER_EFFORT""#);
         }
+        // Attach `--oneshot=` for leading-dash prompts so argparse does not read them as flags.
+        let oneshot = if ctx.prompt.starts_with('-') {
+            r#""--oneshot=$CALIPER_PROMPT""#
+        } else {
+            r#"-z "$CALIPER_PROMPT""#
+        };
         let script = format!(
-            "\"$CALIPER_HERMES\" -z \"$CALIPER_PROMPT\"{flags} --yolo --ignore-rules 1>&2\n\
+            "\"$CALIPER_HERMES\" {oneshot}{flags} --yolo --ignore-rules 1>&2\n\
              rc=$?\n\"$CALIPER_HERMES\" sessions export - 2>/dev/null\nexit $rc\n"
         );
         let shell = if cfg!(windows) { "sh" } else { "/bin/sh" };
@@ -713,7 +719,12 @@ impl CliHarnessHooks for HermesHooks {
         model: Option<&str>,
     ) -> Result<PromptCall, HarnessError> {
         let cli = resolve_cli(self, true)?;
-        let mut cmd = vec![cli, "-z".to_string(), prompt.to_string()];
+        // Attach `--oneshot=` for leading-dash prompts so argparse does not read them as flags.
+        let mut cmd = if prompt.starts_with('-') {
+            vec![cli, format!("--oneshot={prompt}")]
+        } else {
+            vec![cli, "-z".to_string(), prompt.to_string()]
+        };
         cmd.extend(default_model_flags(
             model,
             self.effort.as_deref(),
