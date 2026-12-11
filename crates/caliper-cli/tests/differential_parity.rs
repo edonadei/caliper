@@ -110,6 +110,10 @@ fn run_bin(bin: &Path, args: &[&str], cwd: Option<&Path>, env_extra: &[(&str, &s
         if *k == "HOME" {
             cmd.env("USERPROFILE", v);
         }
+        #[cfg(windows)]
+        if *k == "XDG_CONFIG_HOME" {
+            cmd.env("APPDATA", v);
+        }
     }
     cmd.output()
         .unwrap_or_else(|e| panic!("failed to run {}: {e}", bin.display()))
@@ -2390,6 +2394,7 @@ fn diff_telemetry_status_enable_disable() {
         cmd.args(args);
         cmd.env("NO_COLOR", "1");
         cmd.env("XDG_CONFIG_HOME", xdg);
+        cmd.env("APPDATA", xdg);
         cmd.env_remove("CALIPER_TELEMETRY_DISABLED");
         cmd.env_remove("DO_NOT_TRACK");
         cmd.env_remove("CI");

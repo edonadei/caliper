@@ -74,4 +74,4 @@ jobs:
       - name: Verify Node is available for startup regression coverage
         run: node --version
       - name: Test workspace
-        run: cargo test --workspace
+        run: cargo test --workspace --no-fail-fast

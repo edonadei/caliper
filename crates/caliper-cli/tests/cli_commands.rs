@@ -1058,6 +1058,7 @@ fn binary_first_product_command_prints_notice_once_and_telemetry_cmd_never_does(
     let base_cmd = || {
         let mut cmd = Command::cargo_bin("caliper").unwrap();
         cmd.env("XDG_CONFIG_HOME", cfg.path());
+        cmd.env("APPDATA", cfg.path());
         cmd.env_remove("CALIPER_TELEMETRY_DISABLED");
         cmd.env_remove("DO_NOT_TRACK");
         cmd.env_remove("CI");

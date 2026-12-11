@@ -12,6 +12,7 @@ use caliper_runtime::skills::{
 use caliper_runtime::skillsnapshot::snapshot_skill;
 use indexmap::IndexMap;
 use tempfile::TempDir;
+#[cfg(unix)]
 use walkdir::WalkDir;
 
 fn write_skill(dir: &Path, name: &str, body: Option<&str>) -> PathBuf {

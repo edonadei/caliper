@@ -59,6 +59,7 @@ impl FakeCodexEnv {
         let mut env = EnvGuard::new();
         env.set("HOME", &real_home.to_string_lossy());
         env.set("XDG_CONFIG_HOME", &xdg_config.to_string_lossy());
+        env.set("APPDATA", &xdg_config.to_string_lossy());
         env.set("CODEX_CLI_PATH", &cli_path.to_string_lossy());
         env.remove("CODEX_HOME");
 
