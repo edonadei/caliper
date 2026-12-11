@@ -17,7 +17,7 @@ edit the marked lines.
 ## Run one
 
 ```bash
-pipx install caliper-eval
+pipx install caliper-eval   # or: uv tool install caliper-eval
 cd examples/01-false-success
 caliper run false-success.eval.yaml --k 3
 ```

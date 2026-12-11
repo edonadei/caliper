@@ -17,7 +17,7 @@ use caliper_runtime::{cancel, RunStore, RunStoreError, SkillFetcher};
 use clap::{ArgAction, Args};
 
 use crate::commands::diagnosis::{render_diagnosis_to, CliError, CommandError, ExitCode};
-use crate::commands::engine::{check_judge_cli, resolve_engine, Engine};
+use crate::commands::engine::{check_assert_python, check_judge_cli, resolve_engine, Engine};
 use crate::reporter::{
     format_banner_with, format_results_with, ProgressReporter, RenderOptions, Style, StyledText,
     UNUSABLE_GLYPH,
@@ -161,6 +161,7 @@ pub type HarnessFactory = Box<dyn FnOnce(&Engine) -> Result<Box<dyn HarnessBacke
 pub type JudgeFactory = Box<dyn FnOnce(&Engine) -> Box<dyn Judge>>;
 pub type RunnerFn = Box<dyn FnOnce(RunInvocation<'_>) -> Result<RunResults, RunError>>;
 pub type JudgeMissingCheck = Box<dyn FnOnce(&Engine, &EvalSpec) -> Result<(), CommandError>>;
+pub type PythonMissingCheck = Box<dyn FnOnce(&EvalSpec) -> Result<(), CommandError>>;
 pub type SaveOverrideFn = Box<dyn Fn(&RunStore, &RunResults) -> Result<PathBuf, RunStoreError>>;
 pub type LoginExecFn = Box<dyn Fn(&[String]) -> io::Result<i32>>;
 pub type ReexecFn = Box<dyn Fn(&[String]) -> ExitCode>;
@@ -176,6 +177,7 @@ pub struct RunServices {
     pub judge_factory: Option<JudgeFactory>,
     pub runner: Option<RunnerFn>,
     pub check_judge_cli: Option<JudgeMissingCheck>,
+    pub check_assert_python: Option<PythonMissingCheck>,
     pub save_override: Option<SaveOverrideFn>,
     pub login_exec: Option<LoginExecFn>,
     pub reexec: Option<ReexecFn>,
@@ -195,6 +197,7 @@ impl RunServices {
             judge_factory: None,
             runner: None,
             check_judge_cli: None,
+            check_assert_python: None,
             save_override: None,
             login_exec: None,
             reexec: None,
@@ -214,6 +217,7 @@ impl RunServices {
             judge_factory: None,
             runner: None,
             check_judge_cli: None,
+            check_assert_python: None,
             save_override: None,
             login_exec: None,
             reexec: None,
@@ -659,6 +663,7 @@ pub fn run_with(
     };
 
     let mut judge_check_fn = services.check_judge_cli.take();
+    let mut python_check_fn = services.check_assert_python.take();
     let before_err: Arc<Mutex<Option<CommandError>>> = Arc::new(Mutex::new(None));
 
     let (stopped, results): (Option<CliError>, Option<RunResults>) = {
@@ -668,10 +673,14 @@ pub fn run_with(
             Some(custom_runner) => {
                 let before_err_cb = Arc::clone(&before_err);
                 let mut before_fn = || -> Result<(), CommandError> {
-                    let res = match judge_check_fn.take() {
+                    let judge_res = match judge_check_fn.take() {
                         Some(check) => check(&engine, &spec),
                         None => check_judge_cli(&engine, &spec),
                     };
+                    let res = judge_res.and_then(|()| match python_check_fn.take() {
+                        Some(check) => check(&spec),
+                        None => check_assert_python(&spec),
+                    });
                     if let Err(ref err) = res {
                         *before_err_cb.lock().unwrap_or_else(|e| e.into_inner()) =
                             Some(err.clone());
@@ -713,10 +722,14 @@ pub fn run_with(
                     on_attempt_done: Some(Box::new(&on_attempt)),
                     on_task_done: Some(Box::new(&on_task)),
                     before_attempts: Some(Box::new(move || {
-                        let check_res = match judge_check_fn.take() {
+                        let judge_res = match judge_check_fn.take() {
                             Some(check) => check(engine_ref, spec_ref),
                             None => check_judge_cli(engine_ref, spec_ref),
                         };
+                        let check_res = judge_res.and_then(|()| match python_check_fn.take() {
+                            Some(check) => check(spec_ref),
+                            None => check_assert_python(spec_ref),
+                        });
                         if let Err(err) = check_res {
                             *before_err_cb.lock().unwrap_or_else(|e| e.into_inner()) = Some(err);
                             cancel::request();

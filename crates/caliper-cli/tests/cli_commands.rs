@@ -1741,6 +1741,42 @@ fn run_exit_codes_for_noise_probes_hooks_interrupted_save_fallback_and_judge_cli
     let t6 = String::from_utf8(out6).unwrap();
     assert!(t6.contains("No judge"));
     assert!(t6.contains("--judge-model pi"));
+
+    // 7. Missing Python 3 for an `assert:` spec inside before_attempts -> exit 2 + "No Python" panel!
+    let assert_spec = tmp.path().join("assert_only.eval.yaml");
+    fs::write(
+        &assert_spec,
+        "tasks:\n  - name: Check\n    prompt: Go\n    assert: assert True\n",
+    )
+    .unwrap();
+    let mut args7 = default_run_args(assert_spec);
+    args7.model = Some("codex".into());
+    let mut s7 = RunServices::for_test(RunStore::new(tmp.path()));
+    s7.harness_factory = Some(Box::new(|_| {
+        Ok(Box::new(StubHarness {
+            name: "codex",
+            supports_mcp: false,
+        }))
+    }));
+    s7.check_assert_python = Some(Box::new(|sp| {
+        caliper_cli::commands::engine::check_assert_python_with(sp, || {
+            Err("`python3` not found on PATH".into())
+        })
+    }));
+    s7.runner = Some(Box::new(|inv| {
+        let _ = (inv.before_attempts)();
+        Err(RunError::InvalidInput(
+            "should be superseded by before_err".into(),
+        ))
+    }));
+    let mut out7 = Vec::new();
+    assert_eq!(
+        run_with(&args7, s7, &mut Cursor::new(vec![]), &mut out7),
+        ExitCode::CannotRun
+    );
+    let t7 = String::from_utf8(out7).unwrap();
+    assert!(t7.contains("No Python"), "got:\n{t7}");
+    assert!(t7.contains("Python 3"), "got:\n{t7}");
 }
 
 #[test]

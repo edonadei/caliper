@@ -1359,3 +1359,33 @@ fn toolchain_pin_stays_in_lockstep_across_docs() {
         );
     }
 }
+
+#[test]
+fn workspace_and_pyproject_versions_stay_in_sync() {
+    let extract_version = |rel: &str, section: &str| -> String {
+        let mut in_section = false;
+        for raw in read_repo_file(rel).lines() {
+            let line = raw.trim();
+            if line.starts_with('[') && line.ends_with(']') {
+                in_section = line == section;
+                continue;
+            }
+            if in_section {
+                if let Some(rest) = line.strip_prefix("version") {
+                    if let Some((_, val)) = rest.split_once('=') {
+                        return val.trim().trim_matches('"').to_string();
+                    }
+                }
+            }
+        }
+        panic!("{rel} must define `version = \"...\"` under {section}");
+    };
+
+    let cargo_ver = extract_version("Cargo.toml", "[workspace.package]");
+    let py_ver = extract_version("pyproject.toml", "[project]");
+
+    assert_eq!(
+        cargo_ver, py_ver,
+        "Cargo.toml [workspace.package].version ({cargo_ver}) and pyproject.toml [project].version ({py_ver}) must match"
+    );
+}

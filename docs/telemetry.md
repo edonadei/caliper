@@ -105,7 +105,7 @@ Opt-outs, CI exclusion and best-effort delivery also mean command counts are inc
 ## Maintainer setup in PostHog
 
 The release is configured with Caliper's public ingestion token and US Cloud
-host in `caliper/telemetry.py`. A public project token only permits ingestion;
+host in `crates/caliper-cli/src/telemetry.rs`. A public project token only permits ingestion;
 it cannot query analytics. Never replace it with a private or personal API key.
 
 Before collecting production metrics:

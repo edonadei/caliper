@@ -441,9 +441,12 @@ tasks:
 
 When both `expect` and `assert` are present, both must pass.
 
-An `assert:` script, like a script the judge writes, runs under the Python
-running Caliper, with your environment minus `PYTHONOPTIMIZE`. That variable
-strips `assert` statements, so leaving it set would pass every check unrun.
+An `assert:` script, like a script the judge writes, runs under Python 3 on
+your `PATH` (`python3` on macOS/Linux, `python` on Windows), with your
+environment minus `PYTHONOPTIMIZE`. That variable strips `assert` statements,
+so leaving it set would pass every check unrun. If a spec uses `assert:` and
+no working Python 3 interpreter is found (including OS install stubs), Caliper
+stops before running any attempts (exit `2`) rather than scoring the skill.
 
 ## Attempt workdir
 

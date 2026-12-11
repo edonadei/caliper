@@ -10,6 +10,7 @@ use caliper_runtime::{AttemptWorkdir, StepCancelled, WorkdirError};
 use crate::base::HarnessError;
 
 pub(crate) const STEP_CANCELLED_PREFIX: &str = "__caliper_step_cancelled__:";
+pub(crate) const PYTHON_UNAVAILABLE_PREFIX: &str = "__caliper_python_unavailable__:";
 
 /// Evaluation judge seam depended on by `runner` (docs/adr/0003).
 pub trait Judge: Send + Sync {
@@ -65,6 +66,9 @@ impl AttemptWorkdirLike for WorkdirAdapter<'_> {
             Ok(step) => Ok(step),
             Err(WorkdirError::Cancelled(StepCancelled { phase })) => {
                 Err(format!("{STEP_CANCELLED_PREFIX}{phase}"))
+            }
+            Err(WorkdirError::PythonUnavailable(detail)) => {
+                Err(format!("{PYTHON_UNAVAILABLE_PREFIX}{detail}"))
             }
             Err(err) => Err(err.to_string()),
         }
