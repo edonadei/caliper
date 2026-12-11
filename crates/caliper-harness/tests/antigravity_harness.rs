@@ -81,6 +81,17 @@ fn read_calls(log_path: &Path) -> Vec<Value> {
 
 fn clean_agy_env(env: &mut EnvGuard, real_home: &Path, cli: Option<&Path>) {
     env.set("HOME", &real_home.to_string_lossy());
+    #[cfg(windows)]
+    {
+        env.set(
+            "APPDATA",
+            &real_home.join("AppData").join("Roaming").to_string_lossy(),
+        );
+        env.set(
+            "LOCALAPPDATA",
+            &real_home.join("AppData").join("Local").to_string_lossy(),
+        );
+    }
     match cli {
         Some(p) => env.set("AGY_CLI_PATH", &p.to_string_lossy()),
         None => env.remove("AGY_CLI_PATH"),
@@ -122,7 +133,12 @@ fn antigravity_stdin_json_skill_install_settings_keychains_and_env() {
     let settings = real_home.join(".gemini/antigravity-cli/settings.json");
     fs::create_dir_all(settings.parent().unwrap()).unwrap();
     fs::write(&settings, r#"{"modelProvider": "gemini"}"#).unwrap();
-    let adc = real_home.join(".config/gcloud/application_default_credentials.json");
+    let adc_rel = if cfg!(windows) {
+        "AppData/Roaming/gcloud/application_default_credentials.json"
+    } else {
+        ".config/gcloud/application_default_credentials.json"
+    };
+    let adc = real_home.join(adc_rel);
     fs::create_dir_all(adc.parent().unwrap()).unwrap();
     fs::write(&adc, r#"{"type": "authorized_user"}"#).unwrap();
     #[cfg(target_os = "macos")]
@@ -197,8 +213,7 @@ fn antigravity_stdin_json_skill_install_settings_keychains_and_env() {
         r#"{"modelProvider": "gemini"}"#
     );
     assert_eq!(
-        fs::read_to_string(iso_home.join(".config/gcloud/application_default_credentials.json"))
-            .unwrap(),
+        fs::read_to_string(iso_home.join(adc_rel)).unwrap(),
         r#"{"type": "authorized_user"}"#
     );
     #[cfg(target_os = "macos")]

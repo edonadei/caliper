@@ -104,6 +104,22 @@ pub(crate) fn lexical_abspath(path: &Path) -> PathBuf {
     out
 }
 
+/// Strip the Windows `\\?\` verbatim prefix added by `fs::canonicalize` so paths work with `git`.
+fn strip_windows_verbatim(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(raw) = path.to_str() {
+            if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+                return PathBuf::from(format!(r"\\{rest}"));
+            }
+            if let Some(rest) = raw.strip_prefix(r"\\?\") {
+                return PathBuf::from(rest);
+            }
+        }
+    }
+    path
+}
+
 /// Resolve symlinks and normalize `.`/`..` like Python `Path.resolve()`, even if the
 /// target or final components do not exist.
 pub(crate) fn resolve_path(path: &Path) -> PathBuf {
@@ -115,9 +131,9 @@ pub(crate) fn resolve_path(path: &Path) -> PathBuf {
             .join(path)
     };
     if let Ok(canon) = fs::canonicalize(&abs) {
-        return canon;
+        return strip_windows_verbatim(canon);
     }
-    resolve_components(&abs, 0)
+    strip_windows_verbatim(resolve_components(&abs, 0))
 }
 
 fn resolve_components(path: &Path, depth: usize) -> PathBuf {
@@ -131,7 +147,7 @@ fn resolve_components(path: &Path, depth: usize) -> PathBuf {
             Component::CurDir => {}
             Component::ParentDir => {
                 if let Ok(canon) = fs::canonicalize(&acc) {
-                    acc = canon;
+                    acc = strip_windows_verbatim(canon);
                 }
                 acc.pop();
             }
@@ -152,7 +168,7 @@ fn resolve_components(path: &Path, depth: usize) -> PathBuf {
                             return resolve_components(&combined, depth + 1);
                         }
                     } else if let Ok(canon) = fs::canonicalize(&acc) {
-                        acc = canon;
+                        acc = strip_windows_verbatim(canon);
                     }
                 }
             }

@@ -1502,6 +1502,7 @@ fn write_e2e_spec_workspace(dir: &Path, include_mcp: bool) -> PathBuf {
         String::new()
     };
 
+    let py = python_bin();
     let spec_path = dir.join("e2e.eval.yaml");
     let spec_yaml = format!(
         r#"skills:
@@ -1510,7 +1511,7 @@ fn write_e2e_spec_workspace(dir: &Path, include_mcp: bool) -> PathBuf {
 tasks:
   - name: Expect and assert
     setup: echo setup-ok > setup_marker.txt
-    cleanup: rm -f setup_marker.txt
+    cleanup: {py} -c "import pathlib; pathlib.Path('setup_marker.txt').unlink(missing_ok=True)"
     prompt: Use my-skill to produce the answer.
     expect: Output says All done.
     assert: |
@@ -1771,9 +1772,15 @@ for ev in events:
     {
         let tmp = TempDir::new().unwrap();
         let real_home = tmp.path().join("home");
-        fs::create_dir_all(real_home.join(".hermes")).unwrap();
-        fs::write(real_home.join(".hermes/auth.json"), "{}").unwrap();
-        fs::write(real_home.join(".hermes/config.yaml"), "model: test\n").unwrap();
+        let local_app_data = real_home.join("AppData").join("Local");
+        let real_hermes = if cfg!(windows) {
+            local_app_data.join("hermes")
+        } else {
+            real_home.join(".hermes")
+        };
+        fs::create_dir_all(&real_hermes).unwrap();
+        fs::write(real_hermes.join("auth.json"), "{}").unwrap();
+        fs::write(real_hermes.join("config.yaml"), "model: test\n").unwrap();
         let cli = write_script(
             &tmp.path().join("bin/fake-hermes"),
             r#"#!/usr/bin/env python3
@@ -1806,6 +1813,7 @@ print("All done.")
         let spec = write_e2e_spec_workspace(&work, true);
         let env = [
             ("HOME", real_home.to_str().unwrap()),
+            ("LOCALAPPDATA", local_app_data.to_str().unwrap()),
             ("HERMES_CLI_PATH", cli.to_str().unwrap()),
         ];
         let res = run_bin(
@@ -2572,12 +2580,13 @@ for ev in events:
 
     let echo = echo_server_fixture();
     let echo_str = serde_json::to_string(&echo.to_string_lossy()).unwrap();
+    let py = python_bin();
     let mixed_spec = format!(
         r#"skills:
   - ./skills/my-skill/SKILL.md
 mcp:
   echo:
-    command: {}
+    command: {py}
     args: [{echo_str}]
 sandbox:
   forbidden_files:
@@ -2586,7 +2595,7 @@ user_customizations: false
 tasks:
   - name: Graded pass
     setup: echo ok > marker.txt
-    cleanup: rm -f marker.txt
+    cleanup: {py} -c "import pathlib; pathlib.Path('marker.txt').unlink(missing_ok=True)"
     prompt: Do the work
     expect: Says All done
     assert: |
@@ -2600,30 +2609,31 @@ tasks:
   - name: Silence probe
     prompt: SILENCE now
     activates: []
-"#,
-        python_bin()
+"#
     );
-    let cleanup_fail_spec = r#"skills:
+    let cleanup_fail_spec = format!(
+        r#"skills:
   - ./skills/my-skill/SKILL.md
 user_customizations: false
 tasks:
   - name: Cleanup fails
-    cleanup: echo boom >&2; exit 7
+    cleanup: {py} -c "import sys; sys.stderr.write('boom\n'); sys.exit(7)"
     prompt: Do the work
     expect: Says All done
 "#
-    .to_string();
-    let setup_fail_spec = r#"skills:
+    );
+    let setup_fail_spec = format!(
+        r#"skills:
   - ./skills/my-skill/SKILL.md
 user_customizations: false
 tasks:
   - name: Setup fails
-    setup: echo setup-boom >&2; exit 5
+    setup: {py} -c "import sys; sys.stderr.write('setup-boom\n'); sys.exit(5)"
     cleanup: echo cleaned
     prompt: Do the work
     expect: Says All done
 "#
-    .to_string();
+    );
 
     for (case_name, spec_body, expected_exit) in [
         ("mixed_pass_cheat_probe", &mixed_spec, 0),
@@ -2711,7 +2721,7 @@ tasks:
     let ambig_spec = err_dir.join("ambig.eval.yaml");
     fs::write(
         &ambig_spec,
-        "skills:\n  - ./skills/shared/SKILL.md\nmcp:\n  shared:\n    command: python3\n    args: ['-c', 'pass']\nuser_customizations: false\ntasks:\n  - name: t\n    prompt: p\n    assert: assert True\n",
+        format!("skills:\n  - ./skills/shared/SKILL.md\nmcp:\n  shared:\n    command: {py}\n    args: ['-c', 'pass']\nuser_customizations: false\ntasks:\n  - name: t\n    prompt: p\n    assert: assert True\n"),
     )
     .unwrap();
     assert_both_exit(

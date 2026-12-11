@@ -34,6 +34,21 @@ pub(crate) fn expand_tilde(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
+fn strip_windows_verbatim(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(raw) = path.to_str() {
+            if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+                return PathBuf::from(format!(r"\\{rest}"));
+            }
+            if let Some(rest) = raw.strip_prefix(r"\\?\") {
+                return PathBuf::from(rest);
+            }
+        }
+    }
+    path
+}
+
 /// Resolve symlinks and `.`/`..` like Python `Path.resolve()`, even when trailing parts don't exist.
 pub(crate) fn resolve_path(path: &Path) -> PathBuf {
     let abs = if path.is_absolute() {
@@ -44,9 +59,9 @@ pub(crate) fn resolve_path(path: &Path) -> PathBuf {
             .join(path)
     };
     if let Ok(canon) = fs::canonicalize(&abs) {
-        return canon;
+        return strip_windows_verbatim(canon);
     }
-    resolve_components(&abs, 0)
+    strip_windows_verbatim(resolve_components(&abs, 0))
 }
 
 fn resolve_components(path: &Path, depth: usize) -> PathBuf {
@@ -60,7 +75,7 @@ fn resolve_components(path: &Path, depth: usize) -> PathBuf {
             Component::CurDir => {}
             Component::ParentDir => {
                 if let Ok(canon) = fs::canonicalize(&acc) {
-                    acc = canon;
+                    acc = strip_windows_verbatim(canon);
                 }
                 acc.pop();
             }
@@ -81,7 +96,7 @@ fn resolve_components(path: &Path, depth: usize) -> PathBuf {
                             return resolve_components(&combined, depth + 1);
                         }
                     } else if let Ok(canon) = fs::canonicalize(&acc) {
-                        acc = canon;
+                        acc = strip_windows_verbatim(canon);
                     }
                 }
             }

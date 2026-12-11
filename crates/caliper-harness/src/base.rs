@@ -1067,7 +1067,7 @@ pub fn probe_cli_version<H: CliHarnessHooks + ?Sized>(harness: &H, prompt: bool)
     let cli = spawned_cli(harness, prompt)?;
     let env = harness.spawn_path(prompt).map(|path| {
         let mut map: BTreeMap<String, String> = std::env::vars().collect();
-        map.insert("PATH".to_string(), path);
+        set_env_path(&mut map, path);
         map
     });
     let cmd = vec![cli, "--version".to_string()];
@@ -1798,6 +1798,41 @@ fn exit_code_of(status: ExitStatus) -> i32 {
     -1
 }
 
+#[cfg(windows)]
+fn get_env_path(env: &BTreeMap<String, String>) -> Option<&str> {
+    env.iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
+        .map(|(_, v)| v.as_str())
+}
+
+pub(crate) fn set_env_path(env: &mut BTreeMap<String, String>, path: String) {
+    if cfg!(windows) {
+        let keys: Vec<String> = env
+            .keys()
+            .filter(|k| k.eq_ignore_ascii_case("PATH"))
+            .cloned()
+            .collect();
+        for k in keys {
+            env.remove(&k);
+        }
+    }
+    env.insert("PATH".to_string(), path);
+}
+
+fn resolve_spawn_program(program: &str, env: &BTreeMap<String, String>, cwd: &Path) -> PathBuf {
+    #[cfg(windows)]
+    if !program.contains('/') && !program.contains('\\') {
+        if let Some(path) = get_env_path(env) {
+            if let Ok(found) = which::which_in(program, Some(path), cwd) {
+                return found;
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = (env, cwd);
+    PathBuf::from(program)
+}
+
 /// Spawn `cmd` in its own session/pgrp, track via `cancel`, stream stdout with live per-line
 /// monotonic arrival timestamps, capture stderr concurrently, and enforce timeout/cancellation.
 pub fn execute_subprocess(
@@ -1840,7 +1875,8 @@ pub fn execute_subprocess(
         },
     };
 
-    let mut command = Command::new(program);
+    let resolved_program = resolve_spawn_program(program, env, cwd);
+    let mut command = Command::new(resolved_program);
     command
         .args(args)
         .stdin(stdin_stdio)

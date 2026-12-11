@@ -603,7 +603,7 @@ fn pi_host_credential_resolution_models_json_bom_escaping_and_caching() {
     let count_cmd = format!(
         "!{} -c \"import pathlib; p=pathlib.Path('{}'); n=int(p.read_text())+1 if p.exists() else 1; p.write_text(str(n)); print('cached_val')\"",
         python_bin(),
-        counter_file.to_string_lossy()
+        counter_file.to_string_lossy().replace('\\', "/")
     );
     let read_token_cmd = format!(
         "!{} -c \"import pathlib; print((pathlib.Path.home() / 'token').read_text())\"",

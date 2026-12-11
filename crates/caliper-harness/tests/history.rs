@@ -244,7 +244,7 @@ fn claude_code_session_format_details() {
     );
 
     // Slash command expansion
-    let skills_root = tmp.path().join("home/.claude/skills");
+    let skills_root = tmp.path().join("home").join(".claude").join("skills");
     let refs = install_skill_copy(tmp.path(), &skills_root, &["repro-first"]);
     let (_, slines) = plant_and_parse(
         tmp.path(),
@@ -291,7 +291,7 @@ fn codex_rollout_and_pi_and_opencode_format_details() {
     );
 
     // Codex slash command includes full SKILL.md with frontmatter
-    let codex_skills = tmp.path().join("home/.codex/skills");
+    let codex_skills = tmp.path().join("home").join(".codex").join("skills");
     let crefs = install_skill_copy(tmp.path(), &codex_skills, &["repro-first"]);
     let (_, clines) = plant_and_parse(
         tmp.path(),
@@ -306,7 +306,7 @@ fn codex_rollout_and_pi_and_opencode_format_details() {
     );
     let expected_skill = format!(
         "<skill>\n<name>repro-first</name>\n<path>{}</path>\n{}\n</skill>",
-        codex_skills.join("repro-first/SKILL.md").display(),
+        codex_skills.join("repro-first").join("SKILL.md").display(),
         installed_md()
     );
     assert_eq!(clines[2]["payload"]["content"][0]["text"], expected_skill);

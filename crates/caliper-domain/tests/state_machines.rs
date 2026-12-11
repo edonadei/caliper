@@ -523,7 +523,7 @@ fn exported_edge_tables_match_docs_statecharts_md() {
     let text = fs::read_to_string(root.join("docs").join("statecharts.md"))
         .expect("read docs/statecharts.md");
 
-    let block_re = Regex::new(r"(?s)```mermaid\n(.*?)```").unwrap();
+    let block_re = Regex::new(r"(?s)```mermaid\r?\n(.*?)```").unwrap();
     let edge_re = Regex::new(r"(?m)^\s*(\[\*\]|\w+)\s*-->\s*(\[\*\]|\w+)").unwrap();
 
     let charts: Vec<BTreeSet<(String, String)>> = block_re

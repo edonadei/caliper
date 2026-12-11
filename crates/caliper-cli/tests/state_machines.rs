@@ -10,8 +10,11 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(unix)]
 use std::sync::Mutex;
+#[cfg(unix)]
 use std::thread;
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 
 use caliper_cli::reporter::comparison_to_json;
@@ -28,6 +31,7 @@ use caliper_domain::{
     assemble_attempt, diff_runs, ActivationDetector, AttemptEnded, AttemptWorkdirLike, JudgeLike,
     Sandbox, SetupFailed,
 };
+#[cfg(unix)]
 use caliper_runtime::cancel;
 use chrono::Utc;
 use proptest::prelude::*;
@@ -36,6 +40,7 @@ use serde_json::Value;
 use tempfile::TempDir;
 
 /// Serialize tests touching process-global `caliper_runtime::cancel` state.
+#[cfg(unix)]
 static CANCEL_LOCK: Mutex<()> = Mutex::new(());
 
 fn repo_root() -> PathBuf {
@@ -56,7 +61,7 @@ fn python_bin() -> &'static str {
 fn extract_mermaid_charts() -> Vec<BTreeSet<(String, String)>> {
     let text = fs::read_to_string(repo_root().join("docs/statecharts.md"))
         .expect("docs/statecharts.md must exist");
-    let block_re = Regex::new(r"(?s)```mermaid\n(.*?)```").unwrap();
+    let block_re = Regex::new(r"(?s)```mermaid\r?\n(.*?)```").unwrap();
     let edge_re = Regex::new(r"(?m)^\s*(\[\*\]|\w+)\s*-->\s*(\[\*\]|\w+)").unwrap();
 
     block_re

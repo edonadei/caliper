@@ -46,7 +46,8 @@ fn committed_sample_svgs_match_real_rust_reporter() {
     for (name, expected) in render_readme_samples() {
         let path = assets.join(name);
         let committed = fs::read_to_string(&path)
-            .unwrap_or_else(|e| panic!("missing committed SVG {}: {e}", path.display()));
+            .unwrap_or_else(|e| panic!("missing committed SVG {}: {e}", path.display()))
+            .replace("\r\n", "\n");
         assert_eq!(
             committed, expected,
             "docs/assets/{name} is out of date; regenerate with `cargo run --quiet --example render_readme_samples`"
@@ -79,7 +80,9 @@ fn committed_hero_svgs_match_render_readme_hero() {
     let assets = root.join("docs/assets");
     for (name, val) in rendered.as_object().unwrap() {
         let expected = val.as_str().unwrap();
-        let committed = fs::read_to_string(assets.join(name)).unwrap();
+        let committed = fs::read_to_string(assets.join(name))
+            .unwrap()
+            .replace("\r\n", "\n");
         assert_eq!(
             committed, expected,
             "docs/assets/{name} is out of date; regenerate with `python3 docs/render_readme_hero.py`"

@@ -774,7 +774,10 @@ elif mode == "judge_ok":
             assert!(message.contains("API error 401: Request failed"));
             let cmd = command.unwrap();
             assert_eq!(&cmd[1..], &["auth", "login"]);
-            assert!(cmd[0].ends_with("claude"));
+            assert_eq!(
+                Path::new(&cmd[0]).file_stem().and_then(|s| s.to_str()),
+                Some("claude")
+            );
         }
         other => panic!("expected LoginRequired, got {other:?}"),
     }

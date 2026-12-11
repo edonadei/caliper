@@ -2,13 +2,14 @@ mod common;
 
 use std::collections::BTreeSet;
 use std::fs;
+#[cfg(unix)]
 use std::path::Path;
 
 use caliper_core::{ProcessResult, RunContext};
 use caliper_harness::base::{AgentReport, CliHarnessHooks, CommandSpec};
-use caliper_harness::user_layer::{
-    copy_user_tree, discover_user_skills, stage, StagedUserLayer, UNLISTED_MCP,
-};
+#[cfg(unix)]
+use caliper_harness::user_layer::copy_user_tree;
+use caliper_harness::user_layer::{discover_user_skills, stage, StagedUserLayer, UNLISTED_MCP};
 use caliper_harness::HarnessError;
 use indexmap::IndexMap;
 use tempfile::TempDir;

@@ -26,8 +26,11 @@ use common::{
 };
 
 fn py_cmd(code: &str) -> String {
-    let escaped = code.replace('\'', "'\"'\"'");
-    format!("{} -c '{escaped}'", python_bin())
+    let hex: String = code.bytes().map(|b| format!("{b:02x}")).collect();
+    format!(
+        "{} -c \"exec(bytes.fromhex('{hex}').decode())\"",
+        python_bin()
+    )
 }
 
 #[test]

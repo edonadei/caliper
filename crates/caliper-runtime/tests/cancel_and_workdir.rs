@@ -727,8 +727,8 @@ fn noisy_hook_keeps_only_diagnostic_tail() {
     let _g = lock_global();
     let tmp = TempDir::new().unwrap();
     let script =
-        r#"import sys; print("x" * 1000000); print("last line", file=sys.stderr); sys.exit(7)"#;
-    let cmd = format!("{} -c '{}'", python_cmd(), script);
+        r#"import sys; print('x' * 1000000); print('last line', file=sys.stderr); sys.exit(7)"#;
+    let cmd = format!("{} -c \"{}\"", python_cmd(), script);
 
     let wd = AttemptWorkdir::new(tmp.path());
     let step = wd.run_shell("setup", &cmd).unwrap();

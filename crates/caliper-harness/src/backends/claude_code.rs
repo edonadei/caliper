@@ -19,9 +19,9 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
 use crate::base::{
-    capture_output, default_model_flags, format_cli_error, isolated_env, run_cli_prompt, sum_usage,
-    timed_stream_events, AgentReport, CliHarness, CliHarnessHooks, CommandSpec, HarnessBackend,
-    HarnessError, PromptCall, StderrMode, DEFAULT_ENV_PASSTHROUGH,
+    capture_output, default_model_flags, format_cli_error, isolated_env, run_cli_prompt,
+    set_env_path, sum_usage, timed_stream_events, AgentReport, CliHarness, CliHarnessHooks,
+    CommandSpec, HarnessBackend, HarnessError, PromptCall, StderrMode, DEFAULT_ENV_PASSTHROUGH,
 };
 use crate::history::{ClaudeSessionFormat, PlantedSession, SessionFormat};
 use crate::mcp::{merge_user_servers, resolve_servers};
@@ -906,10 +906,15 @@ impl CliHarnessHooks for ClaudeCodeHooks {
 
     fn spawn_path(&self, prompt: bool) -> Option<String> {
         if prompt {
-            return self
-                .prompt_environment()
-                .ok()
-                .and_then(|e| e.get("PATH").cloned());
+            return self.prompt_environment().ok().and_then(|e| {
+                if cfg!(windows) {
+                    e.iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
+                        .map(|(_, v)| v.clone())
+                } else {
+                    e.get("PATH").cloned()
+                }
+            });
         }
         let sep = if cfg!(windows) { ";" } else { ":" };
         let mut parts = self.path_prefixes();
@@ -921,8 +926,8 @@ impl CliHarnessHooks for ClaudeCodeHooks {
         let mut env: BTreeMap<String, String> = std::env::vars().collect();
         if let Some(nvm) = preferred_nvm_node_bin() {
             let sep = if cfg!(windows) { ";" } else { ":" };
-            let existing = env.get("PATH").cloned().unwrap_or_default();
-            env.insert("PATH".to_string(), format!("{nvm}{sep}{existing}"));
+            let existing = std::env::var("PATH").unwrap_or_default();
+            set_env_path(&mut env, format!("{nvm}{sep}{existing}"));
         }
         Ok(env)
     }

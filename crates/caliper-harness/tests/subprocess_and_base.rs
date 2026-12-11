@@ -228,7 +228,7 @@ fn find_binary_and_isolated_env_precedence() {
     assert!(!iso.contains_key("AWS_SECRET_ACCESS_KEY"));
     assert_eq!(
         iso["ENV_TEST_HOME"],
-        tmp.path().join("iso/.env-test").to_string_lossy()
+        tmp.path().join("iso").join(".env-test").to_string_lossy()
     );
     let parts: Vec<&str> = iso["PATH"].split(sep).collect();
     assert_eq!(parts[0], "/staged");

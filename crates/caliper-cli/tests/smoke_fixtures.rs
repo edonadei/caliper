@@ -4,9 +4,12 @@
 //! stdio MCP fixture, and HTTP header-auth MCP fixture without spawning agent CLIs.
 
 use std::fs;
+#[cfg(unix)]
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::Command;
+#[cfg(unix)]
 use std::time::Duration;
 
 use caliper_core::load_spec;

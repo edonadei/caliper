@@ -26,7 +26,7 @@ fn write_script(dir: &Path, name: &str, record: &Path, mode: &Path, body: &str) 
 
 struct FakeHermesEnv {
     _tmp: TempDir,
-    real_home: PathBuf,
+    real_hermes: PathBuf,
     iso_home: PathBuf,
     workdir: PathBuf,
     cli_path: PathBuf,
@@ -39,7 +39,12 @@ impl FakeHermesEnv {
     fn new(script_body: &str) -> Self {
         let tmp = TempDir::new().unwrap();
         let real_home = tmp.path().join("real_home");
-        let real_hermes = real_home.join(".hermes");
+        let local_app_data = real_home.join("AppData").join("Local");
+        let real_hermes = if cfg!(windows) {
+            local_app_data.join("hermes")
+        } else {
+            real_home.join(".hermes")
+        };
         let iso_home = tmp.path().join("iso_home");
         let workdir = tmp.path().join("work");
         let bin_dir = tmp.path().join("bin");
@@ -68,12 +73,14 @@ impl FakeHermesEnv {
 
         let mut env = EnvGuard::new();
         env.set("HOME", &real_home.to_string_lossy());
+        #[cfg(windows)]
+        env.set("LOCALAPPDATA", &local_app_data.to_string_lossy());
         env.set("HERMES_CLI_PATH", &cli_path.to_string_lossy());
         env.remove("HERMES_HOME");
 
         Self {
             _tmp: tmp,
-            real_home,
+            real_hermes,
             iso_home,
             workdir,
             cli_path,
@@ -117,10 +124,19 @@ if sys.argv[1:3] == ["sessions", "export"]:
         ]
     }))
     sys.exit(0)
+hhome = pathlib.Path(os.environ.get("HERMES_HOME", ""))
+cfg_path = hhome / "config.yaml"
 RECORD_FILE.write_text(json.dumps({
     "argv": sys.argv,
     "hermes_home": os.environ.get("HERMES_HOME"),
     "lazy": os.environ.get("HERMES_DISABLE_LAZY_INSTALLS"),
+    "has_auth": (hhome / "auth.json").is_file(),
+    "has_env": (hhome / ".env").is_file(),
+    "has_cfg": cfg_path.is_file(),
+    "has_soul": (hhome / "SOUL.md").exists(),
+    "has_memory": (hhome / "MEMORY.md").exists(),
+    "has_skill": (hhome / "skills" / "my-skill" / "SKILL.md").is_file(),
+    "cfg_text": cfg_path.read_text() if cfg_path.is_file() else "",
 }))
 print("Hi there")
 "#;
@@ -152,21 +168,27 @@ print("Hi there")
     assert_eq!(res.effort.as_deref(), Some("low"));
     assert_eq!(res.effort_source, Some(EffortSource::Named));
 
-    let seeded = env.iso_home.join(".hermes");
-    assert!(seeded.join("auth.json").is_file());
-    assert!(seeded.join(".env").is_file());
-    assert!(seeded.join("config.yaml").is_file());
-    assert!(!seeded.join("SOUL.md").exists());
-    assert!(!seeded.join("MEMORY.md").exists());
-    assert!(seeded.join("skills/my-skill/SKILL.md").is_file());
+    let rec = env.recorded();
+    assert_eq!(rec["has_auth"], true);
+    assert_eq!(rec["has_env"], true);
+    assert_eq!(rec["has_cfg"], true);
+    assert_eq!(rec["has_soul"], false);
+    assert_eq!(rec["has_memory"], false);
+    assert_eq!(rec["has_skill"], true);
 
-    let cfg_text = fs::read_to_string(seeded.join("config.yaml")).unwrap();
+    let cfg_text = rec["cfg_text"].as_str().unwrap();
     assert!(!cfg_text.contains("max_turns"));
     assert!(!cfg_text.contains("mcp_servers"));
 
-    let rec = env.recorded();
     assert_eq!(rec["lazy"], "1");
-    assert_eq!(rec["hermes_home"], seeded.to_string_lossy().as_ref());
+    let seeded = env.iso_home.join(".hermes");
+    if cfg!(windows) {
+        assert!(rec["hermes_home"].as_str().unwrap().contains("profiles"));
+        // Windows profile junction is cleaned up when the attempt scope exits.
+        assert!(!seeded.exists());
+    } else {
+        assert_eq!(rec["hermes_home"], seeded.to_string_lossy().as_ref());
+    }
     let argv: Vec<&str> = rec["argv"]
         .as_array()
         .unwrap()
@@ -188,30 +210,37 @@ print("Hi there")
     ctx2.isolated_home = iso2.to_string_lossy().into_owned();
     ctx2.user_customizations = true;
     harness.run(&ctx2).unwrap();
-    let seeded2 = iso2.join(".hermes");
-    assert!(fs::read_to_string(seeded2.join("config.yaml"))
-        .unwrap()
-        .contains("max_turns"));
-    assert!(!seeded2.join("SOUL.md").exists());
-    assert!(!seeded2.join("MEMORY.md").exists());
+    let rec2 = env.recorded();
+    assert!(rec2["cfg_text"].as_str().unwrap().contains("max_turns"));
+    assert_eq!(rec2["has_soul"], false);
+    assert_eq!(rec2["has_memory"], false);
 }
 
 #[test]
 fn hermes_mcp_stdio_and_remote_config_yaml_user_skills_and_bundled_manifest() {
     let _lock = global_lock();
     let script = r#"
-import json, sys
+import json, os, sys
 if sys.argv[1:] == ["--version"]:
     print("Hermes Agent v0.21.4")
     sys.exit(0)
 if sys.argv[1:3] == ["sessions", "export"]:
     print(json.dumps({"messages": [{"role": "assistant", "content": "ok"}]}))
     sys.exit(0)
+hhome = pathlib.Path(os.environ.get("HERMES_HOME", ""))
+cfg_path = hhome / "config.yaml"
+RECORD_FILE.write_text(json.dumps({
+    "cfg_text": cfg_path.read_text() if cfg_path.is_file() else "",
+    "cfg_mode": (os.stat(cfg_path).st_mode & 0o077) if cfg_path.is_file() else None,
+    "has_personal": (hhome / "skills" / "personal" / "SKILL.md").is_file(),
+    "has_bundled": (hhome / "skills" / "apple-notes").exists(),
+    "has_hidden": (hhome / "skills" / "secret").exists(),
+}))
 "#;
     let mut env = FakeHermesEnv::new(script);
     env._env.set("MCP_TOKEN", "s3cr3t");
 
-    let skills_dir = env.real_home.join(".hermes/skills");
+    let skills_dir = env.real_hermes.join("skills");
     write_skill(&skills_dir.join("apple"), "apple-notes", "Bundled");
     write_skill(&skills_dir.join("notes"), "personal", "Personal");
     write_skill(&skills_dir.join(".hidden"), "secret", "Hidden");
@@ -236,9 +265,8 @@ if sys.argv[1:3] == ["sessions", "export"]:
     let harness = get_harness("hermes", None, None).unwrap();
     harness.run(&ctx).unwrap();
 
-    let cfg_path = env.iso_home.join(".hermes/config.yaml");
-    let cfg: serde_yaml::Value =
-        serde_yaml::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    let rec = env.recorded();
+    let cfg: serde_yaml::Value = serde_yaml::from_str(rec["cfg_text"].as_str().unwrap()).unwrap();
     assert!(cfg["mcp_servers"].get("personal").is_none());
     assert!(cfg["mcp_servers"].get("echo").is_some());
     assert_eq!(
@@ -250,13 +278,7 @@ if sys.argv[1:3] == ["sessions", "export"]:
         Some("Bearer s3cr3t")
     );
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        assert_eq!(
-            fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o077,
-            0
-        );
-    }
+    assert_eq!(rec["cfg_mode"], 0);
 
     // With user_customizations = true: merges user servers, skips bundled & hidden skills
     let iso2 = env._tmp.path().join("iso2");
@@ -274,9 +296,10 @@ if sys.argv[1:3] == ["sessions", "export"]:
             "skill:personal".to_string(),
         ])
     );
-    assert!(iso2.join(".hermes/skills/personal/SKILL.md").is_file());
-    assert!(!iso2.join(".hermes/skills/apple-notes").exists());
-    assert!(!iso2.join(".hermes/skills/secret").exists());
+    let rec2 = env.recorded();
+    assert_eq!(rec2["has_personal"], true);
+    assert_eq!(rec2["has_bundled"], false);
+    assert_eq!(rec2["has_hidden"], false);
 }
 
 #[test]
@@ -550,9 +573,12 @@ elif mode == "judge_ok":
         .map(|v| v.as_str().unwrap())
         .collect();
     assert_eq!(
-        argv,
-        vec![
-            env.cli_path.to_str().unwrap(),
+        Path::new(argv[0]).file_stem().and_then(|s| s.to_str()),
+        Some("hermes")
+    );
+    assert_eq!(
+        &argv[1..],
+        &[
             "-z",
             "Grade this",
             "--model",
