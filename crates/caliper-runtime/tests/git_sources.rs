@@ -698,7 +698,12 @@ fn relative_paths_pin_to_cwd_and_expand_short_pin() {
         .unwrap()
         .unwrap();
     assert_eq!(from_a.sha, shas["a"]);
-    assert_eq!(fs::read_to_string(&from_a.path).unwrap(), skill_body("a"));
+    assert_eq!(
+        fs::read_to_string(&from_a.path)
+            .unwrap()
+            .replace("\r\n", "\n"),
+        skill_body("a")
+    );
 
     std::env::set_current_dir(&orig).unwrap();
 }
