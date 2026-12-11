@@ -235,5 +235,17 @@ Maintainers cut releases:
    `pyproject.toml` (`[project]`), and refresh `Cargo.lock` (`cargo check`), in
    a PR named "Bump version to vX.Y.Z".
 2. After it merges, publish a GitHub release tagged `vX.Y.Z`.
-   `.github/workflows/publish.yml` builds multi-platform wheels via `maturin`
-   and publishes them to PyPI as `caliper-eval`.
+   `.github/workflows/publish.yml` compiles each platform binary once via
+   `maturin` and publishes across all configured channels ([ADR 0052](../docs/adr/0052-multi-channel-binary-distribution-from-maturin-wheels.md)):
+   - **GitHub Releases**: `.tar.gz`/`.zip` archives, `SHA256SUMS.txt`,
+     `install.sh`/`install.ps1`, and Sigstore provenance attestations.
+   - **PyPI (`caliper-eval`)**: prebuilt wheels + `sdist` via OIDC.
+   - **Homebrew tap (`edonadei/tap/caliper`)**: automated `Formula/caliper.rb`
+     push to `edonadei/homebrew-tap` (requires `HOMEBREW_TAP_TOKEN`).
+   - **npm (`caliper-eval` + `@edonadei/caliper-*`)**: `optionalDependencies`
+     packages via npm OIDC Trusted Publishing (enabled when `vars.NPM_OIDC_READY`
+     is `true`).
+
+You can dry-run the entire build, wheel extraction, Homebrew formula check, and
+npm launcher smoke test without publishing via `workflow_dispatch` on
+`.github/workflows/publish.yml`.

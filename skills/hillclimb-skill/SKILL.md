@@ -6,7 +6,7 @@ allowed-tools: Bash, Read, Write, Edit
 
 # Hillclimb Skill
 
-Improve a skill against its eval one **round** at a time: one change, one run, one verdict. Requires `caliper` (`uv tool install caliper-eval` or `pipx install caliper-eval` if missing) and `python3`. Commands, files, the cause list and the report: [REFERENCE.md](REFERENCE.md).
+Improve a skill against its eval one **round** at a time: one change, one run, one verdict. Requires `caliper` (if missing: `brew install edonadei/tap/caliper`, `npm install -g caliper-eval`, `uv tool install caliper-eval`, or `pipx install caliper-eval`) and `python3`. Commands, files, the cause list and the report: [REFERENCE.md](REFERENCE.md).
 
 Three terms carry the method:
 

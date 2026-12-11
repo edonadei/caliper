@@ -9,7 +9,28 @@ permissions:
   contents: read
 
 jobs:
+  preflight:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      tag: ${{ steps.ver.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify Cargo.toml, pyproject.toml, and release tag parity
+        id: ver
+        run: |
+          if [ "${{ github.event_name }}" = "release" ]; then
+            VERSION=$(python3 scripts/package_release.py verify-version --tag "${{ github.ref_name }}")
+            TAG="${{ github.ref_name }}"
+          else
+            VERSION=$(python3 scripts/package_release.py verify-version)
+            TAG="v${VERSION}"
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
   linux:
+    needs: [preflight]
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -31,36 +52,84 @@ jobs:
           target: ${{ matrix.target }}
           args: --release --out dist
           manylinux: ${{ matrix.manylinux }}
+      - name: Extract release tarball and smoke-test binary
+        run: |
+          python3 scripts/package_release.py extract-wheel \
+            --wheel-dir dist \
+            --target "${{ matrix.target }}" \
+            --out-dir release-assets \
+            --bin-out extracted/caliper
+          GOT=$(./extracted/caliper --version)
+          EXPECTED="caliper ${{ needs.preflight.outputs.version }}"
+          [ "$GOT" = "$EXPECTED" ] || { echo "Expected '$EXPECTED', got '$GOT'"; exit 1; }
       - uses: actions/upload-artifact@v4
         with:
           name: wheels-linux-${{ matrix.target }}
           path: dist
-
-  macos:
-    runs-on: ${{ matrix.runner }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: macos-latest
-            target: aarch64-apple-darwin
-          - runner: macos-15-intel
-            target: x86_64-apple-darwin
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install pinned Rust toolchain
-        run: rustup show active-toolchain
-      - name: Build wheels
-        uses: PyO3/maturin-action@v1
-        with:
-          target: ${{ matrix.target }}
-          args: --release --out dist
       - uses: actions/upload-artifact@v4
         with:
-          name: wheels-macos-${{ matrix.target }}
+          name: release-assets-linux-${{ matrix.target }}
+          path: release-assets
+
+  macos:
+    needs: [preflight]
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned Rust toolchain and Apple targets
+        run: |
+          rustup show active-toolchain
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - name: Build aarch64-apple-darwin wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          target: aarch64-apple-darwin
+          args: --release --out dist
+      - name: Build x86_64-apple-darwin wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          target: x86_64-apple-darwin
+          args: --release --out dist
+      - name: Extract macOS release tarballs and verify Mach-O binaries
+        run: |
+          for spec in "aarch64-apple-darwin:arm64:true" "x86_64-apple-darwin:x86_64:false"; do
+            IFS=':' read -r target arch can_exec <<< "$spec"
+            bin_path="extracted/${target}/caliper"
+            python3 scripts/package_release.py extract-wheel \
+              --wheel-dir dist \
+              --target "$target" \
+              --out-dir release-assets \
+              --bin-out "$bin_path"
+            lipo -archs "$bin_path" | grep -qx "$arch"
+            if ! codesign -v "$bin_path" 2>/dev/null; then
+              codesign -s - --force "$bin_path"
+              python3 scripts/package_release.py pack-binary \
+                --binary "$bin_path" \
+                --target "$target" \
+                --out-dir release-assets
+            fi
+            codesign -v "$bin_path"
+            if otool -L "$bin_path" | grep -E '/opt/homebrew|/usr/local'; then
+              echo "Unexpected non-system dylib dependency in $target binary"
+              exit 1
+            fi
+            if [ "$can_exec" = "true" ]; then
+              GOT=$("$bin_path" --version)
+              EXPECTED="caliper ${{ needs.preflight.outputs.version }}"
+              [ "$GOT" = "$EXPECTED" ] || { echo "Expected '$EXPECTED', got '$GOT'"; exit 1; }
+            fi
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheels-macos
           path: dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-assets-macos
+          path: release-assets
 
   windows:
+    needs: [preflight]
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -71,12 +140,28 @@ jobs:
         with:
           target: x86_64-pc-windows-msvc
           args: --release --out dist
+      - name: Extract release zip and smoke-test binary
+        shell: pwsh
+        run: |
+          python scripts/package_release.py extract-wheel `
+            --wheel-dir dist `
+            --target x86_64-pc-windows-msvc `
+            --out-dir release-assets `
+            --bin-out extracted/caliper.exe
+          $got = (& .\extracted\caliper.exe --version).Trim()
+          $expected = "caliper ${{ needs.preflight.outputs.version }}"
+          if ($got -ne $expected) { throw "Expected '$expected', got '$got'" }
       - uses: actions/upload-artifact@v4
         with:
           name: wheels-windows-x86_64
           path: dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-assets-windows-x86_64
+          path: release-assets
 
   sdist:
+    needs: [preflight]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -91,6 +176,84 @@ jobs:
         with:
           name: wheels-sdist
           path: dist
+
+  package:
+    needs: [preflight, linux, macos, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-assets-*
+          merge-multiple: true
+          path: release-assets
+      - name: Assemble installers, SHA256SUMS, Homebrew formula, and npm packages
+        run: |
+          cp scripts/install.sh release-assets/install.sh
+          cp scripts/install.ps1 release-assets/install.ps1
+          chmod 755 release-assets/install.sh
+          python3 scripts/package_release.py checksums \
+            --assets-dir release-assets \
+            --out release-assets/SHA256SUMS.txt
+          python3 scripts/package_release.py render-formula \
+            --version "${{ needs.preflight.outputs.version }}" \
+            --checksums release-assets/SHA256SUMS.txt \
+            --out homebrew/Formula/caliper.rb
+          ruby -c homebrew/Formula/caliper.rb
+          python3 scripts/package_release.py stage-npm \
+            --version "${{ needs.preflight.outputs.version }}" \
+            --assets-dir release-assets \
+            --out-dir npm-dist
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Smoke-test staged npm launcher on Linux x64
+        run: |
+          SMOKE=$(mktemp -d)
+          cp -R npm-dist/root "$SMOKE/root"
+          mkdir -p "$SMOKE/root/node_modules/@edonadei"
+          cp -R npm-dist/platforms/caliper-linux-x64-gnu "$SMOKE/root/node_modules/@edonadei/caliper-linux-x64-gnu"
+          GOT=$(node "$SMOKE/root/bin/caliper.js" --version)
+          EXPECTED="caliper ${{ needs.preflight.outputs.version }}"
+          [ "$GOT" = "$EXPECTED" ] || { echo "Expected '$EXPECTED', got '$GOT'"; exit 1; }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: assembled-release
+          path: release-assets
+      - uses: actions/upload-artifact@v4
+        with:
+          name: homebrew-formula
+          path: homebrew
+      - uses: actions/upload-artifact@v4
+        with:
+          name: npm-packages
+          path: npm-dist
+
+  github-release:
+    if: github.event_name == 'release'
+    needs: [preflight, package]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: assembled-release
+          path: release-assets
+      - name: Generate build provenance attestations
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            release-assets/*.tar.gz
+            release-assets/*.zip
+            release-assets/SHA256SUMS.txt
+      - name: Upload release archives and installers to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "${{ needs.preflight.outputs.tag }}" release-assets/* --clobber
 
   pypi:
     if: github.event_name == 'release'
@@ -107,3 +270,92 @@ jobs:
           path: dist
       - name: Publish to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          skip-existing: true
+
+  homebrew:
+    if: github.event_name == 'release'
+    needs: [preflight, package, github-release]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: homebrew-formula
+          path: homebrew
+      - name: Update edonadei/homebrew-tap Formula/caliper.rb
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+        run: |
+          if [ -z "$TAP_TOKEN" ]; then
+            echo "::warning::HOMEBREW_TAP_TOKEN secret is not set; skipping Homebrew tap update."
+            exit 0
+          fi
+          git clone "https://x-access-token:${TAP_TOKEN}@github.com/edonadei/homebrew-tap.git" tap
+          mkdir -p tap/Formula
+          cp homebrew/Formula/caliper.rb tap/Formula/caliper.rb
+          cd tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/caliper.rb
+          if git diff --cached --quiet; then
+            echo "Formula/caliper.rb already up to date for v${VERSION}"
+            exit 0
+          fi
+          git commit -m "Update caliper to v${VERSION}"
+          git push origin main
+
+  npm:
+    if: github.event_name == 'release'
+    needs: [preflight, package, github-release]
+    runs-on: ubuntu-latest
+    environment: npm
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: npm-packages
+          path: npm-dist
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Publish platform packages and caliper-eval via npm OIDC Trusted Publishing
+        env:
+          NPM_OIDC_READY: ${{ vars.NPM_OIDC_READY }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+        run: |
+          if [ "$NPM_OIDC_READY" != "true" ]; then
+            echo "::notice::NPM_OIDC_READY repository variable is not 'true'; skipping npm publish until Trusted Publishing bootstrap is complete."
+            exit 0
+          fi
+          npm --version
+          python3 - <<'PY'
+          import json
+          import subprocess
+          from pathlib import Path
+
+          root = Path("npm-dist")
+          manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+          version = manifest["version"]
+
+          for entry in manifest["packages"]:
+              name = entry["name"]
+              pkg_dir = root / entry["dir"]
+              exists = subprocess.run(
+                  ["npm", "view", f"{name}@{version}", "version"],
+                  stdout=subprocess.DEVNULL,
+                  stderr=subprocess.DEVNULL,
+                  check=False,
+              )
+              if exists.returncode == 0:
+                  print(f"Skipping {name}@{version} (already published)")
+                  continue
+              print(f"Publishing {name}@{version} from {pkg_dir}...")
+              subprocess.run(
+                  ["npm", "publish", "--provenance", "--access", "public"],
+                  cwd=pkg_dir,
+                  check=True,
+              )
+          PY

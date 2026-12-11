@@ -68,12 +68,36 @@ npx skills@latest add edonadei/caliper
 /grill-skill ./inbox-triage/SKILL.md
 ```
 
-**Or run it yourself.** With a spec in hand ([write one](#write-a-spec)), run
-the tasks without your skill, then with it, and diff the two runs:
+**Or run it yourself.** With a spec in hand ([write one](#write-a-spec)), install
+`caliper`, run the tasks without your skill, then with it, and diff the two runs:
 
 ```bash
-pipx install caliper-eval   # or: uv tool install caliper-eval
+# macOS / Linux (Homebrew)
+brew install edonadei/tap/caliper
 
+# macOS / Linux (standalone installer)
+curl -fsSL https://github.com/edonadei/caliper/releases/latest/download/install.sh | sh
+```
+
+<details>
+<summary>Other install methods (npm, uv / pipx, Windows PowerShell)</summary>
+
+```bash
+# npm / npx (prebuilt native binary, no postinstall scripts)
+npm install -g caliper-eval
+
+# Python / PyPI
+uv tool install caliper-eval   # or: pipx install caliper-eval
+```
+
+```powershell
+# Windows (PowerShell)
+irm https://github.com/edonadei/caliper/releases/latest/download/install.ps1 | iex
+```
+
+</details>
+
+```bash
 # Baseline: the same tasks with your skill removed
 caliper run inbox-triage/inbox-triage.eval.yaml --ablate inbox-triage
 
