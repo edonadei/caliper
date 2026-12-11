@@ -74,59 +74,58 @@ jobs:
   macos:
     needs: [preflight]
     runs-on: macos-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: aarch64-apple-darwin
-            arch: arm64
-            can_exec: true
-          - target: x86_64-apple-darwin
-            arch: x86_64
-            can_exec: false
     steps:
       - uses: actions/checkout@v4
-      - name: Install pinned Rust toolchain and target
+      - name: Install pinned Rust toolchain and Apple targets
         run: |
           rustup show active-toolchain
-          rustup target add "${{ matrix.target }}"
-      - name: Build wheels
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - name: Build aarch64-apple-darwin wheel
         uses: PyO3/maturin-action@v1
         with:
-          target: ${{ matrix.target }}
+          target: aarch64-apple-darwin
           args: --release --out dist
-      - name: Extract release tarball and verify Mach-O binary
+      - name: Build x86_64-apple-darwin wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          target: x86_64-apple-darwin
+          args: --release --out dist
+      - name: Extract macOS release tarballs and verify Mach-O binaries
         run: |
-          python3 scripts/package_release.py extract-wheel \
-            --wheel-dir dist \
-            --target "${{ matrix.target }}" \
-            --out-dir release-assets \
-            --bin-out extracted/caliper
-          lipo -archs extracted/caliper | grep -qx "${{ matrix.arch }}"
-          if ! codesign -v extracted/caliper 2>/dev/null; then
-            codesign -s - --force extracted/caliper
-            python3 scripts/package_release.py pack-binary \
-              --binary extracted/caliper \
-              --target "${{ matrix.target }}" \
-              --out-dir release-assets
-          fi
-          codesign -v extracted/caliper
-          if otool -L extracted/caliper | grep -E '/opt/homebrew|/usr/local'; then
-            echo "Unexpected non-system dylib dependency in macOS binary"
-            exit 1
-          fi
-          if [ "${{ matrix.can_exec }}" = "true" ]; then
-            GOT=$(./extracted/caliper --version)
-            EXPECTED="caliper ${{ needs.preflight.outputs.version }}"
-            [ "$GOT" = "$EXPECTED" ] || { echo "Expected '$EXPECTED', got '$GOT'"; exit 1; }
-          fi
+          for spec in "aarch64-apple-darwin:arm64:true" "x86_64-apple-darwin:x86_64:false"; do
+            IFS=':' read -r target arch can_exec <<< "$spec"
+            bin_path="extracted/${target}/caliper"
+            python3 scripts/package_release.py extract-wheel \
+              --wheel-dir dist \
+              --target "$target" \
+              --out-dir release-assets \
+              --bin-out "$bin_path"
+            lipo -archs "$bin_path" | grep -qx "$arch"
+            if ! codesign -v "$bin_path" 2>/dev/null; then
+              codesign -s - --force "$bin_path"
+              python3 scripts/package_release.py pack-binary \
+                --binary "$bin_path" \
+                --target "$target" \
+                --out-dir release-assets
+            fi
+            codesign -v "$bin_path"
+            if otool -L "$bin_path" | grep -E '/opt/homebrew|/usr/local'; then
+              echo "Unexpected non-system dylib dependency in $target binary"
+              exit 1
+            fi
+            if [ "$can_exec" = "true" ]; then
+              GOT=$("$bin_path" --version)
+              EXPECTED="caliper ${{ needs.preflight.outputs.version }}"
+              [ "$GOT" = "$EXPECTED" ] || { echo "Expected '$EXPECTED', got '$GOT'"; exit 1; }
+            fi
+          done
       - uses: actions/upload-artifact@v4
         with:
-          name: wheels-macos-${{ matrix.target }}
+          name: wheels-macos
           path: dist
       - uses: actions/upload-artifact@v4
         with:
-          name: release-assets-macos-${{ matrix.target }}
+          name: release-assets-macos
           path: release-assets
 
   windows:
