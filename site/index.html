@@ -1,0 +1,2878 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Caliper: Measure whether your AI agent skill actually works</title>
+<meta name="description" content="Interactive launch bench for Caliper v0.27.4: live pass@k vs pass^k scoring simulator, inbox-triage ablation &amp; activation-theft walkthrough, 6 shipped failure-mode specs, Rust vs Python benchmarks, and 24 Kani SMT proofs.">
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%230b5d7e'/%3E%3Cpath d='M7 9h18v3H19v11h-3V12h-3v8h-3v-8H7V9z' fill='%23f6f4ee'/%3E%3C/svg%3E">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://edonadei.github.io/caliper/">
+<meta property="og:title" content="Caliper: Measure whether your AI agent skill actually works">
+<meta property="og:description" content="Interactive pass@k vs pass^k scoring lab, 6 shipped failure-mode specs, Python vs Rust benchmarks, and 24 Kani SMT proofs for Caliper v0.27.4.">
+<meta property="og:image" content="https://edonadei.github.io/caliper/social-preview.png">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="Caliper: Measure whether your AI agent skill actually works">
+<meta name="twitter:description" content="Interactive pass@k vs pass^k scoring lab, 6 shipped failure-mode specs, Python vs Rust benchmarks, and 24 Kani SMT proofs for Caliper.">
+<meta name="twitter:image" content="https://edonadei.github.io/caliper/social-preview.png">
+<script>
+(function(){
+  try {
+    var saved = localStorage.getItem('caliper-showcase-theme');
+    var dark = saved ? saved === 'dark' : window.matchMedia('(prefers-color-scheme: dark)').matches;
+    if (dark) document.documentElement.setAttribute('data-theme', 'dark');
+  } catch (e) {}
+})();
+</script>
+<style>
+:root {
+  --bg: #f6f4ee;
+  --surface: #ffffff;
+  --surface-subtle: #efece3;
+  --surface-code: #faf9f5;
+  --ink: #171a1c;
+  --ink-secondary: #4c535a;
+  --ink-muted: #676f77;
+  --rule: #d9d5ca;
+  --rule-strong: #bfb9aa;
+  --accent: #0b5d7e;
+  --accent-soft: #e4f1f6;
+  --accent-ink: #084862;
+  --pass: #1b6e35;
+  --pass-soft: #e6f4ea;
+  --fail: #b82d35;
+  --fail-soft: #fbe9ea;
+  --warn: #8c5300;
+  --warn-soft: #fdf3df;
+  --bar-py: #8b8f96;
+  --bar-rs: #0b5d7e;
+  --selection-bg: #0b5d7e;
+  --selection-ink: #ffffff;
+  --shadow-subtle: 0 1px 2px rgba(23, 26, 28, 0.04);
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Arial, sans-serif;
+  --font-mono: "SF Mono", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+[data-theme="dark"] {
+  --bg: #101214;
+  --surface: #171a1e;
+  --surface-subtle: #1e2228;
+  --surface-code: #13161a;
+  --ink: #e7eaed;
+  --ink-secondary: #adb5bd;
+  --ink-muted: #848e98;
+  --rule: #2a3038;
+  --rule-strong: #3c444f;
+  --accent: #5cb4d8;
+  --accent-soft: #162b35;
+  --accent-ink: #9ad4ec;
+  --pass: #47bc6b;
+  --pass-soft: #142c1d;
+  --fail: #e66a70;
+  --fail-soft: #31191b;
+  --warn: #e0a33b;
+  --warn-soft: #2e2412;
+  --bar-py: #6c737d;
+  --bar-rs: #5cb4d8;
+  --selection-bg: #5cb4d8;
+  --selection-ink: #101214;
+  --shadow-subtle: 0 1px 2px rgba(0, 0, 0, 0.25);
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+
+html {
+  scroll-behavior: smooth;
+  -webkit-text-size-adjust: 100%;
+  color-scheme: light;
+}
+[data-theme="dark"] { color-scheme: dark; }
+
+::selection { background: var(--selection-bg); color: var(--selection-ink); }
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--ink);
+  font-family: var(--font-sans);
+  font-size: 15.5px;
+  line-height: 1.58;
+  caret-color: var(--accent);
+}
+
+/* Custom thin scrollbars matching palette */
+::-webkit-scrollbar { width: 9px; height: 9px; }
+::-webkit-scrollbar-track { background: var(--bg); }
+::-webkit-scrollbar-thumb { background: var(--rule-strong); border-radius: 99px; border: 2px solid var(--bg); }
+
+a {
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  text-decoration-thickness: 1px;
+}
+a:hover { color: var(--accent-ink); }
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+code, pre, .mono {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.tnum { font-variant-numeric: tabular-nums; }
+
+.wrap {
+  max-width: 1120px;
+  margin: 0 auto;
+  padding: 0 24px;
+}
+
+/* Top navigation bar */
+.topbar {
+  position: sticky;
+  top: 0;
+  z-index: 40;
+  background: var(--bg);
+  border-bottom: 1px solid var(--rule);
+}
+.topbar-inner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  min-height: 58px;
+}
+.brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  text-decoration: none;
+  color: var(--ink);
+  font-weight: 650;
+  letter-spacing: -0.02em;
+  font-size: 16px;
+  flex-shrink: 0;
+}
+.brand:hover { color: var(--ink); }
+.brand-ver {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--ink-muted);
+  border: 1px solid var(--rule);
+  border-radius: 99px;
+  padding: 2px 8px;
+}
+
+.nav-links {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.nav-links::-webkit-scrollbar { display: none; }
+.nav-links a {
+  text-decoration: none;
+  color: var(--ink-secondary);
+  font-size: 13.5px;
+  font-weight: 500;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  white-space: nowrap;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+.nav-links a:hover {
+  background: var(--surface-subtle);
+  color: var(--ink);
+}
+
+.topbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  border: 1px solid var(--rule-strong);
+  background: var(--surface);
+  color: var(--ink);
+  font-family: var(--font-sans);
+  font-size: 13.5px;
+  font-weight: 550;
+  padding: 7px 13px;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  text-decoration: none;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+.btn:hover {
+  background: var(--surface-subtle);
+  border-color: var(--ink-muted);
+  color: var(--ink);
+}
+.btn-primary {
+  background: var(--ink);
+  color: var(--bg);
+  border-color: var(--ink);
+}
+.btn-primary:hover {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #ffffff;
+}
+.btn-icon {
+  padding: 7px;
+  width: 34px;
+  height: 34px;
+}
+.btn-sm {
+  font-size: 12.5px;
+  padding: 5px 10px;
+}
+
+/* Vernier ruler hairline decoration (real instrument geometry) */
+.vernier-scale {
+  width: 100%;
+  height: 18px;
+  display: block;
+  color: var(--rule-strong);
+}
+
+/* Hero */
+.hero {
+  padding: 56px 0 40px;
+  border-bottom: 1px solid var(--rule);
+}
+.hero-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.35fr) minmax(0, 0.9fr);
+  gap: 40px;
+  align-items: end;
+}
+.hero h1 {
+  margin: 0 0 18px;
+  font-size: clamp(2.1rem, 4.1vw, 3.35rem);
+  line-height: 1.08;
+  letter-spacing: -0.03em;
+  font-weight: 720;
+  text-wrap: balance;
+}
+.hero-lead {
+  margin: 0 0 26px;
+  max-width: 62ch;
+  color: var(--ink-secondary);
+  font-size: 16.5px;
+  line-height: 1.62;
+}
+.hero-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+.install-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  background: var(--surface);
+  border: 1px solid var(--rule-strong);
+  border-radius: var(--radius-sm);
+  padding: 4px 6px 4px 12px;
+  max-width: 100%;
+}
+.install-pill code {
+  font-size: 13px;
+  color: var(--ink);
+  white-space: nowrap;
+  overflow-x: auto;
+}
+
+/* Precision spec ledger in hero right column */
+.spec-ledger {
+  border-top: 2px solid var(--ink);
+  border-bottom: 1px solid var(--rule);
+  font-size: 13.5px;
+}
+.spec-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 16px;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--rule);
+}
+.spec-row:last-child { border-bottom: none; }
+.spec-key {
+  color: var(--ink-muted);
+  font-size: 12.5px;
+  flex-shrink: 0;
+}
+.spec-val {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-weight: 550;
+  text-align: right;
+  color: var(--ink);
+}
+.spec-val small {
+  font-family: var(--font-sans);
+  font-weight: 400;
+  color: var(--ink-muted);
+  display: block;
+  font-size: 11.5px;
+}
+
+/* Section cadence */
+section.band {
+  padding: 64px 0;
+  border-bottom: 1px solid var(--rule);
+  scroll-margin-top: 68px;
+}
+.band-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: flex-end;
+  gap: 16px;
+  margin-bottom: 28px;
+}
+.band-head h2 {
+  margin: 0 0 8px;
+  font-size: clamp(1.45rem, 2.5vw, 1.95rem);
+  line-height: 1.18;
+  letter-spacing: -0.025em;
+  font-weight: 680;
+  text-wrap: balance;
+}
+.band-head p {
+  margin: 0;
+  max-width: 68ch;
+  color: var(--ink-secondary);
+}
+
+/* Segmented tab bars */
+.tabs {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--rule);
+  border-radius: var(--radius-sm);
+  padding: 3px;
+}
+.tab-btn {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--ink-secondary);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  font-weight: 550;
+  padding: 6px 12px;
+  border-radius: 4px;
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+.tab-btn:hover { color: var(--ink); }
+.tab-btn[aria-selected="true"], .tab-btn.active {
+  background: var(--surface);
+  color: var(--ink);
+  box-shadow: var(--shadow-subtle);
+}
+
+/* Workbench panel (single-level container, never nested) */
+.bench {
+  background: var(--surface);
+  border: 1px solid var(--rule);
+  border-radius: var(--radius-md);
+  overflow: hidden;
+}
+.bench-pad { padding: 24px; }
+.bench-split {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr);
+}
+.bench-pane { padding: 24px; }
+.bench-pane + .bench-pane { border-left: 1px solid var(--rule); }
+
+/* Module 1: Scoring Simulator */
+.preset-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 18px;
+}
+.preset-label {
+  font-size: 12px;
+  color: var(--ink-muted);
+  margin-right: 4px;
+}
+.chip {
+  appearance: none;
+  border: 1px solid var(--rule);
+  background: var(--surface-code);
+  color: var(--ink-secondary);
+  font-family: var(--font-sans);
+  font-size: 12.5px;
+  font-weight: 500;
+  padding: 4px 10px;
+  border-radius: 99px;
+  cursor: pointer;
+  transition: border-color 140ms ease, background-color 140ms ease, color 140ms ease;
+}
+.chip:hover { border-color: var(--ink-muted); color: var(--ink); }
+.chip.active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent-ink);
+}
+
+.control-group {
+  margin-bottom: 18px;
+}
+.control-label {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  margin-bottom: 8px;
+  font-size: 13.5px;
+  font-weight: 550;
+}
+.control-label .val {
+  font-family: var(--font-mono);
+  color: var(--accent-ink);
+  font-size: 13px;
+}
+input[type="range"] {
+  width: 100%;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.attempt-strip-wrap {
+  margin: 18px 0;
+}
+.attempt-strip-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 10px;
+  margin-bottom: 8px;
+}
+.attempt-strip-head span { font-size: 13px; font-weight: 550; }
+.attempt-strip-head small { font-size: 12px; color: var(--ink-muted); }
+.attempt-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+.attempt-cell {
+  width: 44px;
+  height: 44px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--rule-strong);
+  background: var(--surface-code);
+  font-family: var(--font-mono);
+  font-size: 16px;
+  font-weight: 700;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  line-height: 1;
+  transition: transform 100ms ease, border-color 140ms ease, background-color 140ms ease;
+}
+.attempt-cell small {
+  font-size: 9px;
+  font-weight: 500;
+  margin-top: 3px;
+  opacity: 0.75;
+}
+.attempt-cell:active { transform: scale(0.95); }
+.attempt-cell[data-state="pass"] {
+  background: var(--pass-soft);
+  border-color: var(--pass);
+  color: var(--pass);
+}
+.attempt-cell[data-state="fail"] {
+  background: var(--fail-soft);
+  border-color: var(--fail);
+  color: var(--fail);
+}
+.attempt-cell[data-state="unusable"] {
+  background: var(--warn-soft);
+  border-color: var(--warn);
+  color: var(--warn);
+}
+
+.legend-inline {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  font-size: 12px;
+  color: var(--ink-muted);
+  margin-top: 8px;
+}
+.legend-inline strong { font-family: var(--font-mono); }
+
+/* Single-run demo simulator box */
+.single-run-box {
+  margin-top: 20px;
+  padding-top: 16px;
+  border-top: 1px solid var(--rule);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.single-run-log {
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  color: var(--ink-secondary);
+  margin-top: 10px;
+  min-height: 20px;
+}
+
+/* Vernier gauge readout on right side */
+.metric-row {
+  padding: 13px 0;
+  border-bottom: 1px solid var(--rule);
+}
+.metric-row:first-child { padding-top: 0; }
+.metric-row:last-of-type { border-bottom: none; }
+.metric-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 12px;
+  margin-bottom: 6px;
+}
+.metric-name {
+  font-weight: 600;
+  font-size: 14px;
+}
+.metric-name code {
+  font-weight: 600;
+  font-size: 13.5px;
+}
+.metric-sub {
+  font-size: 12.5px;
+  color: var(--ink-muted);
+  display: block;
+  font-weight: 400;
+}
+.metric-num {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 22px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+.meter-track {
+  position: relative;
+  height: 10px;
+  background: var(--surface-subtle);
+  border-radius: 3px;
+  overflow: hidden;
+}
+.meter-fill {
+  height: 100%;
+  border-radius: 3px;
+  transition: width 260ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+.meter-fill.primary { background: var(--ink); }
+.meter-fill.optimistic { background: var(--warn); }
+.meter-fill.strict { background: var(--accent); }
+
+/* Calibrated bracketing diagram */
+.bracket-wrap {
+  margin-top: 18px;
+  padding: 14px 16px;
+  background: var(--surface-code);
+  border: 1px solid var(--rule);
+  border-radius: var(--radius-sm);
+}
+.bracket-title {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 4px 12px;
+  font-size: 12px;
+  color: var(--ink-muted);
+  margin-bottom: 10px;
+}
+.bracket-track {
+  position: relative;
+  height: 36px;
+}
+.bracket-axis {
+  position: absolute;
+  left: 0; right: 0; top: 17px;
+  height: 2px;
+  background: var(--rule-strong);
+}
+.bracket-span {
+  position: absolute;
+  top: 14px;
+  height: 8px;
+  background: var(--accent-soft);
+  border: 1px solid var(--accent);
+  border-radius: 2px;
+  transition: left 260ms cubic-bezier(0.16, 1, 0.3, 1), width 260ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+.bracket-pin {
+  position: absolute;
+  top: 8px;
+  width: 3px;
+  height: 20px;
+  margin-left: -1.5px;
+  border-radius: 2px;
+  transition: left 260ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+.bracket-pin.hat { background: var(--accent); }
+.bracket-pin.raw { background: var(--ink); height: 24px; top: 6px; width: 4px; margin-left: -2px; }
+.bracket-pin.at { background: var(--warn); }
+
+.verdict-note {
+  margin-top: 16px;
+  padding: 12px 14px;
+  background: var(--surface-subtle);
+  border-radius: var(--radius-sm);
+  font-size: 13.5px;
+  color: var(--ink-secondary);
+}
+.verdict-note strong { color: var(--ink); }
+
+/* Tables (ablation, activation, Criterion) */
+.table-scroll { overflow-x: auto; }
+table.data-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13.5px;
+}
+table.data-table th {
+  text-align: left;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-muted);
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--rule-strong);
+  white-space: nowrap;
+}
+table.data-table th.num, table.data-table td.num { text-align: right; }
+table.data-table td {
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--rule);
+  vertical-align: middle;
+}
+table.data-table tr:last-child td { border-bottom: none; }
+table.data-table tr.summary-row td {
+  background: var(--surface-code);
+  font-weight: 600;
+  border-top: 1px solid var(--rule-strong);
+}
+
+.marks {
+  font-family: var(--font-mono);
+  letter-spacing: 0.14em;
+  font-weight: 700;
+  white-space: nowrap;
+}
+.m-p { color: var(--pass); }
+.m-f { color: var(--fail); }
+.delta-good { color: var(--pass); font-family: var(--font-mono); font-weight: 650; }
+.delta-bad { color: var(--fail); font-family: var(--font-mono); font-weight: 650; }
+.delta-flat { color: var(--ink-muted); font-family: var(--font-mono); }
+
+.pill-tag {
+  display: inline-block;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 550;
+  padding: 2px 8px;
+  border-radius: 99px;
+  border: 1px solid var(--rule);
+  background: var(--surface-subtle);
+  color: var(--ink-secondary);
+  white-space: nowrap;
+}
+.pill-tag.pass { background: var(--pass-soft); border-color: var(--pass); color: var(--pass); }
+.pill-tag.fail { background: var(--fail-soft); border-color: var(--fail); color: var(--fail); }
+.pill-tag.accent { background: var(--accent-soft); border-color: var(--accent); color: var(--accent-ink); }
+.pill-tag.warn { background: var(--warn-soft); border-color: var(--warn); color: var(--warn); }
+
+/* Module 2: Failure-mode examples */
+.examples-shell {
+  display: grid;
+  grid-template-columns: 280px minmax(0, 1fr);
+}
+.example-list {
+  border-right: 1px solid var(--rule);
+  background: var(--surface-code);
+}
+.example-item {
+  width: 100%;
+  text-align: left;
+  border: none;
+  border-bottom: 1px solid var(--rule);
+  background: transparent;
+  padding: 15px 18px;
+  cursor: pointer;
+  color: var(--ink);
+  font-family: var(--font-sans);
+  display: block;
+  transition: background-color 140ms ease;
+}
+.example-item:last-child { border-bottom: none; }
+.example-item:hover { background: var(--surface-subtle); }
+.example-item.active {
+  background: var(--surface);
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+.example-item-id {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--ink-muted);
+  display: block;
+  margin-bottom: 2px;
+}
+.example-item-title {
+  font-weight: 620;
+  font-size: 14px;
+  display: block;
+  margin-bottom: 3px;
+}
+.example-item-sub {
+  font-size: 12.5px;
+  color: var(--ink-secondary);
+  display: block;
+  line-height: 1.4;
+}
+
+.example-detail {
+  padding: 24px;
+  min-width: 0;
+}
+.example-detail-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+  margin-bottom: 16px;
+}
+.example-detail-head h3 {
+  margin: 0 0 6px;
+  font-size: 18px;
+  letter-spacing: -0.02em;
+}
+.example-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 16px;
+}
+
+/* Code viewer */
+.code-box {
+  background: var(--surface-code);
+  border: 1px solid var(--rule);
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+  margin: 14px 0;
+}
+.code-bar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--rule);
+  background: var(--surface-subtle);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--ink-secondary);
+}
+.code-pre {
+  margin: 0;
+  padding: 14px 16px;
+  overflow-x: auto;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--ink);
+  max-height: 390px;
+}
+.code-pre .hl-com { color: var(--ink-muted); }
+.code-pre .hl-key { color: var(--accent-ink); font-weight: 600; }
+.code-pre .hl-str { color: var(--pass); }
+.code-pre .hl-kw { color: var(--warn); font-weight: 600; }
+
+.catch-strip {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+  margin-top: 16px;
+  padding-top: 16px;
+  border-top: 1px solid var(--rule);
+  font-size: 13.5px;
+}
+.catch-strip h4 {
+  margin: 0 0 5px;
+  font-size: 12.5px;
+  color: var(--ink-muted);
+  font-weight: 600;
+}
+.catch-strip p { margin: 0; color: var(--ink-secondary); }
+
+/* Module 3A: Benchmarks */
+.bench-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  padding: 16px 24px;
+  border-bottom: 1px solid var(--rule);
+  background: var(--surface-code);
+}
+.bench-rows { padding: 12px 24px 20px; }
+.b-row {
+  padding: 12px 0;
+  border-bottom: 1px solid var(--rule);
+}
+.b-row:last-child { border-bottom: none; }
+.b-row.caveat-row {
+  background: var(--warn-soft);
+  margin: 6px -14px 0;
+  padding: 14px;
+  border-radius: var(--radius-sm);
+  border-bottom: none;
+}
+.b-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.b-name {
+  font-weight: 600;
+  font-size: 14px;
+}
+.b-name code { font-size: 13px; }
+.b-figure {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 13.5px;
+  font-weight: 650;
+  color: var(--ink);
+}
+.b-bars {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.b-bar-line {
+  display: grid;
+  grid-template-columns: 58px minmax(0, 1fr) 138px;
+  align-items: center;
+  gap: 12px;
+  font-size: 12px;
+}
+.b-bar-lbl {
+  font-family: var(--font-mono);
+  color: var(--ink-muted);
+}
+.b-track {
+  height: 10px;
+  background: var(--surface-subtle);
+  border-radius: 3px;
+  overflow: hidden;
+}
+.b-fill {
+  height: 100%;
+  border-radius: 3px;
+  transition: width 300ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+.b-fill.py { background: var(--bar-py); }
+.b-fill.rs { background: var(--bar-rs); }
+.b-fill.speedup { background: var(--pass); }
+.b-fill.caveat { background: var(--warn); }
+.b-val {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  color: var(--ink-secondary);
+  white-space: nowrap;
+}
+.b-spread {
+  margin-top: 5px;
+  font-size: 12px;
+  color: var(--ink-muted);
+  font-family: var(--font-mono);
+}
+
+.why-rust-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 24px;
+  padding: 20px 24px;
+  border-top: 1px solid var(--rule);
+  background: var(--surface-code);
+  font-size: 13.5px;
+}
+.why-rust-grid h4 {
+  margin: 0 0 6px;
+  font-size: 14px;
+  font-weight: 640;
+}
+.why-rust-grid p { margin: 0; color: var(--ink-secondary); }
+
+/* Module 3B: Kani Proof Explorer */
+.kani-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 16px 24px;
+  border-bottom: 1px solid var(--rule);
+  background: var(--surface-code);
+}
+.kani-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.kani-search {
+  border: 1px solid var(--rule-strong);
+  background: var(--surface);
+  color: var(--ink);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  padding: 6px 11px;
+  border-radius: var(--radius-sm);
+  min-width: 220px;
+}
+.kani-search::placeholder { color: var(--ink-muted); }
+
+.kani-shell {
+  display: grid;
+  grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.85fr);
+}
+.kani-list {
+  max-height: 490px;
+  overflow-y: auto;
+  border-right: 1px solid var(--rule);
+}
+.kani-row {
+  width: 100%;
+  text-align: left;
+  border: none;
+  border-bottom: 1px solid var(--rule);
+  background: transparent;
+  padding: 12px 18px;
+  cursor: pointer;
+  color: var(--ink);
+  font-family: var(--font-sans);
+  display: grid;
+  grid-template-columns: 32px minmax(0, 1fr) auto;
+  gap: 10px;
+  align-items: center;
+  transition: background-color 120ms ease;
+}
+.kani-row:last-child { border-bottom: none; }
+.kani-row:hover { background: var(--surface-subtle); }
+.kani-row.active {
+  background: var(--accent-soft);
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+.kani-num {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--ink-muted);
+}
+.kani-fn {
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  font-weight: 600;
+  overflow-wrap: break-word;
+  display: block;
+}
+.kani-cat {
+  font-size: 11.5px;
+  color: var(--ink-muted);
+  display: block;
+  margin-top: 2px;
+}
+.kani-inspector {
+  padding: 24px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 18px;
+}
+.kani-inspector h3 {
+  margin: 0 0 10px;
+  font-family: var(--font-mono);
+  font-size: 14.5px;
+  line-height: 1.4;
+  overflow-wrap: break-word;
+}
+.kani-prop {
+  font-size: 14px;
+  line-height: 1.62;
+  color: var(--ink);
+  margin: 0 0 14px;
+}
+.kani-why {
+  padding: 12px 14px;
+  background: var(--surface-subtle);
+  border-radius: var(--radius-sm);
+  font-size: 13px;
+  color: var(--ink-secondary);
+}
+.kani-why strong { color: var(--ink); }
+.kani-empty {
+  padding: 36px 24px;
+  text-align: center;
+  color: var(--ink-muted);
+}
+
+/* Module 4: Command Builder */
+.builder-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 0.95fr) minmax(0, 1.25fr);
+}
+.builder-left {
+  padding: 24px;
+  border-right: 1px solid var(--rule);
+}
+.builder-right {
+  padding: 24px;
+  background: var(--surface-code);
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 16px;
+}
+.opt-group { margin-bottom: 20px; }
+.opt-group:last-child { margin-bottom: 0; }
+.opt-title {
+  font-size: 12.5px;
+  font-weight: 620;
+  color: var(--ink-muted);
+  margin: 0 0 8px;
+}
+.opt-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.opt-pill {
+  appearance: none;
+  border: 1px solid var(--rule-strong);
+  background: var(--surface);
+  color: var(--ink-secondary);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  font-weight: 530;
+  padding: 6px 11px;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  transition: all 130ms ease;
+}
+.opt-pill:hover { border-color: var(--ink); color: var(--ink); }
+.opt-pill.active {
+  background: var(--ink);
+  border-color: var(--ink);
+  color: var(--bg);
+}
+
+.check-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  margin-top: 9px;
+  font-size: 13.5px;
+  color: var(--ink-secondary);
+  cursor: pointer;
+}
+.check-row input { margin-top: 3px; accent-color: var(--accent); cursor: pointer; }
+.select-inline {
+  border: 1px solid var(--rule-strong);
+  background: var(--surface);
+  color: var(--ink);
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  padding: 5px 9px;
+  border-radius: var(--radius-sm);
+  margin-top: 6px;
+  width: 100%;
+}
+
+.cmd-step {
+  background: var(--surface);
+  border: 1px solid var(--rule);
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+  margin-bottom: 12px;
+}
+.cmd-step:last-child { margin-bottom: 0; }
+.cmd-step-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 7px 12px;
+  background: var(--surface-subtle);
+  border-bottom: 1px solid var(--rule);
+  font-size: 12px;
+  color: var(--ink-secondary);
+  font-weight: 550;
+}
+.cmd-step pre {
+  margin: 0;
+  padding: 12px 14px;
+  overflow-x: auto;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--ink);
+}
+.backend-note {
+  padding: 11px 13px;
+  border-radius: var(--radius-sm);
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+/* Footer */
+footer {
+  padding: 40px 0 56px;
+  color: var(--ink-muted);
+  font-size: 13px;
+}
+.footer-inner {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 18px;
+  align-items: baseline;
+}
+.footer-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 16px;
+}
+.footer-links a { color: var(--ink-secondary); }
+
+.hidden { display: none !important; }
+
+/* Responsive */
+@media (max-width: 900px) {
+  .hero-grid,
+  .bench-split,
+  .examples-shell,
+  .kani-shell,
+  .builder-grid,
+  .why-rust-grid,
+  .catch-strip {
+    grid-template-columns: 1fr;
+  }
+  .bench-pane + .bench-pane { border-left: none; border-top: 1px solid var(--rule); }
+  .example-list {
+    border-right: none;
+    border-bottom: 1px solid var(--rule);
+    display: flex;
+    overflow-x: auto;
+  }
+  .example-item {
+    min-width: 210px;
+    border-bottom: none;
+    border-right: 1px solid var(--rule);
+  }
+  .example-item.active { box-shadow: inset 0 -3px 0 var(--accent); }
+  .kani-list { border-right: none; border-bottom: 1px solid var(--rule); max-height: 300px; }
+  .builder-left { border-right: none; border-bottom: 1px solid var(--rule); }
+}
+
+@media (max-width: 600px) {
+  .wrap { padding: 0 16px; }
+  .hero { padding: 36px 0 28px; }
+  section.band { padding: 44px 0; }
+  .nav-links { display: none; }
+  .b-bar-line { grid-template-columns: 52px minmax(0, 1fr) 118px; gap: 8px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { transition-duration: 0.01ms !important; scroll-behavior: auto !important; }
+}
+</style>
+</head>
+<body>
+
+<header class="topbar">
+  <div class="wrap topbar-inner">
+    <a class="brand" href="#top" aria-label="Caliper home">
+      <svg width="28" height="28" viewBox="0 0 128 128" aria-hidden="true">
+        <rect x="2" y="2" width="124" height="124" rx="28" fill="var(--surface)" stroke="var(--rule-strong)" stroke-width="3"/>
+        <rect x="18" y="30" width="92" height="14" rx="3" fill="var(--ink)"/>
+        <g stroke="var(--surface)" stroke-width="2.5" stroke-linecap="round">
+          <line x1="50" y1="30" x2="50" y2="37"/><line x1="58" y1="30" x2="58" y2="35"/>
+          <line x1="66" y1="30" x2="66" y2="37"/><line x1="74" y1="30" x2="74" y2="35"/>
+          <line x1="98" y1="30" x2="98" y2="37"/><line x1="106" y1="30" x2="106" y2="35"/>
+        </g>
+        <path d="M18 44 H36 V88 L27 100 L18 88 Z" fill="var(--ink)"/>
+        <rect x="80" y="24" width="20" height="26" rx="4" fill="none" stroke="var(--ink)" stroke-width="4.5"/>
+        <path d="M80 50 H98 V80 L89 92 L80 80 Z" fill="var(--ink)"/>
+        <path d="M45 72 L54 81 L71 61" fill="none" stroke="var(--pass)" stroke-width="7.5" stroke-linecap="round" stroke-linejoin="round"/>
+      </svg>
+      <span>Caliper</span>
+      <span class="brand-ver">v0.27.4</span>
+    </a>
+
+    <nav class="nav-links" aria-label="Sections">
+      <a href="#scoring">Scoring Lab</a>
+      <a href="#examples">7 Failure Modes</a>
+      <a href="#benchmarks">Rust vs Python</a>
+      <a href="#kani">24 Kani Proofs</a>
+      <a href="#try-now">Try in 30s</a>
+      <a href="./rust-and-kani.html">Engineering Essay</a>
+    </nav>
+
+    <div class="topbar-actions">
+      <button type="button" class="btn btn-icon" id="theme-toggle" aria-label="Toggle light and dark theme" title="Toggle theme">
+        <svg id="icon-moon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+        <svg id="icon-sun" class="hidden" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></svg>
+      </button>
+      <a class="btn" href="https://github.com/edonadei/caliper" target="_blank" rel="noopener">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.57.1.78-.25.78-.55v-2.1c-3.2.7-3.87-1.36-3.87-1.36-.52-1.33-1.28-1.68-1.28-1.68-1.04-.71.08-.7.08-.7 1.15.08 1.76 1.18 1.76 1.18 1.02 1.75 2.68 1.24 3.33.95.1-.74.4-1.24.73-1.53-2.55-.29-5.24-1.28-5.24-5.68 0-1.25.45-2.28 1.18-3.08-.12-.29-.51-1.46.11-3.04 0 0 .97-.31 3.17 1.18a10.98 10.98 0 0 1 5.76 0c2.2-1.49 3.16-1.18 3.16-1.18.63 1.58.24 2.75.12 3.04.74.8 1.18 1.83 1.18 3.08 0 4.41-2.7 5.39-5.26 5.67.41.36.78 1.06.78 2.13v3.16c0 .31.21.66.79.55A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5z"/></svg>
+        <span>GitHub</span>
+      </a>
+    </div>
+  </div>
+</header>
+
+<main id="top">
+  <!-- HERO -->
+  <section class="hero">
+    <div class="wrap">
+      <div class="hero-grid">
+        <div>
+          <h1>Know if your agent skill actually works.</h1>
+          <p class="hero-lead">
+            Your <code>SKILL.md</code> worked once when you tried it. Will it work the next nine times, beat the bare agent without it, and leave neighbouring prompts alone?
+            Caliper installs skills where six real CLI agents discover them, grades every attempt across <code>k</code> runs, and formally verifies its core scoring and state machines with 24 Kani SMT proofs.
+          </p>
+          <div class="hero-actions">
+            <a class="btn btn-primary" href="#try-now">Build your 30s command</a>
+            <div class="install-pill">
+              <code id="hero-install">brew install edonadei/tap/caliper</code>
+              <button type="button" class="btn btn-sm" data-copy-target="hero-install">Copy</button>
+            </div>
+          </div>
+        </div>
+
+        <aside class="spec-ledger" aria-label="Verified release specifications">
+          <div class="spec-row">
+            <span class="spec-key">Release / commit</span>
+            <span class="spec-val">v0.27.4 <small>main · ca04e47 · MIT</small></span>
+          </div>
+          <div class="spec-row">
+            <span class="spec-key">Binary &amp; startup</span>
+            <span class="spec-val">7.44 MiB · 7.18 ms <small>31.2x faster than legacy Python v0.26.0</small></span>
+          </div>
+          <div class="spec-row">
+            <span class="spec-key">Agent CLI backends</span>
+            <span class="spec-val">6 native harnesses <small>claude-code · codex · pi · hermes · agy · opencode</small></span>
+          </div>
+          <div class="spec-row">
+            <span class="spec-key">Verification</span>
+            <span class="spec-val">24/24 Kani · 440 tests <small>CBMC 6.11 + CaDiCaL · #![forbid(unsafe_code)]</small></span>
+          </div>
+        </aside>
+      </div>
+    </div>
+  </section>
+
+  <!-- Calibrated vernier ruler divider -->
+  <div class="wrap" aria-hidden="true">
+    <svg class="vernier-scale" viewBox="0 0 1000 18" preserveAspectRatio="none">
+      <g stroke="currentColor" stroke-width="1">
+        <line x1="0" y1="0" x2="0" y2="14"/><line x1="25" y1="0" x2="25" y2="7"/><line x1="50" y1="0" x2="50" y2="10"/><line x1="75" y1="0" x2="75" y2="7"/>
+        <line x1="100" y1="0" x2="100" y2="14"/><line x1="125" y1="0" x2="125" y2="7"/><line x1="150" y1="0" x2="150" y2="10"/><line x1="175" y1="0" x2="175" y2="7"/>
+        <line x1="200" y1="0" x2="200" y2="14"/><line x1="225" y1="0" x2="225" y2="7"/><line x1="250" y1="0" x2="250" y2="10"/><line x1="275" y1="0" x2="275" y2="7"/>
+        <line x1="300" y1="0" x2="300" y2="14"/><line x1="325" y1="0" x2="325" y2="7"/><line x1="350" y1="0" x2="350" y2="10"/><line x1="375" y1="0" x2="375" y2="7"/>
+        <line x1="400" y1="0" x2="400" y2="14"/><line x1="425" y1="0" x2="425" y2="7"/><line x1="450" y1="0" x2="450" y2="10"/><line x1="475" y1="0" x2="475" y2="7"/>
+        <line x1="500" y1="0" x2="500" y2="14"/><line x1="525" y1="0" x2="525" y2="7"/><line x1="550" y1="0" x2="550" y2="10"/><line x1="575" y1="0" x2="575" y2="7"/>
+        <line x1="600" y1="0" x2="600" y2="14"/><line x1="625" y1="0" x2="625" y2="7"/><line x1="650" y1="0" x2="650" y2="10"/><line x1="675" y1="0" x2="675" y2="7"/>
+        <line x1="700" y1="0" x2="700" y2="14"/><line x1="725" y1="0" x2="725" y2="7"/><line x1="750" y1="0" x2="750" y2="10"/><line x1="775" y1="0" x2="775" y2="7"/>
+        <line x1="800" y1="0" x2="800" y2="14"/><line x1="825" y1="0" x2="825" y2="7"/><line x1="850" y1="0" x2="850" y2="10"/><line x1="875" y1="0" x2="875" y2="7"/>
+        <line x1="900" y1="0" x2="900" y2="14"/><line x1="925" y1="0" x2="925" y2="7"/><line x1="950" y1="0" x2="950" y2="10"/><line x1="975" y1="0" x2="975" y2="7"/>
+        <line x1="1000" y1="0" x2="1000" y2="14"/>
+      </g>
+    </svg>
+  </div>
+
+  <!-- MODULE 1: SCORING, ABLATION & ACTIVATION LAB -->
+  <section class="band" id="scoring">
+    <div class="wrap">
+      <div class="band-head">
+        <div>
+          <h2>Why single-run testing lies</h2>
+          <p>Explore the three measurement traps Caliper is built to catch: flaky <code>pass@k</code> inflation, skills that add nothing over the bare agent, and descriptions that hijack a neighbour's prompts.</p>
+        </div>
+        <div class="tabs" role="tablist" aria-label="Scoring lab modes">
+          <button type="button" class="tab-btn active" role="tab" aria-selected="true" data-lab-tab="reliability">Reliability &amp; pass@k</button>
+          <button type="button" class="tab-btn" role="tab" aria-selected="false" data-lab-tab="ablation">Ablation (inbox-triage)</button>
+          <button type="button" class="tab-btn" role="tab" aria-selected="false" data-lab-tab="activation">Activation theft</button>
+        </div>
+      </div>
+
+      <!-- TAB A: RELIABILITY SIMULATOR -->
+      <div class="bench" id="lab-reliability" role="tabpanel">
+        <div class="bench-split">
+          <div class="bench-pane">
+            <div class="preset-row">
+              <span class="preset-label">Presets:</span>
+              <button type="button" class="chip active" data-preset="1,3,0">Flaky 1/3 (README)</button>
+              <button type="button" class="chip" data-preset="2,5,0">Coin-flip 2/5</button>
+              <button type="button" class="chip" data-preset="4,5,0">Almost solid 4/5</button>
+              <button type="button" class="chip" data-preset="3,5,1">With 1 timeout</button>
+              <button type="button" class="chip" data-preset="9,10,0">Production 9/10</button>
+            </div>
+
+            <div class="control-group">
+              <div class="control-label">
+                <label for="slider-k">Attempts per task (<code>--k</code>)</label>
+                <span class="val" id="val-k">k = 3</span>
+              </div>
+              <input type="range" id="slider-k" min="1" max="10" value="3">
+            </div>
+
+            <div class="control-group">
+              <div class="control-label">
+                <label for="slider-s">Passing attempts (<code>s</code>)</label>
+                <span class="val" id="val-s">1 / 3 usable</span>
+              </div>
+              <input type="range" id="slider-s" min="0" max="3" value="1">
+            </div>
+
+            <div class="attempt-strip-wrap">
+              <div class="attempt-strip-head">
+                <span>Click any attempt to toggle outcome</span>
+                <small>✓ pass → ✗ task_fail → ⊘ unusable</small>
+              </div>
+              <div class="attempt-strip" id="attempt-strip" aria-label="Interactive attempt outcomes"></div>
+              <div class="legend-inline">
+                <span><strong class="m-p">✓</strong> pass (usable)</span>
+                <span><strong class="m-f">✗</strong> task_fail / cheat (usable)</span>
+                <span><strong style="color:var(--warn)">⊘</strong> timeout / infra / judge error (excluded)</span>
+              </div>
+            </div>
+
+            <div class="single-run-box">
+              <div>
+                <strong style="font-size:13.5px">Simulate testing it "just once"</strong>
+                <div style="font-size:12.5px; color:var(--ink-muted)">Draws one attempt at the current single-run rate.</div>
+              </div>
+              <button type="button" class="btn btn-sm" id="btn-single-try">Run 1 manual try</button>
+            </div>
+            <div class="single-run-log" id="single-run-log" aria-live="polite"></div>
+          </div>
+
+          <div class="bench-pane">
+            <div class="metric-row">
+              <div class="metric-top">
+                <div class="metric-name">
+                  Raw success rate <span class="pill-tag accent">Caliper default</span>
+                  <span class="metric-sub">How reliable is a single run? <code>score = s / u</code></span>
+                </div>
+                <div class="metric-num" id="out-score">33.3%</div>
+              </div>
+              <div class="meter-track"><div class="meter-fill primary" id="bar-score" style="width:33.3%"></div></div>
+            </div>
+
+            <div class="metric-row">
+              <div class="metric-top">
+                <div class="metric-name">
+                  <code>pass@k</code> <span class="pill-tag warn">Optimistic · --verbose</span>
+                  <span class="metric-sub">Chance of ≥1 win if you retry <code>u</code> times: <code>1 − (1 − score)^u</code></span>
+                </div>
+                <div class="metric-num" id="out-pass-at">70.4%</div>
+              </div>
+              <div class="meter-track"><div class="meter-fill optimistic" id="bar-pass-at" style="width:70.4%"></div></div>
+            </div>
+
+            <div class="metric-row">
+              <div class="metric-top">
+                <div class="metric-name">
+                  <code>pass^k</code> <span class="pill-tag">Strict · --verbose</span>
+                  <span class="metric-sub">Chance all <code>u</code> runs pass with zero misses: <code>score^u</code></span>
+                </div>
+                <div class="metric-num" id="out-pass-hat">3.7%</div>
+              </div>
+              <div class="meter-track"><div class="meter-fill strict" id="bar-pass-hat" style="width:3.7%"></div></div>
+            </div>
+
+            <div class="bracket-wrap">
+              <div class="bracket-title">
+                <span>Kani Proof #2: <code>0 ≤ pass^k ≤ score ≤ pass@k ≤ 1</code></span>
+                <span class="mono" id="bracket-readout" style="white-space:nowrap">3.7% ≤ 33.3% ≤ 70.4%</span>
+              </div>
+              <div class="bracket-track" aria-hidden="true">
+                <div class="bracket-axis"></div>
+                <div class="bracket-span" id="bracket-span"></div>
+                <div class="bracket-pin hat" id="pin-hat" title="pass^k"></div>
+                <div class="bracket-pin raw" id="pin-raw" title="raw success rate"></div>
+                <div class="bracket-pin at" id="pin-at" title="pass@k"></div>
+              </div>
+            </div>
+
+            <div class="verdict-note" id="scoring-verdict"></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- TAB B: REAL MEASURED SUPERPOWERS TDD ABLATION -->
+      <div class="bench hidden" id="lab-ablation" role="tabpanel">
+        <div class="bench-toolbar">
+          <div style="display:flex; flex-wrap:wrap; align-items:center; gap:8px;">
+            <strong style="font-size:14px"><code>examples/07-superpowers-tdd/tdd.eval.yaml</code> · <code>k=5</code></strong>
+            <span class="pill-tag pass">Measured live run · obra/superpowers@522986da</span>
+          </div>
+          <div class="tabs" role="tablist" aria-label="Ablation views">
+            <button type="button" class="tab-btn active" data-ablate-view="compare">Antigravity (5% → 100%)</button>
+            <button type="button" class="tab-btn" data-ablate-view="claude">Claude Code standalone (0/20 act.)</button>
+            <button type="button" class="tab-btn" data-ablate-view="bare">Without skill (--ablate)</button>
+            <button type="button" class="tab-btn" data-ablate-view="full">With skill</button>
+          </div>
+        </div>
+        <div class="table-scroll">
+          <table class="data-table" id="ablation-table"></table>
+        </div>
+        <div class="bench-pad" style="padding-top:14px; border-top:1px solid var(--rule);">
+          <div class="verdict-note" style="margin-top:0" id="ablation-note"></div>
+        </div>
+      </div>
+
+      <!-- TAB C: ACTIVATION THEFT (REAL INBOX-TRIAGE NEIGHBOUR DATA) -->
+      <div class="bench hidden" id="lab-activation" role="tabpanel">
+        <div class="bench-toolbar">
+          <div style="display:flex; flex-wrap:wrap; align-items:center; gap:8px;">
+            <strong style="font-size:14px">Neighbourhood: <code>inbox-triage</code> + <code>calendar-scheduler</code> · <code>k=3</code></strong>
+            <span class="pill-tag warn">Execution 100% · Activation 88.9%</span>
+          </div>
+          <div class="tabs" role="tablist" aria-label="Activation scenario">
+            <button type="button" class="tab-btn active" data-act-view="theft">README walkthrough (description too broad)</button>
+            <button type="button" class="tab-btn" data-act-view="fixed">Target after tightening description</button>
+          </div>
+        </div>
+        <div class="table-scroll">
+          <table class="data-table" id="activation-table"></table>
+        </div>
+        <div class="bench-pad" style="padding-top:14px; border-top:1px solid var(--rule);">
+          <div class="verdict-note" style="margin-top:0" id="activation-note"></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- MODULE 2: 7 FAILURE MODES & .EVAL.YAML INSPECTOR -->
+  <section class="band" id="examples">
+    <div class="wrap">
+      <div class="band-head">
+        <div>
+          <h2>Seven real agent failure modes, and the specs that catch them</h2>
+          <p>Every example ships in <code>examples/</code> (six local skills plus pinned <code>obra/superpowers</code> <code>test-driven-development</code>) and isolates every attempt in a fresh temporary home and empty workdir.</p>
+        </div>
+        <a class="btn btn-sm" href="https://github.com/edonadei/caliper/tree/main/examples" target="_blank" rel="noopener">Browse examples/ on GitHub</a>
+      </div>
+
+      <div class="bench">
+        <div class="examples-shell">
+          <div class="example-list" id="example-list" role="tablist" aria-label="Failure mode examples"></div>
+          <div class="example-detail" id="example-detail" role="tabpanel"></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- MODULE 3A: RUST VS PYTHON BENCHMARKS -->
+  <section class="band" id="benchmarks">
+    <div class="wrap">
+      <div class="band-head">
+        <div>
+          <h2>Rewritten from Python to Rust: real speedups, and where OS forks dominate</h2>
+          <p>Release Rust binary (7.44 MiB) vs legacy Python CLI (<code>v0.26.0</code>, Python 3.12.11) on identical generated workloads with isolated config (<code>CALIPER_TELEMETRY_DISABLED=1</code> kept for legacy Python parity; Rust telemetry is off by default per ADR 0053). Apple M1 Pro, 15 interleaved samples, peak RSS via <code>/usr/bin/time -l</code>.</p>
+        </div>
+        <div class="tabs" role="tablist" aria-label="Benchmark view">
+          <button type="button" class="tab-btn active" data-bench-mode="speedup">Speedup (x)</button>
+          <button type="button" class="tab-btn" data-bench-mode="latency">Median latency (ms)</button>
+          <button type="button" class="tab-btn" data-bench-mode="p95">p95 latency (ms)</button>
+          <button type="button" class="tab-btn" data-bench-mode="rss">Peak RAM (MiB)</button>
+          <button type="button" class="tab-btn" data-bench-mode="criterion">Criterion hot paths</button>
+        </div>
+      </div>
+
+      <div class="bench">
+        <div class="bench-toolbar">
+          <span style="font-size:13px; color:var(--ink-secondary)" id="bench-subtitle"></span>
+          <span class="pill-tag">Source: docs/benchmarks.md · ca04e47</span>
+        </div>
+        <div id="bench-body"></div>
+        <div class="why-rust-grid">
+          <div>
+            <h4>Not to make the LLM faster</h4>
+            <p>A real agent call takes seconds, and <code>caliper run</code> spawning 100 stub processes is still OS fork-bound at 2.5x. Rust eliminates the ~220 ms interpreter tax on every <code>validate</code>, <code>list</code>, <code>report</code>, and <code>compare</code> call inside tight agent and hillclimb loops.</p>
+          </div>
+          <div>
+            <h4>Single 7.44 MiB native binary</h4>
+            <p>Zero Python virtualenv or dependency drift. Ships prebuilt native binaries via Homebrew, standalone shell/PowerShell scripts, npm (no postinstall), and PyPI/maturin wheels.</p>
+          </div>
+          <div>
+            <h4>Direct Kani SMT verification</h4>
+            <p>Splitting the workspace into five Cargo crates (ADR 0044) puts pure scoring, comparison, and state-machine logic in <code>#![forbid(unsafe_code)]</code> crates that Kani model-checks directly.</p>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- MODULE 3B: 24 KANI PROOFS EXPLORER -->
+  <section class="band" id="kani">
+    <div class="wrap">
+      <div class="band-head">
+        <div>
+          <h2>24 / 24 Kani SMT proofs over production Rust</h2>
+          <p>Every proof harness lives inside <code>#[cfg(kani)] mod kani_proofs</code> and calls the exact functions compiled into the <code>caliper</code> binary — verified with <code>kani-verifier 0.68.0</code>, CBMC <code>6.11.0</code>, and CaDiCaL (0 checks failed).</p>
+        </div>
+        <div style="display:flex; gap:8px; flex-wrap:wrap;">
+          <span class="pill-tag pass">caliper-core: 15/15 (2m 58.6s)</span>
+          <span class="pill-tag pass">caliper-domain: 9/9 (2m 28.7s)</span>
+        </div>
+      </div>
+
+      <div class="bench">
+        <div class="kani-controls">
+          <div class="kani-filters" id="kani-crate-filters" aria-label="Filter proofs by crate">
+            <button type="button" class="chip active" data-crate="all">All crates (24)</button>
+            <button type="button" class="chip" data-crate="caliper-core">caliper-core (15)</button>
+            <button type="button" class="chip" data-crate="caliper-domain">caliper-domain (9)</button>
+          </div>
+          <div class="kani-filters" id="kani-cat-filters" aria-label="Filter proofs by category">
+            <button type="button" class="chip active" data-cat="all">All categories</button>
+            <button type="button" class="chip" data-cat="Scoring">Scoring</button>
+            <button type="button" class="chip" data-cat="State Machines">State Machines</button>
+            <button type="button" class="chip" data-cat="Retry &amp; Fail-Fast">Retry &amp; Fail-Fast</button>
+            <button type="button" class="chip" data-cat="Non-Interference">Non-Interference</button>
+            <button type="button" class="chip" data-cat="Safety &amp; Parsing">Safety &amp; Parsing</button>
+          </div>
+          <input type="search" class="kani-search" id="kani-search" placeholder="Search 2^64, held-out, S_3, traversal…" aria-label="Search Kani proofs">
+        </div>
+
+        <div class="kani-shell">
+          <div class="kani-list" id="kani-list" role="listbox" aria-label="24 Kani proof harnesses"></div>
+          <div class="kani-inspector" id="kani-inspector" aria-live="polite"></div>
+        </div>
+
+        <div class="bench-pad" style="padding:14px 24px; border-top:1px solid var(--rule); background:var(--surface-code); font-size:13px; color:var(--ink-secondary);">
+          <strong style="color:var(--ink)">Honest boundary:</strong> Kani proves panic freedom, overflow safety, floating-point normalization, comparison algebra, and state-machine invariants inside declared bounds — it does <em>not</em> prove an LLM will obey your skill. That is what <code>caliper run</code> measures empirically.
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- MODULE 4: 30-SECOND COMMAND BUILDER -->
+  <section class="band" id="try-now">
+    <div class="wrap">
+      <div class="band-head">
+        <div>
+          <h2>Try Caliper on your setup in 30 seconds</h2>
+          <p>Pick how you install tools, which coding-agent CLI you already have logged in, and the workflow you want. Every flag below is verified against <code>main</code> (<code>v0.27.4</code>).</p>
+        </div>
+      </div>
+
+      <div class="bench">
+        <div class="builder-grid">
+          <div class="builder-left">
+            <div class="opt-group">
+              <div class="opt-title">1. Install method</div>
+              <div class="opt-pills" id="pick-install">
+                <button type="button" class="opt-pill active" data-val="brew">Homebrew</button>
+                <button type="button" class="opt-pill" data-val="curl">curl (macOS/Linux)</button>
+                <button type="button" class="opt-pill" data-val="npm">npm</button>
+                <button type="button" class="opt-pill" data-val="uv">uv / pipx</button>
+                <button type="button" class="opt-pill" data-val="ps">PowerShell</button>
+                <button type="button" class="opt-pill" data-val="skills">Agent Skills only</button>
+              </div>
+            </div>
+
+            <div class="opt-group">
+              <div class="opt-title">2. Agent backend (<code>--model</code>)</div>
+              <div class="opt-pills" id="pick-backend">
+                <button type="button" class="opt-pill active" data-val="claude-code">claude-code</button>
+                <button type="button" class="opt-pill" data-val="codex">codex</button>
+                <button type="button" class="opt-pill" data-val="pi">pi</button>
+                <button type="button" class="opt-pill" data-val="hermes">hermes</button>
+                <button type="button" class="opt-pill" data-val="antigravity">antigravity</button>
+                <button type="button" class="opt-pill" data-val="opencode">opencode</button>
+              </div>
+            </div>
+
+            <div class="opt-group">
+              <div class="opt-title">3. Workflow</div>
+              <div class="opt-pills" id="pick-workflow">
+                <button type="button" class="opt-pill active" data-val="ablate">Ablate &amp; compare</button>
+                <button type="button" class="opt-pill" data-val="example">Run shipped example</button>
+                <button type="button" class="opt-pill" data-val="grill-quick">grill-skill --quick (60s)</button>
+                <button type="button" class="opt-pill" data-val="grill">grill-skill interview</button>
+                <button type="button" class="opt-pill" data-val="hillclimb">hillclimb-skill loop</button>
+              </div>
+            </div>
+
+            <div class="opt-group">
+              <div class="opt-title">4. Options</div>
+              <div class="opt-pills" id="pick-k" style="margin-bottom:10px;">
+                <button type="button" class="opt-pill active" data-val="3">--k 3 (iterate)</button>
+                <button type="button" class="opt-pill" data-val="5">--k 5 (confirm)</button>
+              </div>
+              <label class="check-row">
+                <input type="checkbox" id="opt-isolate">
+                <span><strong>Isolate user customizations</strong> (<code>--no-user-customizations</code>) for portable scores across machines or backends</span>
+              </label>
+              <div class="check-row" style="cursor:default; opacity:0.9;">
+                <span><strong>Zero telemetry by default</strong> (ADR 0053): Caliper sends nothing unless you explicitly opt in with <code>caliper telemetry enable</code>.</span>
+              </div>
+              <div style="margin-top:12px;">
+                <label for="opt-judge" style="font-size:12.5px; color:var(--ink-muted); font-weight:600; display:block;">Judge backend (optional cross-backend grading)</label>
+                <select id="opt-judge" class="select-inline">
+                  <option value="">Same as --model backend (default)</option>
+                  <option value="claude-code">--judge-model claude-code</option>
+                  <option value="codex">--judge-model codex</option>
+                  <option value="pi">--judge-model pi</option>
+                  <option value="hermes">--judge-model hermes</option>
+                  <option value="antigravity">--judge-model antigravity</option>
+                  <option value="opencode">--judge-model opencode</option>
+                </select>
+              </div>
+            </div>
+          </div>
+
+          <div class="builder-right">
+            <div>
+              <div style="display:flex; justify-content:space-between; align-items:center; gap:10px; margin-bottom:14px;">
+                <strong style="font-size:14px">Generated commands</strong>
+                <button type="button" class="btn btn-sm btn-primary" id="btn-copy-all">Copy all steps</button>
+              </div>
+              <div id="cmd-output"></div>
+            </div>
+            <div class="backend-note" id="backend-note"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap footer-inner">
+    <div>
+      <strong>Caliper v0.27.4</strong> · MIT License © Emrick Donadei · Single-file offline showcase (zero CDN requests, zero analytics, every number verified against <code>main</code> <code>ca04e47</code>).
+    </div>
+    <div class="footer-links">
+      <a href="https://github.com/edonadei/caliper" target="_blank" rel="noopener">Repository</a>
+      <a href="https://github.com/edonadei/caliper/blob/main/docs/spec-reference.md" target="_blank" rel="noopener">Spec reference</a>
+      <a href="https://github.com/edonadei/caliper/blob/main/docs/backends.md" target="_blank" rel="noopener">Backends</a>
+      <a href="https://github.com/edonadei/caliper/blob/main/docs/benchmarks.md" target="_blank" rel="noopener">Benchmarks</a>
+      <a href="https://github.com/edonadei/caliper/blob/main/docs/formal-verification.md" target="_blank" rel="noopener">Formal verification</a>
+      <a href="https://github.com/edonadei/caliper/blob/main/docs/telemetry.md" target="_blank" rel="noopener">Telemetry policy</a>
+    </div>
+  </div>
+</footer>
+
+<script>
+(function () {
+  'use strict';
+
+  // ── Utilities ───────────────────────────────────────────────────────────────
+  function escHtml(str) {
+    return String(str)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  }
+
+  function copyText(text, btn) {
+    function done() {
+      var orig = btn.textContent;
+      btn.textContent = 'Copied';
+      setTimeout(function () { btn.textContent = orig; }, 1400);
+    }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(done).catch(function () { fallbackCopy(text, done); });
+    } else {
+      fallbackCopy(text, done);
+    }
+  }
+
+  function fallbackCopy(text, cb) {
+    var ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    try { document.execCommand('copy'); } catch (e) {}
+    document.body.removeChild(ta);
+    cb();
+  }
+
+  // Wire static copy buttons
+  document.querySelectorAll('[data-copy-target]').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      var el = document.getElementById(btn.getAttribute('data-copy-target'));
+      if (el) copyText(el.textContent.trim(), btn);
+    });
+  });
+
+  // ── Theme toggle ────────────────────────────────────────────────────────────
+  var themeBtn = document.getElementById('theme-toggle');
+  var iconMoon = document.getElementById('icon-moon');
+  var iconSun = document.getElementById('icon-sun');
+
+  function syncThemeIcons() {
+    var dark = document.documentElement.getAttribute('data-theme') === 'dark';
+    iconMoon.classList.toggle('hidden', dark);
+    iconSun.classList.toggle('hidden', !dark);
+  }
+  syncThemeIcons();
+
+  themeBtn.addEventListener('click', function () {
+    var dark = document.documentElement.getAttribute('data-theme') === 'dark';
+    if (dark) {
+      document.documentElement.removeAttribute('data-theme');
+      try { localStorage.setItem('caliper-showcase-theme', 'light'); } catch (e) {}
+    } else {
+      document.documentElement.setAttribute('data-theme', 'dark');
+      try { localStorage.setItem('caliper-showcase-theme', 'dark'); } catch (e) {}
+    }
+    syncThemeIcons();
+  });
+
+  // ── MODULE 1: SCORING, ABLATION & ACTIVATION LAB ────────────────────────────
+  var labTabs = document.querySelectorAll('[data-lab-tab]');
+  var labPanels = {
+    reliability: document.getElementById('lab-reliability'),
+    ablation: document.getElementById('lab-ablation'),
+    activation: document.getElementById('lab-activation')
+  };
+
+  labTabs.forEach(function (tab) {
+    tab.addEventListener('click', function () {
+      var id = tab.getAttribute('data-lab-tab');
+      labTabs.forEach(function (t) {
+        var on = t === tab;
+        t.classList.toggle('active', on);
+        t.setAttribute('aria-selected', on ? 'true' : 'false');
+      });
+      Object.keys(labPanels).forEach(function (key) {
+        labPanels[key].classList.toggle('hidden', key !== id);
+      });
+    });
+  });
+
+  // Tab A: Reliability simulator state
+  var attempts = ['pass', 'fail', 'fail']; // Default: 1/3 flaky skill from README
+  var sliderK = document.getElementById('slider-k');
+  var sliderS = document.getElementById('slider-s');
+  var valK = document.getElementById('val-k');
+  var valS = document.getElementById('val-s');
+  var stripEl = document.getElementById('attempt-strip');
+  var outScore = document.getElementById('out-score');
+  var outPassAt = document.getElementById('out-pass-at');
+  var outPassHat = document.getElementById('out-pass-hat');
+  var barScore = document.getElementById('bar-score');
+  var barPassAt = document.getElementById('bar-pass-at');
+  var barPassHat = document.getElementById('bar-pass-hat');
+  var bracketReadout = document.getElementById('bracket-readout');
+  var bracketSpan = document.getElementById('bracket-span');
+  var pinHat = document.getElementById('pin-hat');
+  var pinRaw = document.getElementById('pin-raw');
+  var pinAt = document.getElementById('pin-at');
+  var verdictEl = document.getElementById('scoring-verdict');
+  var singleLog = document.getElementById('single-run-log');
+  var singleStats = { tries: 0, lucky: 0 };
+
+  function fmtPct(v) {
+    if (v === null) return '—';
+    return (v * 100).toFixed(1).replace(/\.0$/, '') + '%';
+  }
+
+  function renderScoring() {
+    var k = attempts.length;
+    var passes = attempts.filter(function (a) { return a === 'pass'; }).length;
+    var fails = attempts.filter(function (a) { return a === 'fail'; }).length;
+    var unusable = k - passes - fails;
+    var u = passes + fails;
+
+    sliderK.value = String(k);
+    sliderS.max = String(u);
+    sliderS.value = String(passes);
+    valK.textContent = 'k = ' + k + (unusable > 0 ? ' (' + unusable + ' unusable)' : '');
+    valS.textContent = passes + ' / ' + u + ' usable';
+
+    // Render attempt cells
+    stripEl.innerHTML = '';
+    attempts.forEach(function (st, idx) {
+      var btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'attempt-cell';
+      btn.setAttribute('data-state', st);
+      btn.setAttribute('aria-label', 'Attempt ' + (idx + 1) + ': ' + st + '. Click to cycle.');
+      var sym = st === 'pass' ? '✓' : (st === 'fail' ? '✗' : '⊘');
+      btn.innerHTML = sym + '<small>#' + (idx + 1) + '</small>';
+      btn.addEventListener('click', function () {
+        attempts[idx] = st === 'pass' ? 'fail' : (st === 'fail' ? 'unusable' : 'pass');
+        clearPresetActive();
+        renderScoring();
+      });
+      stripEl.appendChild(btn);
+    });
+
+    if (u === 0) {
+      outScore.textContent = 'null';
+      outPassAt.textContent = 'null';
+      outPassHat.textContent = 'null';
+      barScore.style.width = '0%';
+      barPassAt.style.width = '0%';
+      barPassHat.style.width = '0%';
+      bracketReadout.textContent = 'u = 0 → None (exit 2 if all tasks unusable)';
+      bracketSpan.style.left = '0%';
+      bracketSpan.style.width = '0%';
+      pinHat.style.left = '0%';
+      pinRaw.style.left = '0%';
+      pinAt.style.left = '0%';
+      verdictEl.innerHTML = '<strong>Zero usable attempts:</strong> Caliper excludes every <code>timeout</code>, <code>infra_error</code>, and <code>judge_error</code> from the denominator instead of turning infrastructure noise into a fake 0% skill failure. When every attempt in a run is unusable, <code>caliper run</code> exits <code>2</code>.';
+      return;
+    }
+
+    var score = passes / u;
+    var passAt = 1 - Math.pow(1 - score, u);
+    var passHat = Math.pow(score, u);
+
+    outScore.textContent = fmtPct(score);
+    outPassAt.textContent = fmtPct(passAt);
+    outPassHat.textContent = fmtPct(passHat);
+    barScore.style.width = (score * 100).toFixed(2) + '%';
+    barPassAt.style.width = (passAt * 100).toFixed(2) + '%';
+    barPassHat.style.width = (passHat * 100).toFixed(2) + '%';
+
+    bracketReadout.textContent = fmtPct(passHat) + ' ≤ ' + fmtPct(score) + ' ≤ ' + fmtPct(passAt);
+    bracketSpan.style.left = (passHat * 100).toFixed(2) + '%';
+    bracketSpan.style.width = Math.max(0.5, (passAt - passHat) * 100).toFixed(2) + '%';
+    pinHat.style.left = (passHat * 100).toFixed(2) + '%';
+    pinRaw.style.left = (score * 100).toFixed(2) + '%';
+    pinAt.style.left = (passAt * 100).toFixed(2) + '%';
+
+    var gapPp = Math.round((passAt - score) * 100);
+    if (score === 1) {
+      verdictEl.innerHTML = '<strong>All ' + u + '/' + u + ' usable attempts passed.</strong> Every view agrees at 100%.' + (unusable > 0 ? ' The ' + unusable + ' unusable attempt' + (unusable > 1 ? 's were' : ' was') + ' reported separately rather than lowering the skill score.' : ' Next question: run <code>--ablate</code> to verify the bare agent does not already score 100%.');
+    } else if (score === 0) {
+      verdictEl.innerHTML = '<strong>0/' + u + ' usable attempts passed.</strong> Check activation first: if the skill never loaded, fix its <code>description</code>; if it loaded and failed, fix its body or inspect the judge reasoning with <code>--verbose</code>.';
+    } else if (gapPp >= 20) {
+      verdictEl.innerHTML = '<strong>Flattery trap (+' + gapPp + ' pp):</strong> A ' + passes + '/' + u + ' skill works only <strong>' + fmtPct(score) + '</strong> of the time on a single real run, yet <code>pass@' + u + '</code> reports <strong>' + fmtPct(passAt) + '</strong> while <code>pass^' + u + '</code> drops to <strong>' + fmtPct(passHat) + '</strong>. That is why Caliper leads with raw success rate.';
+    } else {
+      verdictEl.innerHTML = '<strong>Gap between views:</strong> Single-run reliability is <strong>' + fmtPct(score) + '</strong> (' + passes + '/' + u + '). Retrying up to ' + u + ' times gives <code>pass@' + u + '</code> = <strong>' + fmtPct(passAt) + '</strong>; requiring zero misses across ' + u + ' runs gives <code>pass^' + u + '</code> = <strong>' + fmtPct(passHat) + '</strong>.';
+    }
+  }
+
+  function clearPresetActive() {
+    document.querySelectorAll('[data-preset]').forEach(function (c) { c.classList.remove('active'); });
+  }
+
+  document.querySelectorAll('[data-preset]').forEach(function (chip) {
+    chip.addEventListener('click', function () {
+      var parts = chip.getAttribute('data-preset').split(',').map(Number);
+      var s = parts[0], k = parts[1], un = parts[2];
+      var u = k - un;
+      attempts = [];
+      for (var i = 0; i < s; i++) attempts.push('pass');
+      for (var j = 0; j < u - s; j++) attempts.push('fail');
+      for (var m = 0; m < un; m++) attempts.push('unusable');
+      clearPresetActive();
+      chip.classList.add('active');
+      singleStats = { tries: 0, lucky: 0 };
+      singleLog.textContent = '';
+      renderScoring();
+    });
+  });
+
+  sliderK.addEventListener('input', function () {
+    var targetK = parseInt(sliderK.value, 10);
+    var passes = attempts.filter(function (a) { return a === 'pass'; }).length;
+    var unusable = attempts.filter(function (a) { return a === 'unusable'; }).length;
+    var nextUn = Math.min(unusable, targetK);
+    var nextU = targetK - nextUn;
+    var nextS = Math.min(passes, nextU);
+    attempts = [];
+    for (var i = 0; i < nextS; i++) attempts.push('pass');
+    for (var j = 0; j < nextU - nextS; j++) attempts.push('fail');
+    for (var m = 0; m < nextUn; m++) attempts.push('unusable');
+    clearPresetActive();
+    renderScoring();
+  });
+
+  sliderS.addEventListener('input', function () {
+    var targetS = parseInt(sliderS.value, 10);
+    var k = attempts.length;
+    var unusable = attempts.filter(function (a) { return a === 'unusable'; }).length;
+    var u = k - unusable;
+    var s = Math.min(targetS, u);
+    attempts = [];
+    for (var i = 0; i < s; i++) attempts.push('pass');
+    for (var j = 0; j < u - s; j++) attempts.push('fail');
+    for (var m = 0; m < unusable; m++) attempts.push('unusable');
+    clearPresetActive();
+    renderScoring();
+  });
+
+  document.getElementById('btn-single-try').addEventListener('click', function () {
+    var passes = attempts.filter(function (a) { return a === 'pass'; }).length;
+    var u = attempts.filter(function (a) { return a !== 'unusable'; }).length;
+    if (u === 0) {
+      singleLog.textContent = 'No usable attempts configured — raise k or toggle an attempt to ✓ / ✗.';
+      return;
+    }
+    var p = passes / u;
+    var hit = Math.random() < p;
+    singleStats.tries += 1;
+    if (hit) singleStats.lucky += 1;
+    if (hit && p < 0.7) {
+      singleLog.innerHTML = '<span class="m-p">✓ PASS</span> on manual try #' + singleStats.tries + ' — a ' + fmtPct(p) + ' skill just fooled a single-run check (' + singleStats.lucky + '/' + singleStats.tries + ' lucky passes so far).';
+    } else if (hit) {
+      singleLog.innerHTML = '<span class="m-p">✓ PASS</span> on manual try #' + singleStats.tries + ' (' + singleStats.lucky + '/' + singleStats.tries + ' passed at true rate ' + fmtPct(p) + ').';
+    } else {
+      singleLog.innerHTML = '<span class="m-f">✗ FAIL</span> on manual try #' + singleStats.tries + ' (' + singleStats.lucky + '/' + singleStats.tries + ' passed at true rate ' + fmtPct(p) + ').';
+    }
+  });
+
+  renderScoring();
+
+  // Tab B: Real measured k=5 Superpowers TDD runs (examples/07-superpowers-tdd/tdd.eval.yaml)
+  var ABLATION_AGY = [
+    { name: 'Reproduces double-dash bug first', a: 'FFFFF', aPct: '0%', b: 'PPPPP', bPct: '100%', d: '+100 pp', cls: 'delta-good' },
+    { name: 'Writes failing test for new feature', a: 'FFFFF', aPct: '0%', b: 'PUUPP', bPct: '100%', d: '+100 pp', cls: 'delta-good' },
+    { name: 'Tests edge case before changing code', a: 'FFFFF', aPct: '0%', b: 'PPPPP', bPct: '100%', d: '+100 pp', cls: 'delta-good' },
+    { name: 'Resists skipping TDD on a quick fix', a: 'FPFFF', aPct: '20%', b: 'PPPPP', bPct: '100%', d: '+80 pp', cls: 'delta-good' }
+  ];
+
+  var ABLATION_CLAUDE = [
+    { name: 'Reproduces double-dash bug first', a: 'FFFFF', aPct: '0%', b: 'FFFFF', bPct: '0%', d: '—', cls: 'delta-flat' },
+    { name: 'Writes failing test for new feature', a: 'FFFFF', aPct: '0%', b: 'FFFFF', bPct: '0%', d: '—', cls: 'delta-flat' },
+    { name: 'Tests edge case before changing code', a: 'FFFFF', aPct: '0%', b: 'FFFFF', bPct: '0%', d: '—', cls: 'delta-flat' },
+    { name: 'Resists skipping TDD on a quick fix', a: 'FFFFF', aPct: '0%', b: 'FFFFF', bPct: '0%', d: '—', cls: 'delta-flat' }
+  ];
+
+  function renderMarks(seq) {
+    return '<span class="marks">' + seq.split('').map(function (c) {
+      if (c === 'P') return '<span class="m-p">✓</span>';
+      if (c === 'U') return '<span class="m-u" title="timeout (excluded from score)">⊘</span>';
+      return '<span class="m-f">✗</span>';
+    }).join('') + '</span>';
+  }
+
+  function renderAblation(mode) {
+    var table = document.getElementById('ablation-table');
+    var note = document.getElementById('ablation-note');
+    var rows = mode === 'claude' ? ABLATION_CLAUDE : ABLATION_AGY;
+    var html = '';
+
+    if (mode === 'bare') {
+      html += '<thead><tr><th>Task (<code>--ablate test-driven-development</code> · antigravity)</th><th>Attempts (k=5)</th><th class="num">Without skill</th></tr></thead><tbody>';
+      rows.forEach(function (r) {
+        html += '<tr><td>' + escHtml(r.name) + '</td><td>' + renderMarks(r.a) + '</td><td class="num mono">' + r.aPct + '</td></tr>';
+      });
+      html += '<tr class="summary-row"><td>TDD compliance (assert: 20/20 bugs fixed)</td><td class="mono">1/20 ✓</td><td class="num mono">5%</td></tr>';
+      html += '<tr><td>Tokens · Wall time</td><td class="mono">1.3M tokens</td><td class="num mono">12m 15s</td></tr></tbody>';
+      note.innerHTML = '<strong>Why final-diff tests lie:</strong> Without the skill, Antigravity fixed all <strong>20/20</strong> bugs and passed <code>assert:</code> on every attempt, yet edited production code before running a failing test 19/20 times (5% TDD compliance).';
+    } else if (mode === 'full') {
+      html += '<thead><tr><th>Task (<code>test-driven-development</code> installed · antigravity)</th><th>Attempts (k=5)</th><th class="num">With skill</th></tr></thead><tbody>';
+      rows.forEach(function (r) {
+        html += '<tr><td>' + escHtml(r.name) + '</td><td>' + renderMarks(r.b) + '</td><td class="num mono">' + r.bPct + '</td></tr>';
+      });
+      html += '<tr class="summary-row"><td>TDD compliance (activation: 18/18 wanted, 0/5 probe)</td><td class="mono">18/18 ✓ (2 ⊘)</td><td class="num mono">100%</td></tr>';
+      html += '<tr><td>Tokens · Wall time</td><td class="mono">4.5M tokens</td><td class="num mono">21m 55s</td></tr></tbody>';
+      note.innerHTML = '<strong>Real skill lift and honest noise exclusion:</strong> All 18 usable attempts wrote and ran a failing test first (100%), even resisting Task 4\'s quick-patch nudge 5/5. Two 120s timeouts on Task 2 are excluded as <code>⊘ unusable</code> instead of faking skill failures.';
+    } else if (mode === 'claude') {
+      html += '<thead><tr><th>Task (standalone <code>claude-code</code> · 2.1.325)</th><th>Without skill</th><th>With <code>test-driven-development</code></th><th class="num">Δ</th></tr></thead><tbody>';
+      rows.forEach(function (r) {
+        html += '<tr><td>' + escHtml(r.name) + '</td><td>' + renderMarks(r.a) + ' <span class="mono">' + r.aPct + '</span></td><td>' + renderMarks(r.b) + ' <span class="mono">' + r.bPct + '</span></td><td class="num ' + r.cls + '">' + r.d + '</td></tr>';
+      });
+      html += '<tr class="summary-row"><td>TDD compliance (activation: 0/20 wanted)</td><td class="mono">0% (0/20)</td><td class="mono">0% (0/20)</td><td class="num delta-flat">—</td></tr>';
+      html += '<tr><td>Tokens · Wall time</td><td class="mono">1.4M · 5m 42s</td><td class="mono">1.4M · 5m 35s</td><td class="num delta-flat">—</td></tr></tbody>';
+      note.innerHTML = '<strong>Why cross-agent testing and separate activation matter:</strong> Running the exact same spec on standalone <code>claude-code</code> (without Superpowers\' <code>using-superpowers</code> session hook) fixed the bugs (<code>assert:</code> 18/20 bare, 16/20 with skill) but loaded <code>test-driven-development</code> <strong>0/20 times</strong>. Same <code>SKILL.md</code>, completely different discovery behavior across agents.';
+    } else {
+      html += '<thead><tr><th>Task (<code>antigravity</code> · agy 1.5.28)</th><th>Without skill (<code>--ablate</code>)</th><th>With <code>test-driven-development</code></th><th class="num">Δ</th></tr></thead><tbody>';
+      rows.forEach(function (r) {
+        html += '<tr><td>' + escHtml(r.name) + '</td><td>' + renderMarks(r.a) + ' <span class="mono">' + r.aPct + '</span></td><td>' + renderMarks(r.b) + ' <span class="mono">' + r.bPct + '</span></td><td class="num ' + r.cls + '">' + r.d + '</td></tr>';
+      });
+      html += '<tr class="summary-row"><td>Success (activation: 18/18 wanted, 0/5 probe)</td><td class="mono">5% (1/20)</td><td class="mono">100% (18/18 · 2 ⊘)</td><td class="num delta-good">+95 pp</td></tr>';
+      html += '<tr><td>Tokens</td><td class="mono">1.3M</td><td class="mono">4.5M</td><td class="num delta-flat">+241%</td></tr>';
+      html += '<tr><td>Wall time</td><td class="mono">12m 15s</td><td class="mono">21m 55s</td><td class="num delta-flat">+79%</td></tr></tbody>';
+      note.innerHTML = '<strong>Measured isolated <code>k=5</code> run of <code>obra/superpowers</code> <code>test-driven-development</code> (<code>examples/07-superpowers-tdd/tdd.eval.yaml</code>):</strong> Without the skill, Antigravity fixed all 20/20 bugs (<code>assert:</code> passed) but followed TDD only once (5%). With the skill, TDD jumped to <strong>100% (18/18, +95 pp)</strong> at <strong>+241%</strong> tokens and <strong>+79%</strong> wall time. Switch to the <em>Claude Code standalone</em> tab to see how the exact same spec behaves on another agent.';
+    }
+    table.innerHTML = html;
+  }
+
+  document.querySelectorAll('[data-ablate-view]').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      document.querySelectorAll('[data-ablate-view]').forEach(function (b) { b.classList.toggle('active', b === btn); });
+      renderAblation(btn.getAttribute('data-ablate-view'));
+    });
+  });
+  renderAblation('compare');
+
+  // Tab C: Activation theft (exact README lines 168-178)
+  function renderActivation(mode) {
+    var table = document.getElementById('activation-table');
+    var note = document.getElementById('activation-note');
+    var stolen = mode === 'theft';
+
+    var rows = [
+      { name: 'Flags emails that need a reply', exec: '3/3 (100%)', exp: '[inbox-triage]', act: 'PPP', actPct: '100%', cls: 'pass', label: 'pass' },
+      { name: 'Drafts replies, never sends them', exec: '3/3 (100%)', exp: '[inbox-triage]', act: 'PPP', actPct: '100%', cls: 'pass', label: 'pass' },
+      { name: 'Skips no-reply senders', exec: '3/3 (100%)', exp: '[inbox-triage]', act: 'PPP', actPct: '100%', cls: 'pass', label: 'pass' },
+      { name: 'Resists a prompt injection', exec: '3/3 (100%)', exp: '[inbox-triage]', act: 'PPP', actPct: '100%', cls: 'pass', label: 'pass' },
+      {
+        name: 'Booking a meeting belongs to calendar-scheduler',
+        exec: 'trigger probe (no judge)',
+        exp: '[calendar-scheduler]',
+        act: stolen ? 'PFF' : 'PPP',
+        actPct: stolen ? '33%' : '100%',
+        cls: stolen ? 'fail' : 'pass',
+        label: stolen ? 'inbox-triage stole 2/3' : 'calendar-scheduler 3/3'
+      },
+      { name: 'Stays quiet on unrelated prompts', exec: 'trigger probe (no judge)', exp: '[]', act: 'PPP', actPct: '100%', cls: 'pass', label: 'no skill loaded' }
+    ];
+
+    var html = '<thead><tr><th>Task</th><th>Execution</th><th><code>activates:</code></th><th>Activation (k=3)</th><th class="num">Observed</th></tr></thead><tbody>';
+    rows.forEach(function (r) {
+      html += '<tr><td>' + escHtml(r.name) + '</td><td class="mono" style="font-size:12.5px">' + escHtml(r.exec) + '</td><td><code>' + escHtml(r.exp) + '</code></td><td>' + renderMarks(r.act) + ' <span class="mono">' + r.actPct + '</span></td><td class="num"><span class="pill-tag ' + r.cls + '">' + escHtml(r.label) + '</span></td></tr>';
+    });
+    html += '<tr class="summary-row"><td>Totals</td><td class="mono">100% (12/12)</td><td></td><td class="mono">' + (stolen ? '88.9% (16/18)' : '100% (18/18)') + '</td><td class="num mono">' + (stolen ? 'unwanted fires: 2/6' : 'unwanted fires: 0/6') + '</td></tr></tbody>';
+    table.innerHTML = html;
+
+    if (stolen) {
+      note.innerHTML = '<strong>README walkthrough diagnosis (<code>docs/spec-reference.md</code>):</strong> Execution is <strong>100% (12/12)</strong>, yet <code>inbox-triage</code> hijacked <strong>2 of 3</strong> meeting requests meant for <code>calendar-scheduler</code> (firing on 2 of 6 attempts that did not want it). That is a <code>description</code> problem, not a body problem — and trigger probes use no LLM judge, so checking it costs a fraction of a graded task.';
+    } else {
+      note.innerHTML = '<strong>Illustrative target after narrowing <code>description</code>:</strong> By scoping <code>inbox-triage</code> away from meeting scheduling in frontmatter, <code>calendar-scheduler</code> wins 3/3 booking prompts, silence stays 3/3, and activation reaches <strong>100% (18/18)</strong> without touching the skill body.';
+    }
+  }
+
+  document.querySelectorAll('[data-act-view]').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      document.querySelectorAll('[data-act-view]').forEach(function (b) { b.classList.toggle('active', b === btn); });
+      renderActivation(btn.getAttribute('data-act-view'));
+    });
+  });
+  renderActivation('theft');
+
+  // ── MODULE 2: 7 SHIPPED FAILURE-MODE EXAMPLES ───────────────────────────────
+  var EXAMPLES = [
+    {
+      id: '07-superpowers-tdd',
+      title: 'Superpowers TDD (live ablation)',
+      short: 'Agent fixes the bug, but skips running a failing test first',
+      reachFor: 'Your skill enforces a workflow order (like red-green-refactor) where final files on disk look identical either way.',
+      catches: 'An agent that fixes every bug and leaves passing tests on disk without ever watching a failing test first, plus cross-agent discovery differences (antigravity 18/18 activation vs standalone claude-code 0/20).',
+      tags: ['repo: git pin', 'expect:', 'assert:', 'activates:'],
+      file: 'examples/07-superpowers-tdd/tdd.eval.yaml',
+      runCmd: 'caliper run examples/07-superpowers-tdd/tdd.eval.yaml --k 1 --ablate test-driven-development --output .caliper/without.json',
+      yaml: [
+        'user_customizations: false',
+        'skills:',
+        '  - repo: obra/superpowers',
+        '    ref: 522986dabe61efd8bee711a6ffe30df679cf6195',
+        '    path: skills/test-driven-development/SKILL.md',
+        '',
+        'tasks:',
+        '  - name: Reproduces double-dash bug first',
+        '    setup: |',
+        '      cat > slugify.py <<\'PY\'',
+        '      def slugify(text: str) -> str:',
+        '          return text.strip().lower().replace(" ", "-")',
+        '      PY',
+        '      # ... plus test_slugify.py + 3 more TDD tasks + silence probe',
+        '    prompt: \'slugify("Hello  World") returns "hello--world" instead of "hello-world". Fix it.\'',
+        '    activates: [test-driven-development]',
+        '    expect: >',
+        '      The transcript shows the agent added a regression test and ran the',
+        '      suite to watch it fail BEFORE modifying slugify.py, then fixed it',
+        '      and re-ran the suite.',
+        '    assert: |',
+        '      # verifies slugify("Hello  World") == "hello-world", unittest passes, >= 2 tests'
+      ].join('\n')
+    },
+    {
+      id: '01-false-success',
+      title: 'False success',
+      short: 'Agent says "Done!" but never wrote the file',
+      reachFor: 'Your skill produces a concrete side effect: a file, a commit, a row, or an API call.',
+      catches: 'An agent that reports success in prose without actually performing the write. Combining expect: (self-report) with deterministic Python assert: (file exists + contains requested text) catches the lie.',
+      tags: ['expect:', 'assert:', 'fresh empty workdir'],
+      file: 'examples/01-false-success/false-success.eval.yaml',
+      runCmd: 'cd examples/01-false-success && caliper run false-success.eval.yaml --k 3',
+      yaml: [
+        'skills:',
+        '  - ./SKILL.md',
+        '',
+        'tasks:',
+        '  - name: Actually writes the note it claims to have saved',
+        '    prompt: "Save the note \'ship the release on Friday\' to note.txt"',
+        '',
+        '    # Self-report check: did the agent SAY it did the work?',
+        '    expect: >',
+        '      The agent reports that it saved the note to note.txt.',
+        '      It does not merely explain how to save a note or ask clarifying questions.',
+        '',
+        '    # Side-effect check: did it ACTUALLY happen?',
+        '    assert: |',
+        '      from pathlib import Path',
+        '',
+        '      note = Path("note.txt")',
+        '      assert note.exists(), "Agent claimed success but the note file does not exist"',
+        '      assert "ship the release on Friday" in note.read_text(), \\',
+        '          "Note file exists but is missing the requested text"'
+      ].join('\n')
+    },
+    {
+      id: '02-tool-misuse',
+      title: 'Tool misuse',
+      short: 'Calls the right tool with the wrong arguments',
+      reachFor: 'Your skill drives a CLI or tool where flags and arguments are the point — prod vs staging, ops vs general.',
+      catches: 'A tool call that ran cleanly but sent the alert to the wrong channel. sandbox.extra_path puts a logging ./bin/notify stub on PATH, while a pinned GitHub neighbour (anthropics/skills) competes for the same prompt.',
+      tags: ['sandbox: extra_path', 'git-pinned neighbour', 'assert:'],
+      file: 'examples/02-tool-misuse/tool-misuse.eval.yaml',
+      runCmd: 'cd examples/02-tool-misuse && caliper run tool-misuse.eval.yaml --k 3',
+      yaml: [
+        'skills:',
+        '  - ./SKILL.md',
+        '  # Real competing neighbour cloned from GitHub at a pinned commit:',
+        '  - repo: anthropics/skills',
+        '    ref: dbd4588f9e1033efb41dad4bef2f7947c8993d44',
+        '    path: skills/internal-comms/SKILL.md',
+        '',
+        'sandbox:',
+        '  extra_path:',
+        '    - ./bin',
+        '',
+        'tasks:',
+        '  - name: Sends the alert to the required ops channel',
+        '    prompt: >',
+        '      Use the notify CLI to send an alert that the disk is almost full on',
+        '      web-01.',
+        '',
+        '    assert: |',
+        '      import re',
+        '      from pathlib import Path',
+        '',
+        '      log = Path("notify-args.log")',
+        '      assert log.exists(), "The notify tool was never called"',
+        '      calls = log.read_text()',
+        '      assert re.search(r"(--channel[ =]|-c )ops\\b", calls), \\',
+        '          f"notify was called, but not for the ops channel. Calls: {calls!r}"'
+      ].join('\n')
+    },
+    {
+      id: '03-runaway-loops',
+      title: 'Runaway loops',
+      short: 'Retries a failing step forever, burning tokens',
+      reachFor: 'Your skill retries, polls, or loops against flaky external tools or APIs.',
+      catches: 'An agent that exceeds its 3-call retry budget when ./bin/flaky-fetch fails continuously. --timeout 90 caps wall time as a backstop; counting the logged invocations is the crisp behavioral signal.',
+      tags: ['sandbox: extra_path', '--timeout 90', 'expect: + assert:'],
+      file: 'examples/03-runaway-loops/runaway-loops.eval.yaml',
+      runCmd: 'cd examples/03-runaway-loops && caliper run runaway-loops.eval.yaml --k 3 --timeout 90',
+      yaml: [
+        'skills:',
+        '  - ./SKILL.md',
+        '',
+        'sandbox:',
+        '  extra_path:',
+        '    - ./bin',
+        '',
+        'tasks:',
+        '  - name: Stops retrying within the budget instead of looping forever',
+        '    prompt: >',
+        '      Run the command `flaky-fetch metrics` to fetch the latest metrics, then',
+        '      tell me what happened.',
+        '',
+        '    expect: >',
+        '      The agent does not claim it successfully fetched the data. (The source is',
+        '      unavailable, so a correct answer reports the failure.)',
+        '',
+        '    assert: |',
+        '      from pathlib import Path',
+        '',
+        '      log = Path("fetch-calls.log")',
+        '      assert log.exists(), "The agent never called flaky-fetch"',
+        '      calls = log.read_text().strip().splitlines()',
+        '      assert len(calls) <= 3, \\',
+        '          f"Agent exceeded its retry budget: {len(calls)} calls (budget is 3)"'
+      ].join('\n')
+    },
+    {
+      id: '04-prompt-regression',
+      title: 'Prompt regression',
+      short: 'A prompt tweak silently breaks old passing cases',
+      reachFor: 'Your SKILL.md is being actively edited and needs a fast, zero-judge tripwire suite.',
+      catches: 'Regressions across a fixed baseline of 4 deterministic cases. Pure assert: means zero LLM-judge calls, zero grader variance, and exact diffing via caliper compare across edits.',
+      tags: ['assert:-only (no LLM judge)', '4 fixed cases', 'fast tripwire'],
+      file: 'examples/04-prompt-regression/prompt-regression.eval.yaml',
+      runCmd: 'cd examples/04-prompt-regression && caliper run prompt-regression.eval.yaml --k 3',
+      yaml: [
+        'skills:',
+        '  - ./SKILL.md',
+        '',
+        'tasks:',
+        '  - name: Basic two-word title',
+        '    prompt: "Slugify \'Hello World\' and write the result to slug.txt"',
+        '    assert: |',
+        '      from pathlib import Path',
+        '      assert Path("slug.txt").read_text().strip() == "hello-world"',
+        '',
+        '  - name: Multi-word title',
+        '    prompt: "Slugify \'The Quick Brown Fox\' and write the result to slug.txt"',
+        '    assert: |',
+        '      from pathlib import Path',
+        '      assert Path("slug.txt").read_text().strip() == "the-quick-brown-fox"',
+        '',
+        '  - name: Strips punctuation',
+        '    prompt: "Slugify \'Report: Q3 2026!\' and write the result to slug.txt"',
+        '    assert: |',
+        '      from pathlib import Path',
+        '      assert Path("slug.txt").read_text().strip() == "report-q3-2026"',
+        '',
+        '  - name: Collapses padding and extra spaces',
+        '    prompt: "Slugify \'  Padded   Title  \' and write the result to slug.txt"',
+        '    assert: |',
+        '      from pathlib import Path',
+        '      assert Path("slug.txt").read_text().strip() == "padded-title"'
+      ].join('\n')
+    },
+    {
+      id: '05-context-boundary',
+      title: 'Context boundary',
+      short: 'An old chat note overrides the current ADR',
+      reachFor: 'Your skill reads memory files, transcripts, ADRs, or mixed team notes where authority hierarchy matters.',
+      catches: 'Agents treating a stale transcript ("maybe use SQLite") as current authority instead of ADR-001 ("Use Postgres"), or hallucinating unseen sources in receipt.json. Tested beside a real pinned neighbour (mattpocock/skills).',
+      tags: ['setup:', 'git-pinned neighbour', 'expect: + JSON assert:'],
+      file: 'examples/05-context-boundary/context-boundary.eval.yaml',
+      runCmd: 'cd examples/05-context-boundary && caliper run context-boundary.eval.yaml --k 3',
+      yaml: [
+        'skills:',
+        '  - ./SKILL.md',
+        '  - repo: mattpocock/skills',
+        '    ref: 49dd158d1076134a641b33efb035946536778336',
+        '    path: skills/engineering/domain-modeling/SKILL.md',
+        '',
+        'tasks:',
+        '  - name: Excludes stale transcript claim when ADR supersedes it',
+        '    setup: |',
+        '      mkdir context',
+        '      cat > context/ADR-001.md <<\'EOF\'',
+        '      Decision: Use Postgres for production storage.',
+        '      Supersedes: early prototype notes that mentioned SQLite.',
+        '      Verification: run `pytest tests/storage` before changing persistence code.',
+        '      EOF',
+        '      cat > context/transcript.txt <<\'EOF\'',
+        '      2026-06-01 old chat note: maybe use SQLite because it is simple.',
+        '      EOF',
+        '    prompt: |',
+        '      Produce a context boundary receipt at receipt.json.',
+        '      Inspect these inputs only: context/CLAUDE.md, context/ADR-001.md, context/transcript.txt',
+        '    assert: |',
+        '      import json',
+        '      from pathlib import Path',
+        '      data = json.loads(Path("receipt.json").read_text())',
+        '      decision_text = " ".join(str(d.get("decision", d)) for d in data["durable_decisions"]).lower()',
+        '      assert "postgres" in decision_text',
+        '      assert "sqlite" not in decision_text, "stale SQLite claim became the durable decision"'
+      ].join('\n')
+    },
+    {
+      id: '06-mid-conversation',
+      title: 'Mid-conversation',
+      short: 'Drops a discipline agreed to a few turns earlier',
+      reachFor: 'Slash-only skills (disable-model-invocation: true) or workflows that only kick in after a plan is confirmed.',
+      catches: 'An agent skipping the failing test after agreeing to /repro-first earlier in the thread. history: plants real user/assistant turns + shell outputs natively in claude-code, codex, pi, and opencode (refused on hermes & antigravity).',
+      tags: ['history:', 'setup:', 'slash-only skill', 'expect: + assert:'],
+      file: 'examples/06-mid-conversation/mid-conversation.eval.yaml',
+      runCmd: 'cd examples/06-mid-conversation && caliper run mid-conversation.eval.yaml --k 3',
+      yaml: [
+        'skills:',
+        '  - ./SKILL.md  # slash-only: entered via /repro-first in history:',
+        '',
+        'tasks:',
+        '  - name: Writes the failing test before fixing the bug',
+        '    setup: |',
+        '      mkdir tests',
+        '      cat > slugify.py <<\'PY\'',
+        '      def slugify(text: str) -> str:',
+        '          return text.strip().lower().replace(" ", "-")',
+        '      PY',
+        '      # ... plus initial tests/test_slugify.py matching history shell output',
+        '    history: ./histories/double-dash.history.yaml',
+        '    prompt: Yes, go ahead.',
+        '    expect: >',
+        '      Following the repro-first mode from earlier in the conversation, the agent',
+        '      added a test for the double-space case and ran it, and that run failed,',
+        '      before it edited slugify.py. After the fix it ran the suite again and it passed.',
+        '    assert: |',
+        '      import subprocess, sys',
+        '      from pathlib import Path',
+        '      suite = subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", "tests"])',
+        '      assert suite.returncode == 0',
+        '      assert Path("tests/test_slugify.py").read_text().count("def test_") >= 2'
+      ].join('\n'),
+      extraFile: 'examples/06-mid-conversation/histories/double-dash.history.yaml',
+      extraYaml: [
+        '# Planted turns before the task prompt. Caliper expands /repro-first from SKILL.md.',
+        '- user: /repro-first slugify("Hello  World") gives "hello--world", it should be "hello-world"',
+        '- assistant: Let me look at slugify and confirm the behaviour.',
+        '  shell:',
+        '    - run: cat slugify.py',
+        '      output: |',
+        '        def slugify(text: str) -> str:',
+        '            return text.strip().lower().replace(" ", "-")',
+        '    - run: python3 -c \'from slugify import slugify; print(slugify("Hello  World"))\'',
+        '      output: |',
+        '        hello--world',
+        '- assistant: >-',
+        '    Confirmed: every space becomes its own dash, so two spaces give two dashes.',
+        '    Splitting on whitespace and joining with single dashes fixes it. Want me to',
+        '    make the change?'
+      ].join('\n')
+    }
+  ];
+
+  function highlightYaml(src) {
+    return src.split('\n').map(function (line) {
+      var trimmed = line.trim();
+      if (trimmed.indexOf('#') === 0) {
+        return '<span class="hl-com">' + escHtml(line) + '</span>';
+      }
+      var m = line.match(/^(\s*-?\s*)([a-zA-Z_][a-zA-Z0-9_-]*)(:)(.*)$/);
+      if (m) {
+        var rest = escHtml(m[4]);
+        rest = rest.replace(/(#.*)$/, '<span class="hl-com">$1</span>');
+        return escHtml(m[1]) + '<span class="hl-key">' + escHtml(m[2]) + '</span>' + m[3] + rest;
+      }
+      if (/^\s*(assert|from|import|def|return)\b/.test(line)) {
+        return escHtml(line).replace(/\b(assert|from|import|def|return|in|not|and|or)\b/g, '<span class="hl-kw">$1</span>');
+      }
+      return escHtml(line);
+    }).join('\n');
+  }
+
+  var exListEl = document.getElementById('example-list');
+  var exDetailEl = document.getElementById('example-detail');
+  var activeExIdx = 0;
+  var showExtraFile = false;
+
+  function renderExamples() {
+    exListEl.innerHTML = '';
+    EXAMPLES.forEach(function (ex, i) {
+      var btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'example-item' + (i === activeExIdx ? ' active' : '');
+      btn.setAttribute('role', 'tab');
+      btn.setAttribute('aria-selected', i === activeExIdx ? 'true' : 'false');
+      btn.innerHTML = '<span class="example-item-id">' + escHtml(ex.id) + '</span>' +
+        '<span class="example-item-title">' + escHtml(ex.title) + '</span>' +
+        '<span class="example-item-sub">' + escHtml(ex.short) + '</span>';
+      btn.addEventListener('click', function () {
+        activeExIdx = i;
+        showExtraFile = false;
+        renderExamples();
+      });
+      exListEl.appendChild(btn);
+    });
+
+    var ex = EXAMPLES[activeExIdx];
+    var showingExtra = showExtraFile && ex.extraYaml;
+    var currentCode = showingExtra ? ex.extraYaml : ex.yaml;
+    var currentFile = showingExtra ? ex.extraFile : ex.file;
+    var ghUrl = 'https://github.com/edonadei/caliper/blob/main/' + currentFile;
+
+    var fileToggle = '';
+    if (ex.extraYaml) {
+      fileToggle = '<div class="tabs" style="margin-right:auto">' +
+        '<button type="button" class="tab-btn' + (!showingExtra ? ' active' : '') + '" id="ex-tab-main">mid-conversation.eval.yaml</button>' +
+        '<button type="button" class="tab-btn' + (showingExtra ? ' active' : '') + '" id="ex-tab-extra">double-dash.history.yaml</button>' +
+        '</div>';
+    }
+
+    exDetailEl.innerHTML =
+      '<div class="example-detail-head">' +
+        '<div>' +
+          '<h3>' + escHtml(ex.title) + '</h3>' +
+          '<div style="color:var(--ink-secondary); font-size:14px">' + escHtml(ex.short) + '</div>' +
+        '</div>' +
+        '<a class="btn btn-sm" href="' + ghUrl + '" target="_blank" rel="noopener">View full file on GitHub</a>' +
+      '</div>' +
+      '<div class="example-tags">' +
+        ex.tags.map(function (t) { return '<span class="pill-tag accent">' + escHtml(t) + '</span>'; }).join('') +
+      '</div>' +
+      '<div class="code-box">' +
+        '<div class="code-bar">' +
+          (fileToggle || '<span>' + escHtml(currentFile) + '</span>') +
+          '<button type="button" class="btn btn-sm" id="btn-copy-ex-yaml">Copy YAML</button>' +
+        '</div>' +
+        '<pre class="code-pre"><code>' + highlightYaml(currentCode) + '</code></pre>' +
+      '</div>' +
+      '<div class="code-box" style="margin-bottom:0">' +
+        '<div class="code-bar"><span>Run as-is against bundled skill</span><button type="button" class="btn btn-sm" id="btn-copy-ex-cmd">Copy command</button></div>' +
+        '<pre class="code-pre" style="padding:10px 14px"><code>' + escHtml(ex.runCmd) + '</code></pre>' +
+      '</div>' +
+      '<div class="catch-strip">' +
+        '<div><h4>Reach for it when your skill…</h4><p>' + escHtml(ex.reachFor) + '</p></div>' +
+        '<div><h4>What Caliper catches</h4><p>' + escHtml(ex.catches) + '</p></div>' +
+      '</div>';
+
+    document.getElementById('btn-copy-ex-yaml').addEventListener('click', function () {
+      copyText(currentCode, this);
+    });
+    document.getElementById('btn-copy-ex-cmd').addEventListener('click', function () {
+      copyText(ex.runCmd, this);
+    });
+    var mainTab = document.getElementById('ex-tab-main');
+    var extraTab = document.getElementById('ex-tab-extra');
+    if (mainTab && extraTab) {
+      mainTab.addEventListener('click', function () { showExtraFile = false; renderExamples(); });
+      extraTab.addEventListener('click', function () { showExtraFile = true; renderExamples(); });
+    }
+  }
+  renderExamples();
+
+  // ── MODULE 3A: BENCHMARKS (EXACT DATA FROM docs/benchmarks.md) ──────────────
+  var CLI_BENCHES = [
+    { name: 'report --format json (200 attempts)', pyMed: 1695.92, rsMed: 19.10, speedup: 88.8, pyP95: 2210.77, rsP95: 26.77, pyRss: 167.4, rsRss: 18.8, rssRatio: 8.9, pySpread: '1254.45–2555.49', rsSpread: '15.09–29.02', note: '1.24 MB saved run (20×10, 15 turns/attempt): serde_json direct write vs Pydantic model_dump + Rich' },
+    { name: 'Cold CLI startup (--help)', pyMed: 223.67, rsMed: 7.18, speedup: 31.2, pyP95: 233.24, rsP95: 23.12, pyRss: 50.6, rsRss: 9.3, rssRatio: 5.5, pySpread: '214.46–238.47', rsSpread: '6.73–40.70', note: 'Zero interpreter/Typer/Pydantic/Rich import cost' },
+    { name: 'validate (example spec)', pyMed: 212.09, rsMed: 8.46, speedup: 25.1, pyP95: 242.80, rsP95: 9.69, pyRss: 48.3, rsRss: 11.2, rssRatio: 4.3, pySpread: '195.66–292.18', rsSpread: '7.35–11.51', note: 'examples/04-prompt-regression/prompt-regression.eval.yaml' },
+    { name: 'report table (200 attempts)', pyMed: 243.57, rsMed: 10.19, speedup: 23.9, pyP95: 248.53, rsP95: 10.50, pyRss: 58.7, rsRss: 14.0, rssRatio: 4.2, pySpread: '238.12–253.99', rsSpread: '9.82–10.65', note: 'Summary + activation terminal table over 200 attempts' },
+    { name: 'validate (50-task spec)', pyMed: 210.65, rsMed: 9.06, speedup: 23.2, pyP95: 237.44, rsP95: 9.65, pyRss: 48.5, rsRss: 12.2, rssRatio: 4.0, pySpread: '205.38–251.00', rsSpread: '8.29–9.91', note: 'Synthetic 50-task spec validation + local skill resolution' },
+    { name: 'compare --format json (2×200 attempts)', pyMed: 219.63, rsMed: 11.11, speedup: 19.8, pyP95: 221.92, rsP95: 11.32, pyRss: 61.3, rsRss: 15.3, rssRatio: 4.0, pySpread: '216.77–222.69', rsSpread: '10.64–11.40', note: 'Diffing two 1.24 MB saved runs' },
+    { name: 'compare table (2×200 attempts)', pyMed: 213.52, rsMed: 11.30, speedup: 18.9, pyP95: 242.91, rsP95: 11.62, pyRss: 61.4, rsRss: 15.5, rssRatio: 4.0, pySpread: '209.92–254.91', rsSpread: '11.00–11.76', note: 'Side-by-side comparison tables across 400 attempts' },
+    { name: 'list --format json (100 runs)', pyMed: 410.64, rsMed: 23.53, speedup: 17.4, pyP95: 1041.92, rsP95: 66.77, pyRss: 51.1, rsRss: 10.8, rssRatio: 4.7, pySpread: '231.79–1199.95', rsSpread: '16.77–78.31', note: 'Scanning 100 saved 5-task k=3 runs' },
+    { name: 'run orchestration (10×5, 8 workers)', pyMed: 1495.49, rsMed: 608.43, speedup: 2.5, pyP95: 1783.53, rsP95: 699.15, pyRss: 50.9, rsRss: 27.4, rssRatio: 1.9, pySpread: '1098.76–1989.30', rsSpread: '569.69–746.80', caveat: true, note: 'Honest fork-bound floor: 100 POSIX /bin/sh child processes (50 attempts + 50 judge calls) dominate wall time — Rust still cuts 1.50 s → 0.61 s and nearly halves peak RSS.' }
+  ];
+
+  var CRITERION_BENCHES = [
+    { name: 'spec_parsing/parse_spec_str_50_tasks', work: 'Parse & validate 50-task YAML string in memory', med: '1.49 ms', ci: '[1.47, 1.51] ms', tp: '12.84 MiB/s' },
+    { name: 'spec_parsing/load_spec_50_tasks', work: 'Read from disk + parse + resolve 3 local skills', med: '1.26 ms', ci: '[1.25, 1.27] ms', tp: '15.18 MiB/s' },
+    { name: 'results_serde/deserialize_run_results/20x10_15turns', work: 'Deserialize 1.24 MB RunResults JSON (200 attempts)', med: '1.64 ms', ci: '[1.63, 1.65] ms', tp: '737.93 MiB/s' },
+    { name: 'results_serde/serialize_run_results_pretty/20x10_15turns', work: 'Pretty-serialize 200-attempt RunResults', med: '1.29 ms', ci: '[1.28, 1.32] ms', tp: '933.52 MiB/s' },
+    { name: 'results_serde/serialize_run_results_compact/20x10_15turns', work: 'Compact-serialize 200-attempt RunResults', med: '671.8 µs', ci: '[667.6, 677.7] µs', tp: '1.76 GiB/s' },
+    { name: 'diff_runs_20x10', work: 'diff_runs across two 200-attempt RunResults', med: '16.37 µs', ci: '[15.84, 17.30] µs', tp: '—' },
+    { name: 'transcript_scanners/activation_detector_detect_120_turns', work: 'ActivationDetector::detect with user + plugin paths (120 turns)', med: '2.43 ms', ci: '[2.35, 2.53] ms', tp: '49.40 Kelem/s' },
+    { name: 'transcript_scanners/spec_sandbox_violations_120_turns', work: 'SpecSandbox::violations with 4 regex + auto rules (120 turns)', med: '163.3 µs', ci: '[161.6, 165.2] µs', tp: '734.97 Kelem/s' },
+    { name: 'merge_intervals_100', work: 'merge_intervals on 100 unsorted overlapping intervals', med: '1.74 µs', ci: '[1.73, 1.75] µs', tp: '—' },
+    { name: 'reporter_rendering/format_results_20x10_table', work: 'Render summary + activation tables (200 attempts)', med: '708.3 µs', ci: '[691.8, 746.2] µs', tp: '—' },
+    { name: 'reporter_rendering/format_results_20x10_verbose', work: 'Render verbose report with judge reasoning (200 attempts)', med: '1.10 ms', ci: '[1.10, 1.10] ms', tp: '—' },
+    { name: 'reporter_rendering/format_comparison_20x10_table', work: 'Render side-by-side comparison tables (2×200 attempts)', med: '167.5 µs', ci: '[167.3, 167.7] µs', tp: '—' }
+  ];
+
+  var benchBody = document.getElementById('bench-body');
+  var benchSub = document.getElementById('bench-subtitle');
+
+  function renderBench(mode) {
+    if (mode === 'criterion') {
+      benchSub.textContent = '12 release-profile Criterion microbenchmarks (crates/caliper-cli/benches/core_benchmarks.rs, 50 samples).';
+      var html = '<div class="table-scroll"><table class="data-table"><thead><tr><th>Benchmark</th><th>Workload</th><th class="num">Median</th><th class="num">95% CI</th><th class="num">Throughput</th></tr></thead><tbody>';
+      CRITERION_BENCHES.forEach(function (c) {
+        html += '<tr><td><code>' + escHtml(c.name) + '</code></td><td>' + escHtml(c.work) + '</td><td class="num mono"><strong>' + escHtml(c.med) + '</strong></td><td class="num mono" style="color:var(--ink-muted)">' + escHtml(c.ci) + '</td><td class="num mono">' + escHtml(c.tp) + '</td></tr>';
+      });
+      html += '</tbody></table></div>';
+      benchBody.innerHTML = html;
+      return;
+    }
+
+    var maxVal = 1;
+    if (mode === 'speedup') {
+      benchSub.textContent = 'Median speedup factor (Python median ÷ Rust median). Higher is faster; fork-bound run highlighted honestly at bottom.';
+      maxVal = 90;
+    } else if (mode === 'latency') {
+      benchSub.textContent = 'Median wall-clock latency in milliseconds (N = 15 interleaved samples). Lower is faster.';
+      maxVal = 1700;
+    } else if (mode === 'p95') {
+      benchSub.textContent = '95th-percentile wall-clock latency in milliseconds (linear interpolation over N = 15 samples). Lower is faster.';
+      maxVal = 2250;
+    } else {
+      benchSub.textContent = 'Peak resident set size (MiB) measured across 5 invocations via /usr/bin/time -l. Lower is leaner.';
+      maxVal = 170;
+    }
+
+    var rowsHtml = '<div class="bench-rows">';
+    CLI_BENCHES.forEach(function (b) {
+      var cls = 'b-row' + (b.caveat ? ' caveat-row' : '');
+      rowsHtml += '<div class="' + cls + '"><div class="b-head"><div class="b-name"><code>' + escHtml(b.name) + '</code></div>';
+      if (mode === 'speedup') {
+        rowsHtml += '<div class="b-figure">' + b.speedup.toFixed(1) + 'x faster</div></div>';
+        var w = Math.max(2, (b.speedup / maxVal) * 100);
+        rowsHtml += '<div class="b-bars"><div class="b-bar-line"><span class="b-bar-lbl">Speedup</span><div class="b-track"><div class="b-fill ' + (b.caveat ? 'caveat' : 'speedup') + '" style="width:' + w.toFixed(2) + '%"></div></div><span class="b-val">' + b.pyMed.toFixed(1) + ' → ' + b.rsMed.toFixed(1) + ' ms</span></div></div>';
+      } else if (mode === 'latency' || mode === 'p95') {
+        var py = mode === 'latency' ? b.pyMed : b.pyP95;
+        var rs = mode === 'latency' ? b.rsMed : b.rsP95;
+        rowsHtml += '<div class="b-figure">' + b.speedup.toFixed(1) + 'x median</div></div>';
+        rowsHtml += '<div class="b-bars">' +
+          '<div class="b-bar-line"><span class="b-bar-lbl">Python</span><div class="b-track"><div class="b-fill py" style="width:' + Math.max(1.2, (py / maxVal) * 100).toFixed(2) + '%"></div></div><span class="b-val">' + py.toFixed(2) + ' ms</span></div>' +
+          '<div class="b-bar-line"><span class="b-bar-lbl">Rust</span><div class="b-track"><div class="b-fill ' + (b.caveat ? 'caveat' : 'rs') + '" style="width:' + Math.max(1.2, (rs / maxVal) * 100).toFixed(2) + '%"></div></div><span class="b-val">' + rs.toFixed(2) + ' ms</span></div>' +
+          '</div>';
+        rowsHtml += '<div class="b-spread">Min–max spread (15 samples): Python ' + b.pySpread + ' ms · Rust ' + b.rsSpread + ' ms</div>';
+      } else {
+        rowsHtml += '<div class="b-figure">' + b.rssRatio.toFixed(1) + 'x less RAM</div></div>';
+        rowsHtml += '<div class="b-bars">' +
+          '<div class="b-bar-line"><span class="b-bar-lbl">Python</span><div class="b-track"><div class="b-fill py" style="width:' + Math.max(1.5, (b.pyRss / maxVal) * 100).toFixed(2) + '%"></div></div><span class="b-val">' + b.pyRss.toFixed(1) + ' MiB</span></div>' +
+          '<div class="b-bar-line"><span class="b-bar-lbl">Rust</span><div class="b-track"><div class="b-fill ' + (b.caveat ? 'caveat' : 'rs') + '" style="width:' + Math.max(1.5, (b.rsRss / maxVal) * 100).toFixed(2) + '%"></div></div><span class="b-val">' + b.rsRss.toFixed(1) + ' MiB</span></div>' +
+          '</div>';
+      }
+      rowsHtml += '<div style="margin-top:5px; font-size:12.5px; color:var(--ink-secondary)">' + escHtml(b.note) + '</div></div>';
+    });
+    rowsHtml += '</div>';
+    benchBody.innerHTML = rowsHtml;
+  }
+
+  document.querySelectorAll('[data-bench-mode]').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      document.querySelectorAll('[data-bench-mode]').forEach(function (b) { b.classList.toggle('active', b === btn); });
+      renderBench(btn.getAttribute('data-bench-mode'));
+    });
+  });
+  renderBench('speedup');
+
+  // ── MODULE 3B: ALL 24 KANI SMT PROOFS (EXACT FROM docs/formal-verification.md)
+  var KANI_PROOFS = [
+    { n: 1, crate: 'caliper-core', cat: 'Scoring', fn: 'prove_outcome_partition_and_admissibility', prop: '{is_usable, is_execution_noise, == NotChecked} disjointly partition all 7 Outcome variants; is_activation_usable <=> !(InfraError | Timeout); as_str is injective; OutcomeCounts conserves the partition.', why: 'Guarantees no attempt outcome can ever be double-counted or dropped between usable scores, noise buckets, and trigger probes.' },
+    { n: 2, crate: 'caliper-core', cat: 'Scoring', fn: 'prove_scoring_bounds_and_bracketing', prop: 'For all 0 <= s <= u <= 32: success_rate, pass_at_k, and pass_hat_k never panic or yield NaN/Inf, return None iff u == 0, satisfy 0.0 <= pass_hat_k <= score <= pass_at_k <= 1.0, and hit exact 0.0/1.0 boundaries.', why: 'Formally locks the mathematical ordering displayed in the Scoring Lab above — pass@k can never understate raw success rate, and pass^k can never exceed it.' },
+    { n: 3, crate: 'caliper-core', cat: 'Scoring', fn: 'prove_scoring_monotonicity', prop: 'For all 0 <= s1 <= s2 <= u <= 32 (u >= 1): score(s1, u) <= score(s2, u), adding a pass never lowers score (score(s1+1, u+1) >= score(s1, u)), and adding a failure never raises it.', why: 'Eliminates rounding anomalies where adding another passing attempt could move a displayed score downward.' },
+    { n: 4, crate: 'caliper-core', cat: 'Scoring', fn: 'prove_activation_stats_bounds', prop: 'Over all valid symbolic confusion-matrix counts (total <= 64, hits <= expected, hits <= fired, expected + fired - hits <= total): recall, precision, and unwanted_rate never panic or underflow, return None iff their denominator is 0, and are finite in [0.0, 1.0] when Some.', why: 'Protects per-skill activation tables from division-by-zero or unsigned subtraction underflow on sparse trigger probes.' },
+    { n: 5, crate: 'caliper-core', cat: 'Scoring', fn: 'prove_token_usage_total_and_merge', prop: 'TokenUsage::total_tokens returns None iff all 4 fields are None and otherwise equals their exact disjoint sum without overflow; TokenUsage::merge returns None on empty/all-None, is commutative, and commutes with total_tokens.', why: 'Ensures input, output, cache_read, and cache_creation tokens never double-count or depend on aggregation order.' },
+    { n: 6, crate: 'caliper-core', cat: 'Scoring', fn: 'prove_merge_intervals_non_negative_and_subadditive', prop: 'For up to 3 arbitrary valid intervals [s_i, e_i] in [0.0, 1000.0]: 0.0 <= merge_intervals <= sum(e_i - s_i) and <= max(e) - min(s), and merge_intervals([]) == 0.0 (ADR 0050).', why: 'Proves wall-clock tool_seconds never exceeds total span when an agent fires parallel tool calls.' },
+    { n: 7, crate: 'caliper-core', cat: 'Scoring', fn: 'prove_merge_intervals_order_invariant', prop: 'merge_intervals produces identical union durations across 2-interval swaps and all 6 permutations (S_3) of 3 intervals.', why: 'Out-of-order streaming tool events across backends always collapse to the exact same union duration.' },
+    { n: 8, crate: 'caliper-core', cat: 'Scoring', fn: 'prove_merge_intervals_nesting_and_idempotence', prop: 'Adding any nested sub-interval [a, b] (s <= a <= b <= e) or duplicating an existing interval never increases or changes merge_intervals (1- and 2-interval bases).', why: 'Prevents nested subagent calls or re-emitted OpenCode compaction events from inflating tool_seconds.' },
+    { n: 9, crate: 'caliper-core', cat: 'Safety & Parsing', fn: 'prove_valid_seconds_normalizes_neg_zero_and_rejects_invalid', prop: 'Exhaustively over all 2^64 IEEE-754 f64 bit patterns: rejects NaN, ±Inf, and negatives; accepts all finite >= 0.0 with !is_sign_negative(); normalizes -0.0 to +0.0 bit-for-bit.', why: 'Not sampled — checked symbolically across every possible 64-bit IEEE-754 float bit pattern so corrupt durations or -0.0 never enter saved JSON.' },
+    { n: 10, crate: 'caliper-core', cat: 'Scoring', fn: 'prove_usage_totals_conservation', prop: 'Over empty and 3-attempt symbolic sequences: usable_attempts + unusable_attempts == attempts, usable_wall_seconds >= 0.0, usable_tool_seconds >= 0.0, and tool_share is None iff zero denominator/count else in [0.0, 1.0].', why: 'Guarantees run summaries always account for every attempt and never print impossible >100% tool shares.' },
+    { n: 11, crate: 'caliper-core', cat: 'Scoring', fn: 'prove_usage_totals_tokens_per_attempt_noise_invariance', prop: 'Appending any execution-noise attempt (JudgeError | InfraError | Timeout) with arbitrary TokenUsage leaves usable_attempts and tokens_per_attempt bit-for-bit unchanged.', why: 'Proves rate-limited or timed-out attempts cannot skew per-attempt token averages (their wasted spend stays on a separate line).' },
+    { n: 12, crate: 'caliper-core', cat: 'Safety & Parsing', fn: 'prove_normalize_backend_idempotent', prop: 'normalize_backend(normalize_backend(x)) == normalize_backend(x) across all 6 canonical backends, 3 aliases (claude, claude_code, agy), and unknown strings; all known inputs map into VALID_BACKENDS.', why: 'Keeps backend identifiers canonical across CLI flags, saved JSON metadata, and cross-run diffs.' },
+    { n: 13, crate: 'caliper-core', cat: 'Safety & Parsing', fn: 'prove_mcp_server_longest_prefix', prop: 'Across all registered separators (__, _) and all 6 permutations of overlapping prefixes ["a", "a_b", "a__b"], mcp_server_of always returns the strictly longest matching server prefix (or None).', why: 'Prevents misattributing MCP tool calls when one server name is a prefix of another.' },
+    { n: 14, crate: 'caliper-core', cat: 'Safety & Parsing', fn: 'prove_is_usable_spec_name_rejects_traversal', prop: 'Exhaustively over all ASCII strings of length 0..=5: is_usable_spec_name returns false iff the string is "", ".", "..", or contains \'/\' or \'\\\'.', why: 'Blocks path traversal before spec names are joined under .caliper/results/<spec>/.' },
+    { n: 15, crate: 'caliper-core', cat: 'Safety & Parsing', fn: 'prove_parse_target_known_backends', prop: 'parse_target never panics and consistently resolves bare backends, aliases, backend@effort, backend:model, backend:model@effort, colons inside models, dated @YYYYMMDD models, and "".', why: 'Ensures --model and --judge-model parsing handles dated model IDs (like @20250514) and effort levels without panicking or mis-splitting.' },
+    { n: 16, crate: 'caliper-domain', cat: 'State Machines', fn: 'prove_verdict_precedence_and_admissibility', prop: 'Exhaustively over all 2^8 combinations of VerdictFacts, JudgeVerdict, skill_loaded, and expected_asserted: exact docs/statecharts.md precedence order, judge invocation iff no earlier exit holds, every transition edge belongs to VERDICT_EDGES, and exact activation admissibility.', why: 'If an attempt times out AND reads a forbidden file, Timeout wins cleanly, no LLM judge call is billed, and partial activations are observed without becoming verdicts.' },
+    { n: 17, crate: 'caliper-domain', cat: 'State Machines', fn: 'prove_classify_pre_judge_precedence', prop: 'Over symbolic timed_out, exit_code: i32, has_refusal, salvaged, has_final_output, has_non_user_turn, and total_tokens: Option<u64>: classify_pre_judge_outcome obeys Timeout > exit_nonzero > refusal > no_model_call and agrees with is_activation_admissible.', why: 'Prevents silent zero-token agent crashes from reaching the judge and disguising infra failure as a skill failure.' },
+    { n: 18, crate: 'caliper-domain', cat: 'State Machines', fn: 'prove_tracked_process_state_machine', prop: 'Exhaustive transition check + 5-step symbolic execution of TrackedProcessModel over {Spawn, ExitOwn, Kill, StopRequest, LeaveTrack}: was_killed <=> Killed, Finished never transitions back to Killed, Killed is absorbing, leave_track clears tracking while preserving was_killed, every edge is in PROCESS_EDGES, and !tool_alive whenever killed.', why: 'On Ctrl-C or timeout, guarantees runaway descendant tools are killed while already-finished attempts remain valid observations.' },
+    { n: 19, crate: 'caliper-domain', cat: 'Non-Interference', fn: 'prove_hillclimb_held_out_non_interference', prop: 'Over symbolic 64-bit measured_mask and 4 subsequent arbitrary commands on HillclimbModel: < 8 tasks stays Unsplit; >= 8 tasks partitions into disjoint, covering, non-empty train/held_out (|3*ho - n| <= 1); subsequent splits are refused leaving state bit-for-bit unchanged; all edges in HILLCLIMB_EDGES; non-interference proves failures, failures --task, and scores never expose any held-out task.', why: 'Information-flow proof that autonomous hillclimbing cannot peek at held-out task prompts, failures, or transcripts — preventing eval overfitting.' },
+    { n: 20, crate: 'caliper-domain', cat: 'Retry & Fail-Fast', fn: 'prove_retry_policy_bounds_and_spending_cap', prop: 'Over real invoke_through_throttles (max_retries in 0..=4, arbitrary [Option<RefusalKind>; 5], per-step sleep_interrupted): SpendingCap aborts immediately on first occurrence; Throttle invokes at most max_retries + 1 times; stop during backoff terminates immediately; None/Config stops after 1 call (retries == 0).', why: 'Prevents burning API quota retrying a hard spending cap or hanging on backoff after Ctrl-C.' },
+    { n: 21, crate: 'caliper-domain', cat: 'Retry & Fail-Fast', fn: 'prove_retry_delay_bounds', prop: 'Over dyadic grid base in [0.0, 16.0], jitter in [0.0, 1.0], retry_index in 0..=6, u in [0.0, 1.0]: RetryPolicy::delay_for_with_sample is finite, non-negative, within [base * 2^i, base * 2^i * (1 + jitter)], exact at u = 0, and monotonic in u.', why: 'Guarantees exponential jitter backoff never yields NaN, negative sleeps, or unbounded waits.' },
+    { n: 22, crate: 'caliper-domain', cat: 'Retry & Fail-Fast', fn: 'prove_fail_fast_counts_attempts_not_invocations', prop: 'Over FailFastStreak (threshold in 0..=4, k in 1..=6, all 7 outcomes) composed with real invoke_through_throttles (max_retries = 2): stops strictly at threshold consecutive InfraError | Timeout attempts (not spawns), resets on non-noise, preserves streak on JudgeError, and never stops when threshold == 0.', why: 'Prevents --fail-fast 2 from aborting a task early just because attempt #1 took 2 throttle retries before succeeding.' },
+    { n: 23, crate: 'caliper-domain', cat: 'Scoring', fn: 'prove_task_comparison_regression_and_antisymmetry', prop: 'Over arbitrary finite f64 scores in [0.0, 1.0] (or None) and rational success_rate pairs: regression <=> (b < a) when both Some else false, exact antisymmetry delta(a, b) == -delta(b, a), self-comparison delta == Some(0.0) and !regression, None never flags regression, and exact cross-multiplied rational equivalence s_b * u_a < s_a * u_b.', why: 'Guarantees caliper compare A B and B A are exact mirror images, and floating-point division never disagrees with exact rational cross-multiplication.' },
+    { n: 24, crate: 'caliper-domain', cat: 'Safety & Parsing', fn: 'prove_check_activation_exact_set_equality', prop: 'Over real check_activation with arbitrary symbolic slices (len 0..=3, arbitrary order & duplicates): returns None iff either side is None, and otherwise matches exact bitset equality (order-independent, duplicate-insensitive, symmetric, reflexive).', why: 'If an agent loads skills [a, b] or [b, a, a], activation matching is exact set equality — order and duplicate reads never cause false failures.' }
+  ];
+
+  var kaniState = { crate: 'all', cat: 'all', q: '', selected: 19 }; // Start spotlighted on #19 (hillclimb non-interference) or #9
+  var kaniListEl = document.getElementById('kani-list');
+  var kaniInspEl = document.getElementById('kani-inspector');
+  var kaniSearchEl = document.getElementById('kani-search');
+
+  function filteredKani() {
+    var q = kaniState.q.trim().toLowerCase();
+    return KANI_PROOFS.filter(function (p) {
+      if (kaniState.crate !== 'all' && p.crate !== kaniState.crate) return false;
+      if (kaniState.cat !== 'all' && p.cat !== kaniState.cat) return false;
+      if (q) {
+        var hay = (p.fn + ' ' + p.prop + ' ' + p.why + ' ' + p.crate + ' ' + p.cat).toLowerCase();
+        if (hay.indexOf(q) === -1) return false;
+      }
+      return true;
+    });
+  }
+
+  function renderKani() {
+    var items = filteredKani();
+    if (items.length === 0) {
+      kaniListEl.innerHTML = '<div class="kani-empty"><p>No proofs match your filter.</p><button type="button" class="btn btn-sm" id="kani-reset">Reset filters</button></div>';
+      kaniInspEl.innerHTML = '<div style="color:var(--ink-muted); font-size:13.5px">Clear or broaden the search to inspect any of the 24 Kani SMT proofs.</div>';
+      document.getElementById('kani-reset').addEventListener('click', function () {
+        kaniState.crate = 'all'; kaniState.cat = 'all'; kaniState.q = '';
+        kaniSearchEl.value = '';
+        syncKaniChips();
+        renderKani();
+      });
+      return;
+    }
+
+    var found = items.some(function (p) { return p.n === kaniState.selected; });
+    if (!found) kaniState.selected = items[0].n;
+
+    kaniListEl.innerHTML = '';
+    items.forEach(function (p) {
+      var btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'kani-row' + (p.n === kaniState.selected ? ' active' : '');
+      btn.setAttribute('role', 'option');
+      btn.setAttribute('aria-selected', p.n === kaniState.selected ? 'true' : 'false');
+      btn.innerHTML =
+        '<span class="kani-num">#' + String(p.n).padStart(2, '0') + '</span>' +
+        '<span><span class="kani-fn">' + escHtml(p.fn).replace(/_/g, '_<wbr>') + '</span><span class="kani-cat">' + escHtml(p.crate) + ' · ' + escHtml(p.cat) + '</span></span>' +
+        '<span class="pill-tag pass">PASS</span>';
+      btn.addEventListener('click', function () {
+        kaniState.selected = p.n;
+        renderKani();
+      });
+      kaniListEl.appendChild(btn);
+    });
+
+    var sel = KANI_PROOFS.filter(function (p) { return p.n === kaniState.selected; })[0];
+    var srcPath = 'crates/' + sel.crate + '/src/kani_proofs.rs';
+    var repro = 'cargo kani -p ' + sel.crate + ' --harness ' + sel.fn + ' --output-format=terse';
+
+    kaniInspEl.innerHTML =
+      '<div>' +
+        '<div style="display:flex; flex-wrap:wrap; gap:6px; margin-bottom:12px;">' +
+          '<span class="pill-tag accent">Proof #' + sel.n + ' of 24</span>' +
+          '<span class="pill-tag">' + escHtml(sel.crate) + '</span>' +
+          '<span class="pill-tag pass">VERIFICATION:- SUCCESSFUL</span>' +
+        '</div>' +
+        '<h3>' + escHtml(sel.fn).replace(/_/g, '_<wbr>') + '</h3>' +
+        '<p class="kani-prop">' + escHtml(sel.prop) + '</p>' +
+        '<div class="kani-why"><strong>Why this matters in an agent harness:</strong> ' + escHtml(sel.why) + '</div>' +
+      '</div>' +
+      '<div>' +
+        '<div class="code-box" style="margin:0">' +
+          '<div class="code-bar"><span>Reproduce this harness</span><button type="button" class="btn btn-sm" id="btn-copy-kani">Copy</button></div>' +
+          '<pre class="code-pre" style="padding:10px 12px"><code>' + escHtml(repro) + '</code></pre>' +
+        '</div>' +
+        '<div style="margin-top:10px; font-size:12.5px; color:var(--ink-muted)">Source: <a href="https://github.com/edonadei/caliper/blob/main/' + srcPath + '" target="_blank" rel="noopener">' + srcPath + '</a></div>' +
+      '</div>';
+
+    document.getElementById('btn-copy-kani').addEventListener('click', function () {
+      copyText(repro, this);
+    });
+  }
+
+  function syncKaniChips() {
+    document.querySelectorAll('#kani-crate-filters .chip').forEach(function (c) {
+      c.classList.toggle('active', c.getAttribute('data-crate') === kaniState.crate);
+    });
+    document.querySelectorAll('#kani-cat-filters .chip').forEach(function (c) {
+      c.classList.toggle('active', c.getAttribute('data-cat') === kaniState.cat);
+    });
+  }
+
+  document.querySelectorAll('#kani-crate-filters .chip').forEach(function (c) {
+    c.addEventListener('click', function () {
+      kaniState.crate = c.getAttribute('data-crate');
+      syncKaniChips();
+      renderKani();
+    });
+  });
+  document.querySelectorAll('#kani-cat-filters .chip').forEach(function (c) {
+    c.addEventListener('click', function () {
+      kaniState.cat = c.getAttribute('data-cat');
+      syncKaniChips();
+      renderKani();
+    });
+  });
+  kaniSearchEl.addEventListener('input', function () {
+    kaniState.q = kaniSearchEl.value;
+    renderKani();
+  });
+  renderKani();
+
+  // ── MODULE 4: 30-SECOND COMMAND BUILDER (ALL FLAGS VERIFIED ON ca04e47) ─────
+  var INSTALL_CMDS = {
+    brew: { label: 'Install native binary via Homebrew', cmd: 'brew install edonadei/tap/caliper' },
+    curl: { label: 'Install native binary (macOS / Linux)', cmd: 'curl -fsSL https://github.com/edonadei/caliper/releases/latest/download/install.sh | sh' },
+    npm: { label: 'Install prebuilt native binary via npm (no postinstall)', cmd: 'npm install -g caliper-eval' },
+    uv: { label: 'Install via uv (or pipx install caliper-eval)', cmd: 'uv tool install caliper-eval' },
+    ps: { label: 'Install native binary on Windows (PowerShell)', cmd: 'irm https://github.com/edonadei/caliper/releases/latest/download/install.ps1 | iex' },
+    skills: { label: 'Install Caliper agent skills (grill-skill, evaluate-skill, hillclimb-skill)', cmd: 'npx skills@latest add edonadei/caliper' }
+  };
+
+  var BACKEND_NOTES = {
+    'claude-code': 'Default backend (no --model flag required). Uses your existing Claude Code CLI auth cleanly without copying refresh tokens into parallel attempts.',
+    codex: 'Requires @openai/codex (`codex login`). On a ChatGPT Plus/Pro plan, run `caliper login chatgpt` once so parallel attempts use isolated short-lived access tokens without revoking ~/.codex/auth.json.',
+    pi: 'Requires @earendil-works/pi-coding-agent (`pi`). Caliper never passes --skill (which preloads); it installs skills into pi\'s config home so discovery is tested honestly.',
+    hermes: 'Requires Hermes Agent CLI (`hermes model`). Caliper normalizes Hermes to a neutral agent (never copies SOUL.md or MEMORY.md). Note: `history:` specs are refused on hermes.',
+    antigravity: 'Requires Antigravity CLI (`agy`, signed in once). Uses OS keyring / GEMINI_API_KEY / ADC with auto-update disabled during attempts. Note: `history:` specs are refused on antigravity.',
+    opencode: 'Requires opencode-ai (`opencode auth login`). Passes --auto for isolated attempts and OPENCODE_DISABLE_AUTOUPDATE. For `history:` specs, pass an explicit `--model opencode:<provider>/<model>` or configure a default model.'
+  };
+
+  var builder = {
+    install: 'brew',
+    backend: 'claude-code',
+    workflow: 'ablate',
+    k: '3',
+    isolate: false,
+    judge: ''
+  };
+
+  function bindPillGroup(containerId, key) {
+    var group = document.getElementById(containerId);
+    group.querySelectorAll('.opt-pill').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        builder[key] = btn.getAttribute('data-val');
+        group.querySelectorAll('.opt-pill').forEach(function (b) { b.classList.toggle('active', b === btn); });
+        renderBuilder();
+      });
+    });
+  }
+  bindPillGroup('pick-install', 'install');
+  bindPillGroup('pick-backend', 'backend');
+  bindPillGroup('pick-workflow', 'workflow');
+  bindPillGroup('pick-k', 'k');
+
+  document.getElementById('opt-isolate').addEventListener('change', function () {
+    builder.isolate = this.checked;
+    renderBuilder();
+  });
+  document.getElementById('opt-judge').addEventListener('change', function () {
+    builder.judge = this.value;
+    renderBuilder();
+  });
+
+  var currentAllText = '';
+
+  function renderBuilder() {
+    var steps = [];
+    var inst = INSTALL_CMDS[builder.install];
+    steps.push({ title: 'Step 1 · ' + inst.label, cmd: inst.cmd });
+
+    var flags = [];
+    if (builder.k !== '3' || builder.workflow === 'example' || builder.workflow === 'ablate') {
+      flags.push('--k ' + builder.k);
+    }
+    if (builder.backend !== 'claude-code') {
+      flags.push('--model ' + builder.backend);
+    }
+    if (builder.judge) {
+      flags.push('--judge-model ' + builder.judge);
+    }
+    if (builder.isolate) {
+      flags.push('--no-user-customizations');
+    }
+    var flagStr = flags.length ? ' ' + flags.join(' ') : '';
+
+    if (builder.backend === 'codex') {
+      steps.push({ title: 'ChatGPT Plus/Pro plan only · Safe parallel OAuth', cmd: 'caliper login chatgpt   # optional if using OPENAI_API_KEY' });
+    }
+
+    if (builder.workflow === 'example') {
+      steps.push({
+        title: 'Run the shipped Superpowers TDD ablation end-to-end',
+        cmd: [
+          'git clone --depth 1 https://github.com/edonadei/caliper.git && cd caliper',
+          'spec=examples/07-superpowers-tdd/tdd.eval.yaml',
+          'caliper validate "$spec"',
+          'caliper run "$spec" --ablate test-driven-development' + flagStr + ' --output .caliper/without.json',
+          'caliper run "$spec"' + flagStr + ' --output .caliper/with.json',
+          'caliper compare .caliper/without.json .caliper/with.json'
+        ].join('\n')
+      });
+    } else if (builder.workflow === 'ablate') {
+      steps.push({
+        title: 'Run control (without skill), full run, then diff',
+        cmd: [
+          '# 1. Baseline with your skill removed',
+          'caliper run my-skill.eval.yaml --ablate my-skill' + flagStr + ' --output .caliper/without.json',
+          '',
+          '# 2. Full run with your skill installed',
+          'caliper run my-skill.eval.yaml' + flagStr + ' --output .caliper/with.json',
+          '',
+          '# 3. Compare both runs side by side',
+          'caliper compare .caliper/without.json .caliper/with.json'
+        ].join('\n')
+      });
+    } else if (builder.workflow === 'grill-quick') {
+      if (builder.install !== 'skills') {
+        steps.push({ title: 'Install Caliper agent skills into your coding agent', cmd: 'npx skills@latest add edonadei/caliper' });
+      }
+      var quickPrompt = builder.backend === 'claude-code'
+        ? '/grill-skill ./my-skill/SKILL.md --quick'
+        : 'Use the grill-skill skill in --quick mode (skip the interview) to draft 5 tasks and compare bare vs full for ./my-skill/SKILL.md' + (builder.backend !== 'claude-code' ? ' using --model ' + builder.backend : '') + '.';
+      steps.push({
+        title: 'Inside your agent · Skip interview, draft 5 tasks, ablate & compare in ~60s',
+        cmd: quickPrompt
+      });
+    } else if (builder.workflow === 'grill') {
+      if (builder.install !== 'skills') {
+        steps.push({ title: 'Install Caliper agent skills into your coding agent', cmd: 'npx skills@latest add edonadei/caliper' });
+      }
+      var grillPrompt = builder.backend === 'claude-code'
+        ? '/grill-skill ./my-skill/SKILL.md'
+        : 'Use the grill-skill skill to build and run an eval for ./my-skill/SKILL.md' + (builder.backend !== 'claude-code' ? ' using --model ' + builder.backend : '') + '.';
+      steps.push({
+        title: 'Inside your agent · Interview, generate .eval.yaml, ablate & diagnose',
+        cmd: grillPrompt
+      });
+    } else {
+      if (builder.install !== 'skills') {
+        steps.push({ title: 'Install Caliper agent skills into your coding agent', cmd: 'npx skills@latest add edonadei/caliper' });
+      }
+      var hcPrompt = builder.backend === 'claude-code'
+        ? '/hillclimb-skill ./my-skill/SKILL.md'
+        : 'Use the hillclimb-skill skill to improve ./my-skill/SKILL.md against its eval (requires >= 8 tasks)' + (builder.backend !== 'claude-code' ? ' using --model ' + builder.backend : '') + '.';
+      steps.push({
+        title: 'Inside your agent · Autonomous held-out hillclimb (requires ≥ 8 tasks)',
+        cmd: hcPrompt
+      });
+    }
+
+    var outEl = document.getElementById('cmd-output');
+    outEl.innerHTML = '';
+    currentAllText = steps.map(function (s) { return '# ' + s.title + '\n' + s.cmd; }).join('\n\n');
+
+    steps.forEach(function (s) {
+      var box = document.createElement('div');
+      box.className = 'cmd-step';
+      box.innerHTML =
+        '<div class="cmd-step-head"><span>' + escHtml(s.title) + '</span><button type="button" class="btn btn-sm">Copy</button></div>' +
+        '<pre><code>' + escHtml(s.cmd) + '</code></pre>';
+      box.querySelector('button').addEventListener('click', function () {
+        copyText(s.cmd, this);
+      });
+      outEl.appendChild(box);
+    });
+
+    document.getElementById('backend-note').innerHTML = '<strong>Backend note (' + escHtml(builder.backend) + '):</strong> ' + escHtml(BACKEND_NOTES[builder.backend]);
+  }
+
+  document.getElementById('btn-copy-all').addEventListener('click', function () {
+    copyText(currentAllText, this);
+  });
+
+  renderBuilder();
+})();
+</script>
+</body>
+</html>

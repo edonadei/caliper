@@ -114,12 +114,12 @@ cargo clippy --workspace --all-targets -- -D warnings  # zero-warning lint
 ```
 
 For the small standalone helper scripts (`skills/hillclimb-skill/climb.py`,
-`scripts/*.py`, `docs/render_readme_hero.py`, `tests/fixtures/`), CI also runs
-`ruff==0.15.20`:
+`scripts/*.py`, `docs/render_readme_hero.py`, `docs/render_social_preview.py`,
+`tests/fixtures/`), CI also runs `ruff==0.15.20`:
 
 ```bash
-uvx ruff@0.15.20 format --check scripts docs/render_readme_hero.py skills/hillclimb-skill/climb.py tests/fixtures
-uvx ruff@0.15.20 check scripts docs/render_readme_hero.py skills/hillclimb-skill/climb.py tests/fixtures
+uvx ruff@0.15.20 format --check scripts docs/render_readme_hero.py docs/render_social_preview.py skills/hillclimb-skill/climb.py tests/fixtures
+uvx ruff@0.15.20 check scripts docs/render_readme_hero.py docs/render_social_preview.py skills/hillclimb-skill/climb.py tests/fixtures
 ```
 
 ### Pre-commit hook

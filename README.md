@@ -13,7 +13,9 @@
 </p>
 
 <p align="center">
-  <a href="https://pypi.org/project/caliper-eval/"><img src="https://img.shields.io/pypi/v/caliper-eval.svg" alt="Caliper on PyPI"></a>
+  <a href="https://github.com/edonadei/caliper/releases"><img src="https://img.shields.io/github/v/release/edonadei/caliper" alt="Release"></a>
+  <img src="https://img.shields.io/badge/Rust-1.100.1-dea584" alt="Rust 1.100.1">
+  <a href="docs/formal-verification.md"><img src="https://img.shields.io/badge/Kani-24%2F24_verified-brightgreen" alt="Kani 24/24 verified"></a>
   <a href="https://skills.sh/edonadei/caliper"><img src="https://skills.sh/b/edonadei/caliper" alt="Caliper on skills.sh"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT license"></a>
   <a href="https://github.com/hesreallyhim/awesome-claude-code"><img src="https://awesome.re/mentioned-badge.svg" alt="Mentioned in Awesome Claude Code"></a>
@@ -21,6 +23,7 @@
 
 <p align="center">
   <a href="#quick-start"><b>Quick&nbsp;start</b></a> ·
+  <a href="https://edonadei.github.io/caliper/">Interactive&nbsp;bench</a> ·
   <a href="examples/">Examples</a> ·
   <a href="#agent-skills">Agent&nbsp;skills</a> ·
   <a href="#cli-reference">CLI</a> ·
@@ -92,10 +95,13 @@ in your project.
 npx skills@latest add edonadei/caliper
 ```
 
-In Claude Code, give `grill-skill` the path to your `SKILL.md`.
+In Claude Code, give `grill-skill` the path to your `SKILL.md` (pass
+`--quick` to skip the interview and run a 5-task bare-vs-skill check right
+away).
 
 ```text
 /grill-skill ./inbox-triage/SKILL.md
+/grill-skill ./inbox-triage/SKILL.md --quick
 ```
 
 `grill-skill` asks what a good result looks like, writes an `.eval.yaml`
@@ -313,7 +319,7 @@ See [engine syntax and effort levels](docs/backends.md#selecting-an-engine).
 | `caliper compare <A> <B>` | Compare two runs of the same eval task by task. Use `--format json` for scripts. |
 | `caliper login chatgpt` | Sign Caliper in to [your ChatGPT plan](docs/backends.md#running-on-your-chatgpt-plan) for Codex runs. |
 | `caliper logout chatgpt` | Revoke that login and return to the Codex CLI's login. |
-| `caliper telemetry disable\|enable\|status` | Turn [usage metrics](#usage-metrics) off or on, or check the current setting. |
+| `caliper telemetry enable\|disable\|status` | Opt in to, disable, or inspect [usage metrics](#usage-metrics). |
 
 Caliper [saves each run](docs/results.md#where-results-are-saved) under
 `.caliper/results/<spec>/`. For `report` and either side of `compare`, use
@@ -350,15 +356,16 @@ and [troubleshooting](docs/troubleshooting.md).
 
 ### Usage metrics
 
-Caliper sends anonymous command counts to PostHog by default. The first
-command prints a notice and sends nothing. Run `caliper telemetry disable`
-to opt out.
+Anonymous usage telemetry is **off by default**
+([ADR 0053](docs/adr/0053-usage-telemetry-is-opt-in.md)). Caliper makes zero
+network calls outside the agent CLI you invoke unless you explicitly opt in
+with `caliper telemetry enable`.
 
-The [payload](docs/telemetry.md#payload) contains the command name, Caliper
-version, OS family, backend, outcome, and duration bucket. It excludes prompts,
-outputs, paths, skill names, model names, and installation IDs.
-`CALIPER_TELEMETRY_DISABLED=1` or `DO_NOT_TRACK=1` overrides the saved
-preference. CI sends nothing unless you explicitly enable collection.
+When enabled, the [payload](docs/telemetry.md#payload) contains only the
+command name, Caliper version, OS family, backend, outcome, and duration
+bucket. It excludes prompts, outputs, paths, skill names, model names, and
+installation IDs. `caliper telemetry disable`, `CALIPER_TELEMETRY_DISABLED=1`,
+or `DO_NOT_TRACK=1` turns collection off at any time.
 
 ## Agent skills
 
@@ -391,7 +398,9 @@ Use evaluate-skill to run inbox-triage/inbox-triage.eval.yaml and explain failur
 | [Backends](docs/backends.md) | Agent setup, model selection, and support for MCP and conversation history |
 | [Results](docs/results.md) | Scoring, comparisons, exit codes, and the results JSON schema |
 | [Troubleshooting](docs/troubleshooting.md) | Fixes for judge, model, and login errors |
-| [Usage telemetry](docs/telemetry.md) | What Caliper sends and how to opt out |
+| [Usage telemetry](docs/telemetry.md) | Opt-in anonymous command counts and privacy boundaries |
+| [Benchmarks](docs/benchmarks.md) | Rust vs. legacy Python CLI latency, RSS, and Criterion microbenchmarks |
+| [Formal verification](docs/formal-verification.md) | 24 Kani SMT proofs over scoring, comparisons, and state machines |
 | [Glossary](docs/CONTEXT.md) | Caliper terms and definitions |
 
 Upgrading a spec that still uses `skill:`? Follow the

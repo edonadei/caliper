@@ -23,7 +23,7 @@ use caliper_cli::commands::run::{
 use caliper_cli::commands::telemetry::{telemetry_with, TelemetryCommand, TelemetryEnv};
 use caliper_cli::commands::validate::{validate_with, ValidateArgs};
 use caliper_cli::reporter::RenderOptions;
-use caliper_cli::telemetry::{self, NOTICE};
+use caliper_cli::telemetry;
 use caliper_cli::{Cli, Commands};
 use caliper_core::{
     AggregateScore, AttemptRecord, AttemptResult, HookFailure, HookPhase, Outcome, RunContext,
@@ -942,7 +942,7 @@ fn telemetry_status_enable_disable_and_error_handling() {
     );
     let s = String::from_utf8(buf).unwrap();
     assert!(s.contains("Saved preference: none yet"));
-    assert!(s.contains("one-time notice"));
+    assert!(s.contains("Collection disabled by default. Opt in with: caliper telemetry enable"));
 
     // CI status without preference.
     let mut ci_env = base_env.clone();
@@ -956,7 +956,7 @@ fn telemetry_status_enable_disable_and_error_handling() {
     );
     assert!(String::from_utf8(ci_buf)
         .unwrap()
-        .contains("disabled in CI"));
+        .contains("Collection disabled by default in CI. Opt in with: caliper telemetry enable"));
 
     // Enable -> saves {"enabled": true} and prints status with destination.
     let mut en_buf = Vec::new();
@@ -1025,7 +1025,7 @@ fn telemetry_status_enable_disable_and_error_handling() {
     );
     assert!(String::from_utf8(dis_stat)
         .unwrap()
-        .contains("Collection disabled. Re-enable with: caliper telemetry enable"));
+        .contains("Collection disabled. Opt in with: caliper telemetry enable"));
 
     // Unwritable config dir -> exit 2 with env-var workaround.
     #[cfg(unix)]
@@ -1053,7 +1053,7 @@ fn telemetry_status_enable_disable_and_error_handling() {
 }
 
 #[test]
-fn binary_first_product_command_prints_notice_once_and_telemetry_cmd_never_does() {
+fn binary_product_commands_never_auto_enable_or_write_telemetry_config() {
     let cfg = tempfile::tempdir().unwrap();
     let base_cmd = || {
         let mut cmd = Command::cargo_bin("caliper").unwrap();
@@ -1068,28 +1068,22 @@ fn binary_first_product_command_prints_notice_once_and_telemetry_cmd_never_does(
         cmd
     };
 
-    // `caliper telemetry status` does not trigger first-run notice or write telemetry.json.
+    // `caliper telemetry status` reports disabled by default and writes nothing.
     let st = base_cmd().args(["telemetry", "status"]).output().unwrap();
     assert_eq!(st.status.code(), Some(0));
-    assert!(!String::from_utf8_lossy(&st.stderr).contains(NOTICE));
+    assert!(String::from_utf8_lossy(&st.stdout).contains("disabled by default"));
     assert!(!cfg.path().join("caliper/telemetry.json").exists());
 
-    // First product command (`validate`) prints NOTICE to stderr and saves preference.
-    let first = base_cmd()
-        .args(["validate", "missing.eval.yaml"])
-        .output()
-        .unwrap();
-    assert_eq!(first.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&first.stderr).contains(NOTICE));
-    assert!(cfg.path().join("caliper/telemetry.json").exists());
-
-    // Second product command does NOT print NOTICE again.
-    let second = base_cmd()
-        .args(["validate", "missing.eval.yaml"])
-        .output()
-        .unwrap();
-    assert_eq!(second.status.code(), Some(1));
-    assert!(!String::from_utf8_lossy(&second.stderr).contains(NOTICE));
+    // Product commands stay silent on telemetry and never create telemetry.json.
+    for _ in 0..2 {
+        let out = base_cmd()
+            .args(["validate", "missing.eval.yaml"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("anonymous usage metrics"));
+        assert!(!cfg.path().join("caliper/telemetry.json").exists());
+    }
 }
 
 // ---------------------------------------------------------------------------
