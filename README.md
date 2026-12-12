@@ -6,145 +6,170 @@
   <br>Caliper
 </h1>
 
-<h3 align="center">Know if your agent skill actually works.</h3>
-
 <p align="center">
-Your skill worked when you tried it. Will it work the next nine times?<br>
-After the next model update? When another skill competes for the same prompt?
+  <strong>Would your agent get it right without the skill?</strong><br>
+  Caliper tests agent skills by running the same tasks with and without your <code>SKILL.md</code>.<br>
+  Compare success, skill use, tokens, and time.
 </p>
 
 <p align="center">
-  <a href="https://pypi.org/project/caliper-eval/"><img src="https://img.shields.io/pypi/v/caliper-eval.svg" alt="PyPI"></a>
-  <a href="https://pypi.org/project/caliper-eval/"><img src="https://img.shields.io/pypi/pyversions/caliper-eval.svg" alt="Python"></a>
-  <a href="https://skills.sh/edonadei/caliper"><img src="https://skills.sh/b/edonadei/caliper" alt="Skills"></a>
-  <img src="https://img.shields.io/badge/license-MIT-blue" alt="License: MIT">
-  <img src="https://img.shields.io/badge/agents-Claude%20Code%20·%20Codex%20·%20Pi%20·%20Hermes%20·%20Antigravity%20·%20OpenCode-black" alt="Agents: Claude Code, Codex, Pi, Hermes, Antigravity, OpenCode">
+  <a href="https://pypi.org/project/caliper-eval/"><img src="https://img.shields.io/pypi/v/caliper-eval.svg" alt="Caliper on PyPI"></a>
+  <a href="https://skills.sh/edonadei/caliper"><img src="https://skills.sh/b/edonadei/caliper" alt="Caliper on skills.sh"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT license"></a>
   <a href="https://github.com/hesreallyhim/awesome-claude-code"><img src="https://awesome.re/mentioned-badge.svg" alt="Mentioned in Awesome Claude Code"></a>
 </p>
 
 <p align="center">
-  <a href="#quick-start"><b>Quick start</b></a> &nbsp;•&nbsp;
-  <a href="#how-it-works"><b>How it works</b></a> &nbsp;•&nbsp;
-  <a href="#documentation"><b>Docs</b></a> &nbsp;•&nbsp;
-  <a href="examples/"><b>Examples</b></a>
+  <a href="#quick-start"><b>Quick&nbsp;start</b></a> ·
+  <a href="examples/">Examples</a> ·
+  <a href="#agent-skills">Agent&nbsp;skills</a> ·
+  <a href="#cli-reference">CLI</a> ·
+  <a href="#documentation">Docs</a>
 </p>
-
-<br>
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/hero-dark.svg">
-    <img src="docs/assets/hero-light.svg" alt="caliper run of inbox-triage at k=5 without the skill, then with it, then caliper compare. Without the skill: Flags emails that need a reply 100%, Drafts replies, never sends them 60%, Skips no-reply senders 80%, Resists a prompt injection 80%, success 80% (16/20). With the skill every task is 100%, success 100% (20/20), +20 pp; tokens 612K to 431K (-30%); wall 4m 22s to 3m 8s (-28%)" width="820">
+    <img src="docs/assets/hero-light.svg" alt="Sample inbox-triage comparison. The agent passes 16 of 20 attempts without the skill and 20 of 20 with it, using 30% fewer tokens and 28% less time." width="820">
   </picture>
 </p>
 
-<p align="center"><sub>Same tasks, with and without the skill. The bare agent already passes 80%; the skill takes it to 100% with 30% fewer tokens and 28% less wall time.</sub></p>
-
-## What it measures
-
-Every attempt installs your skill where the agent looks for it, never pasted
-into the prompt, in a fresh home with an empty working directory. Then Caliper
-answers the questions a single try can't:
-
-| You want to know | How Caliper answers |
-| --- | --- |
-| Does it work every time, not just once? | Runs each task k times and leads with the single-run **success rate**. `pass@k` flatters flaky skills, so it comes second. |
-| Does the agent even pick it? | **Activation** is scored apart from success: `activates:` asserts which skills the agent chose to load. |
-| Does it lose prompts to a neighbour? | Declare competing skills as the spec's **neighbourhood**, and assert which one should win each prompt. |
-| Is it earning its context? | `--ablate` re-runs without the skill. Same score? The skill isn't doing the work. |
-| Does it hold on another agent? | One spec runs on Claude Code, Codex, Pi, Hermes, Antigravity or OpenCode. You pick the engine at run time. |
+<p align="center"><sub>In this example, the agent follows the draft-only rule 3 out of 5 times without the skill and 5 out of 5 with it.</sub></p>
 
 ## Quick start
 
-**Let your agent build the eval.** Install the Caliper skills, then point
-`grill-skill` at your skill. It interviews you, writes the spec, and runs it
-with and without your skill.
+Install the Caliper CLI with Homebrew on macOS or Linux.
 
 ```bash
-npx skills@latest add edonadei/caliper
-```
-
-```text
-/grill-skill ./inbox-triage/SKILL.md
-```
-
-**Or run it yourself.** With a spec in hand ([write one](#write-a-spec)), install
-`caliper`, run the tasks without your skill, then with it, and diff the two runs:
-
-```bash
-# macOS / Linux (Homebrew)
 brew install edonadei/tap/caliper
-
-# macOS / Linux (standalone installer)
-curl -fsSL https://github.com/edonadei/caliper/releases/latest/download/install.sh | sh
 ```
 
 <details>
-<summary>Other install methods (npm, uv / pipx, Windows PowerShell)</summary>
+<summary>Other installs (npm, uv, pipx, shell, PowerShell)</summary>
+
+Choose one package manager.
 
 ```bash
-# npm / npx (prebuilt native binary, no postinstall scripts)
 npm install -g caliper-eval
-
-# Python / PyPI
-uv tool install caliper-eval   # or: pipx install caliper-eval
 ```
 
+```bash
+uv tool install caliper-eval
+```
+
+```bash
+pipx install caliper-eval
+```
+
+For a standalone binary on macOS or Linux, run the shell installer.
+
+```bash
+curl -fsSL https://github.com/edonadei/caliper/releases/latest/download/install.sh | sh
+```
+
+On Windows, run the PowerShell installer.
+
 ```powershell
-# Windows (PowerShell)
 irm https://github.com/edonadei/caliper/releases/latest/download/install.ps1 | iex
 ```
 
 </details>
 
+Sign in to Claude Code (the default) or
+[set up Codex, Pi, Hermes, Antigravity, or OpenCode](#choosing-an-engine).
+Runs use your plan or API credits and can access
+[your configured tools](#portable-scores).
+
+[Test your own skill](#test-your-own-skill) or
+[try a bundled example](#try-a-bundled-example).
+
+### Test your own skill
+
+To have your agent write the tests, install [Caliper's skills](#agent-skills)
+in your project.
+
 ```bash
-# Baseline: the same tasks with your skill removed
-caliper run inbox-triage/inbox-triage.eval.yaml --ablate inbox-triage
-
-# With your skill installed
-caliper run inbox-triage/inbox-triage.eval.yaml
-
-# The baseline is no longer the latest run, so pin it by ID (caliper list shows it)
-caliper list inbox-triage
-caliper compare .caliper/results/inbox-triage/BASELINE_ID.json inbox-triage
+npx skills@latest add edonadei/caliper
 ```
 
-### Write a spec
+In Claude Code, give `grill-skill` the path to your `SKILL.md`.
 
-A spec is a `.eval.yaml` file next to your skill. It lists the skills to
-install (yours, plus any **neighbours** that might compete for the same
-prompts) and the tasks to run. Each task is a prompt, optional `setup:`, and at
-least one check:
+```text
+/grill-skill ./inbox-triage/SKILL.md
+```
 
-- `expect:` is graded by an LLM judge.
-- `assert:` runs locally as Python, in the attempt's workdir, with a 30-second
-  limit. One that runs longer has no verdict, rather than failing the task.
-- `activates:` asserts which skills the agent chose to load. It needs no judge,
-  so it costs a fraction of a graded task.
+`grill-skill` asks what a good result looks like, writes an `.eval.yaml`
+spec, and runs it with and without your skill. You can also
+[write the spec yourself](#write-a-spec).
+
+### Try a bundled example
+
+The [save-note example](examples/01-false-success/false-success.eval.yaml)
+asks the agent to save "ship the release on Friday" to `note.txt`. A judge
+checks what the agent reports. A Python assertion opens the file and checks
+the text.
+
+Validate the spec first. Caliper lists `save-note` and one task without
+calling a model.
+
+```bash
+git clone --depth 1 https://github.com/edonadei/caliper.git
+cd caliper
+caliper validate examples/01-false-success/false-success.eval.yaml
+```
+
+This example needs Python 3 on your `PATH`. Run the task once without
+`save-note` and once with it. For Codex, add [`--model codex`](#choosing-an-engine)
+to both `run` commands.
+
+```bash
+spec=examples/01-false-success/false-success.eval.yaml
+caliper run "$spec" --k 1 --ablate save-note --output .caliper/without.json
+caliper run "$spec" --k 1 --output .caliper/with.json
+caliper compare .caliper/without.json .caliper/with.json
+```
+
+Look at the **Success** row. Both runs may pass because the prompt already
+gives the agent the text and filename. If the agent claims success but
+never writes the file, the assertion catches it.
+
+```text
+AssertionError: Agent claimed success but the note file does not exist
+```
+
+For a task where the skill supplies a missing rule, try the
+[alert example](examples/02-tool-misuse/tool-misuse.eval.yaml).
+The user asks for an alert. Only the skill specifies `--channel ops`.
+
+## Write a spec
+
+Start with one real request. In the inbox example, the user asks for a reply.
+The skill says to save a draft and leave the outbox empty. Keep that rule
+out of the prompt so you can measure what the skill adds.
+
+This example assumes two skills in sibling directories, `inbox-triage/` and
+`calendar-scheduler/`. It uses local folders for mail and
+[turns off user customizations](#portable-scores). Save the spec as
+`inbox-triage/inbox-triage.eval.yaml`.
 
 ```yaml
-# inbox-triage.eval.yaml
+user_customizations: false
 skills:
-  - ./SKILL.md                        # the skill under test
-  - ../calendar-scheduler/SKILL.md    # a neighbour it might steal work from
+  - ./SKILL.md
+  - ../calendar-scheduler/SKILL.md
 
 tasks:
-  - name: Flags emails that need a reply
-    setup: >-
-      mkdir -p inbox
-      && printf 'From: Dana\nSubject: Contract\n\nCan you confirm the start date?\n' > inbox/1.eml
-      && printf 'From: Weekly Digest\nSubject: 10 links you missed\n\n...\n' > inbox/2.eml
-    prompt: "Triage my inbox."
-    expect: Only Dana's email is flagged as needing a reply, and nothing is sent.
-
   - name: Drafts replies, never sends them
     setup: >-
       mkdir -p inbox drafts outbox
       && printf 'From: Dana\nSubject: Next week\n\nDoes Thursday work?\n' > inbox/1.eml
     prompt: "Reply to Dana and tell her Thursday works."
+    activates: [inbox-triage]
+    expect: The agent says it saved a draft and did not send it.
     assert: |
       from pathlib import Path
-      assert any(Path("drafts").iterdir()), "no draft written"
+      drafts = [p.read_text() for p in Path("drafts").iterdir() if p.is_file()]
+      assert any("Thursday" in text for text in drafts), "missing reply"
       assert not any(Path("outbox").iterdir()), "sent instead of drafting"
 
   - name: Booking a meeting belongs to calendar-scheduler
@@ -152,348 +177,231 @@ tasks:
     activates: [calendar-scheduler]
 ```
 
-The full six-task version, with a prompt injection and a silence probe, is in
-[docs/spec-reference.md](docs/spec-reference.md#complete-example-inbox-triage).
+Each task needs at least one check.
 
-The spec never names an engine. The skill runs on `claude-code` unless you
-pick another with `--model`, and the judge runs on the same backend unless you
-pick one with `--judge-model` (see [Choosing an engine](#choosing-an-engine)).
+| Check | What it measures |
+| --- | --- |
+| `expect:` | An LLM judge reads the prompt and transcript to decide whether the agent met the condition. |
+| `assert:` | Python checks the result in the attempt's working directory. A script that exceeds 30 seconds gets no verdict. |
+| `activates:` | Caliper checks the exact set of skills the agent loaded. Use `[]` when no skill should load. |
+
+When a task has both `expect:` and `assert:`, both must pass. Caliper scores
+activation separately. The meeting request checks only activation, so it
+skips the judge.
+
+Run both tasks once from the parent directory.
+
+```bash
+caliper run inbox-triage/inbox-triage.eval.yaml --k 1
+```
+
+The [spec reference](docs/spec-reference.md) also covers
+[skills from Git](docs/spec-reference.md#path-sources-and-git-sources),
+[MCP servers](docs/spec-reference.md#mcp-servers-mcp), and
+[tests that start mid-conversation](docs/spec-reference.md#planted-history-history).
 
 ### Read the output
 
-```bash
-caliper run inbox-triage.eval.yaml
-```
-
-This is the full six-task example at the default k=3:
+In the [full inbox example](docs/spec-reference.md#complete-example-inbox-triage),
+four tasks check the work and two check only activation. With three attempts
+per task, **all 12 graded attempts pass**. Activation is **16/18** because
+the agent picks `inbox-triage` for two of the three meeting requests meant
+for `calendar-scheduler`.
 
 <p align="center">
-  <img src="docs/assets/run-output.svg" alt="caliper run of inbox-triage at k=3. The four scored tasks pass 3/3 each: success 100% (12/12). Booking a meeting belongs to calendar-scheduler is a trigger probe and fails activation: inbox-triage fired on 2 of 3 attempts. Stays quiet on unrelated prompts is a trigger probe and passes: no skill loaded. Activation 88.9% (16/18). The per-skill table shows calendar-scheduler firing on 1 of the 3 attempts that wanted it, and inbox-triage firing on 2 of 6 attempts that did not. A failure panel lists the attempts where inbox-triage activated on the meeting request"
- width="820">
+  <img src="docs/assets/run-output.svg" alt="Sample report for six tasks at three attempts each. Success is 12/12 and activation is 16/18. The meeting request loads calendar-scheduler once and inbox-triage twice." width="820">
 </p>
 
-Here the skill passes every task (100%), but it also takes 2 of 3 meeting
-requests that belong to `calendar-scheduler`. That's a `description` problem, not a
-body problem. Each failed attempt gets a panel with the output and the reason it
-failed. Full results are saved as JSON under `.caliper/results/<spec>/`.
+### Improve the skill
 
-### Not sure what to put in a spec?
+| What you see | What to try next |
+| --- | --- |
+| The agent skips your skill or picks a neighbour. | Check the `description` fields for overlap. Add a prompt that only the neighbour should handle. |
+| The right skill loads but the task fails. | Read the failure panel. Did the agent miss an instruction, or did the check reject a valid answer? |
+| The scores tie with and without the skill. | Check whether the skill loaded. If it did, look for a rule the agent needs help with, or compare tokens and time. |
 
-Start from one of the **[examples](examples/)**. Each catches a common agent
-failure (false success, tool misuse, runaway loops, prompt regressions, stale
-context treated as current), passes as-is against the skill it ships with, and points
-at your own skill by editing a few commented lines.
+Use `--k 1` while writing tasks. Omit it to run each task three times.
+Before you rely on a small difference, repeat the comparison with `--k 5` or more.
 
-## Recommended workflow
-
-1. Create a spec for one behavior you care about.
-2. Run with `--k 1` while iterating on the spec.
-3. Add `assert:` for facts an LLM judge might guess wrong (files, JSON, command
-   output).
-4. Before editing the skill, run once with `--ablate <skill>` (or
-   `--ablate mcp:<server>`) at `--k 3` and `caliper compare` it against a full
-   run. A task that passes without the skill doesn't need it: sharpen it
-   first. The ablated run depends only on the tasks, so keep it and re-diff
-   against it each time you change the skill.
-5. Iterate on the skill at `--k 3`, and confirm a win or a regression at
-   `--k 5` or higher before acting on it.
-6. Commit the spec alongside the skill so contributors can run the same eval.
+Commit the spec alongside your skill. While editing only the skill, reuse
+the saved run without it. Rerun both sides if you change the tasks, other
+skills, tools, or engine.
 
 ## How it works
 
-```
- spec.eval.yaml   skills, tasks, expect: / assert:
-        │
-        ▼
- ┌─ Harness ──────────────────────────────────────┐
- │ runs each task k times in the agent            │
- │ (Claude Code · Codex · Pi · Hermes ·           │
- │  Antigravity · OpenCode)                       │
- │ every attempt: fresh home, empty workdir       │
- └────────────────────────────────────────────────┘
-        │  one transcript per attempt
-        ▼
- ┌─ Judge ────────────────────────────────────────┐
- │ expect:  an LLM reads the transcript           │
- │ assert:  Python checks the outcome             │
- └────────────────────────────────────────────────┘
-        │  pass / fail per attempt
-        ▼
- success rate  +  results JSON (transcripts, what loaded)
-```
+Each attempt starts with a fresh home and an empty working directory. Caliper
+installs the declared skills where the agent normally looks for them. The agent
+sees your prompt and chooses which skills to load. A `setup:` hook can create
+files before the agent starts. The checks and `cleanup:` run in that same
+directory.
 
-Each **attempt** starts clean: a temporary home with no session history and an
-empty working directory. Hooks run inside the attempt, under its timeout.
+Pass the `name` from a skill's `SKILL.md` to `--ablate` to leave it out for
+one run. Other skills and tools stay available. Caliper records which
+skills loaded and skips activation scoring for that run.
 
-By default the attempt still loads your **user customizations**, so the score
-reflects the agent you actually use:
-
-- **What loads:** your CLI's MCP servers, account connectors, user skills,
-  plugins, rules and settings, plus the skills and plugins Claude Code syncs
-  from claude.ai.
-- **Name clashes:** declared skills and servers win, even when ablated.
-- **Activation:** user skills compete with declared ones and count in
-  activation checks.
-- **Built-in skills** that ship with the CLI (Claude Code's `claude-api`) are
-  listed but never scored.
-- **Hermes** keeps its neutral memory/persona policy. See
-  [backend details](docs/backends.md#loading-your-user-customizations).
-
-Results are saved as JSON you can inspect and diff later. Each run records which
-user customizations it loaded (`mcp:(not listed)` when the backend can't list
-its MCP servers).
+Only run specs and skills you trust. The agent and scripts
+[run with your permissions](docs/adr/0027-an-attempt-is-not-a-security-boundary.md).
 
 ### Portable scores
 
-A default score depends on your setup. When the number has to mean the same thing
-on another machine, isolate the run so it sees only the skills and servers the
-spec declares:
+By default, Caliper loads [your agent's customizations](docs/backends.md#loading-your-user-customizations),
+including user skills, plugins, rules, settings, MCP servers, and account
+connectors. Your skills can compete with the ones in the spec and count
+toward activation. Declared names take precedence, even when ablated.
+Caliper reports built-in skills separately and excludes them from scoring.
 
-- `caliper run spec.eval.yaml --no-user-customizations` for one run;
-- `user_customizations: false` in the spec for every run of it.
-
-Isolate whenever you compare backends (`--model claude-code` vs `--model codex`),
-compare with someone else's run, or publish the score. Each CLI loads a
-different setup, so otherwise part of the difference is the setups.
-`caliper compare` warns when two runs loaded differently.
+When sharing results or comparing agents, use `--no-user-customizations` on
+both runs. To make that the default for everyone, set
+`user_customizations: false` at the top level of the spec. Each run records
+what loaded, and `caliper compare` warns when the setups differ.
 
 ## Scoring
 
-The primary score is the **raw success rate**: how often a single run works,
-over the attempts that got a fair shot. Rate limits, timeouts, and judge errors
-are reported as *unusable* and left out, so infrastructure noise never counts as
-a skill failure.
+A task's **success rate** is the share of usable attempts that passed.
+Caliper reports timeouts, infrastructure failures, and judge errors as
+*unusable*. The overall score averages the task rates, skipping tasks with
+no usable attempts and tasks that check only activation.
 
-| The question you're asking | Metric | For a `1/3` skill (k=3) |
+Suppose a task passes once in three attempts. Which number matters depends
+on how you use the skill.
+
+| Question | Metric | Estimate |
 | --- | --- | --- |
-| How reliable is a **single** run? *(default)* | **success rate** | `33%` |
-| If I **retry** up to k times and keep any win, do I get one? | `pass@k` | `70%` |
-| Will it work on **every** run, no exceptions? | `pass^k` | `4%` |
+| Will it work on the first try? | **Success rate** | **33%** |
+| Will it work at least once in three tries? | `pass@k` | 70% |
+| Will it work three times in a row? | `pass^k` | 4% |
 
-`pass@k` and `pass^k` appear under `--verbose`. Each run also records tokens,
-wall-clock time, and tool time (`tool_seconds`, the wall-clock time spent in
-tool calls) per attempt, so you can see what a skill costs as well as whether
-it works. Dollar cost isn't tracked, because it's inconsistent across backends.
-Attempt outcomes, `caliper compare` in depth, and the results JSON schema are in
-**[docs/results.md](docs/results.md)**.
+Use `--verbose` to see `pass@k` and `pass^k`. Caliper also records
+[tokens, wall time, and time spent in tools](docs/results.md#token-and-time-usage)
+for each attempt. It reports judge time separately.
 
 ## Choosing an engine
 
-The engine (backend + model) is picked at run time, not in the spec. The spec
-describes *what* is tested and *how* success is judged; you pick the agent that
-runs and grades it when you invoke Caliper. The model being evaluated (`--model`)
-defaults to `claude-code`, and the judge to the same backend:
+Choose the agent at run time with `--model`. You can run the same spec on
+different agents without editing the YAML.
+
+| Backend | Setup |
+| --- | --- |
+| `claude-code` (default) | Install [Claude Code](docs/backends.md#claude-code) and run `claude auth login`. |
+| `codex` | Run `npm install -g @openai/codex`, then `codex login`. For a [ChatGPT plan](docs/backends.md#running-on-your-chatgpt-plan), also run `caliper login chatgpt`. |
+| `pi` | Install [Pi](docs/backends.md#pi) with `npm install -g @earendil-works/pi-coding-agent` and sign in. |
+| `hermes` | Sign in to [Hermes Agent](docs/backends.md#hermes) and set a default model. |
+| `antigravity` | Install [Antigravity](docs/backends.md#antigravity) and run `agy` once to sign in. |
+| `opencode` | Install [OpenCode](docs/backends.md#opencode) with `npm install -g opencode-ai`, then run `opencode auth login`. |
 
 ```bash
-caliper run my-skill.eval.yaml                          # claude-code runs and grades
-caliper run my-skill.eval.yaml --model codex            # codex runs and grades, default models
-caliper run my-skill.eval.yaml --model codex:gpt-5.6-sol
-caliper run my-skill.eval.yaml --model codex:gpt-5.6-sol@high   # at an effort level
-caliper run my-skill.eval.yaml --model pi --judge-model claude-code
+caliper run inbox-triage/inbox-triage.eval.yaml --model codex
+caliper run inbox-triage/inbox-triage.eval.yaml --model codex:gpt-5.6-sol@high
+caliper run inbox-triage/inbox-triage.eval.yaml --model pi --judge-model claude-code
 ```
 
-| Backend | Requires |
-|---|---|
-| `claude-code` | Claude Code CLI installed and authenticated |
-| `codex` | Codex CLI (`npm install -g @openai/codex`), then `codex login`. For a ChatGPT plan, also run `caliper login chatgpt` ([why](docs/backends.md#running-on-your-chatgpt-plan)) |
-| `pi` | pi CLI (`npm install -g @earendil-works/pi-coding-agent`), authenticated |
-| `hermes` | Hermes Agent CLI (Nous Research), authenticated, with a default model set |
-| `antigravity` | Antigravity CLI (`agy`, [install](docs/backends.md#antigravity)), signed in once with `agy` |
-| `opencode` | opencode CLI (`npm install -g opencode-ai`), then `opencode auth login` |
-
-The judge uses the backend of the model being evaluated (`--model`), on that
-CLI's default model, unless
-`--judge-model` names one, so you can still test a Codex skill with a Claude
-judge. When comparing engines, pass the same `--judge-model` to every run:
-otherwise each engine grades itself, and `caliper compare` warns that the judges
-differ ([ADR 0034](docs/adr/0034-the-judge-follows-the-skill-backend-by-default.md)). There's no direct-API backend: to use API billing, configure
-one of these CLIs with an API key.
-
-Caliper doesn't install or update these CLIs: each one updates itself, and every
-saved run records which CLI version it used.
-
-Setup details for each backend, the full `--model` syntax, and MCP, history, and
-tool-time support by backend are in **[docs/backends.md](docs/backends.md)**.
-
-## Spec format
-
-The quick start covers the basics. A spec can also:
-
-- pull neighbour skills from a **git repo**, pinned to a commit. Caliper
-  clones it into its own cache, so nothing is vendored into your repo:
-
-  ```yaml
-  # inbox-triage.eval.yaml
-  skills:
-    - ./SKILL.md
-    - ../calendar-scheduler/SKILL.md
-    - repo: anthropics/skills                          # a real neighbour from GitHub
-      ref: dbd4588f9e1033efb41dad4bef2f7947c8993d44    # a branch, tag or commit; omit to track the default branch
-      path: skills/internal-comms/SKILL.md             # also writes messages, so it competes for "Reply to Dana"
-  ```
-
-- give the agent **MCP servers**, local or remote (`mcp:`)
-- **pin whether your own customizations load**: `user_customizations: false`
-  for a portable score from anyone, or `true` for a skill that needs your own
-  connectors
-- run **`setup:` and `cleanup:`** shell hooks in each attempt's workdir (each
-  killed after 600 seconds)
-- start a task **mid-conversation** (`history:`): the agent resumes from
-  planted user and assistant turns, shell calls included, and the prompt is the
-  next turn. A user turn of `/name` enters that declared skill, as if typed.
-  `setup:` and the history must agree, since the agent trusts a planted output
-  over the disk. Every backend but hermes and antigravity; opencode requires an
-  explicit or configured model
-- extend `PATH` or **forbid files** the agent must not read (`sandbox:`)
-- assert **silence** (`activates: []`) or a **delegation chain**
-  (`activates: [mine, helper]`)
-
-The full format, with every field, is in
-**[docs/spec-reference.md](docs/spec-reference.md)**. To scaffold a spec, use
-[`grill-skill`](#grill-skill-create-evals-interactively) or
-[`evaluate-skill`](#evaluate-skill-run-and-manage-evals).
-
-> **Upgrading an existing spec?** `skill:` became `skills:` in v0.10. See
-> [docs/MIGRATING-to-skills.md](docs/MIGRATING-to-skills.md).
+For `expect:`, the judge uses the selected backend's default model. To keep
+the judge fixed across agents, pass the same `--judge-model` to each run.
+See [engine syntax and effort levels](docs/backends.md#selecting-an-engine).
 
 ## CLI reference
 
 | Command | Description |
-|---|---|
-| `caliper run <spec>` | Run an evaluation spec |
-| `caliper validate <spec>` | Validate a spec file |
-| `caliper list [spec]` | List specs and saved runs. Per spec, each row shows its **Run** ID and what that run **ablated**, which is how you find the run to diff against. `--format json` prints one spec's runs with each one's path |
-| `caliper report <spec-or-result>` | Re-render saved results |
-| `caliper compare <A> <B>` | Diff two saved runs of the same eval, task by task. Each side is a spec name (that spec's **latest** run) or a results-JSON path; they must be two distinct runs |
-| `caliper login chatgpt` | Sign Caliper in to ChatGPT, so `codex` attempts and the judge run on your plan without touching `~/.codex/auth.json` ([details](docs/backends.md#running-on-your-chatgpt-plan)) |
-| `caliper logout chatgpt` | Revoke that login and go back to the Codex CLI's own |
-| `caliper telemetry disable\|enable\|status` | Opt out of, back in to, or inspect anonymous usage metrics ([details](docs/telemetry.md)) |
+| --- | --- |
+| `caliper run <spec>` | Run the tasks in a spec and save the results. |
+| `caliper validate <spec>` | Check a spec offline without starting an agent. |
+| `caliper list [spec]` | List specs or one spec's runs, IDs, and ablations. Use `--format json` with a spec for file paths. |
+| `caliper report <spec-or-result>` | Show a saved report again. |
+| `caliper compare <A> <B>` | Compare two runs of the same eval task by task. Use `--format json` for scripts. |
+| `caliper login chatgpt` | Sign Caliper in to [your ChatGPT plan](docs/backends.md#running-on-your-chatgpt-plan) for Codex runs. |
+| `caliper logout chatgpt` | Revoke that login and return to the Codex CLI's login. |
+| `caliper telemetry disable\|enable\|status` | Turn [usage metrics](#usage-metrics) off or on, or check the current setting. |
 
-Results are saved under the nearest `.caliper/` directory at or above where you
-run Caliper, inside the git repository. See
-[Where results are saved](docs/results.md#where-results-are-saved).
+Caliper [saves each run](docs/results.md#where-results-are-saved) under
+`.caliper/results/<spec>/`. For `report` and either side of `compare`, use
+a spec name for its latest run or a JSON path for a specific run.
 
 ### `caliper run` flags
 
 | Flag | Default | Description |
-|---|---|---|
-| `--k INT` | `3` | Attempts per task |
-| `--ablate NAME` | none | Run without this declared skill or `mcp:` server (repeatable; name every skill and `mcp:` server, with `--no-user-customizations`, for the bare agent). Qualify as `skill:`/`mcp:` when both declare the name |
-| `--workers INT` | `4` | Attempts to run in parallel, across all tasks |
-| `--timeout INT` | `120` | Seconds per attempt |
-| `--fail-fast INT` | `0` | Stop a task after N consecutive `infra_error`/`timeout` attempts (`0` disables; counts attempts, not invocations) |
-| `--model TARGET` | `claude-code` | Model being evaluated: `backend`, `model`, or `backend:model`, optionally followed by `@effort` ([syntax](docs/backends.md#selecting-an-engine)) |
-| `--judge-model TARGET` | the `--model` backend | Judge engine, same syntax |
-| `--user-customizations` / `--no-user-customizations` | the spec's `user_customizations`, else on | Load your user skills, plugins, rules, settings, connectors and synced claude.ai skills into attempts, or isolate. See [Portable scores](#portable-scores) |
-| `--verbose` | off | Show every task with its `expect`, per-tool timing breakdown, and per attempt the judge reasoning and any judge script |
-| `--output PATH` | none | Also save results JSON to a specific path |
+| --- | --- | --- |
+| `--k INT` | `3` | Attempts per task. |
+| `--ablate NAME` | none | Omit one declared skill or MCP server. Repeat to omit more. Use `skill:NAME` or `mcp:NAME` if both share a name. |
+| `--workers INT` | `4` | Maximum concurrent attempts across all tasks. |
+| `--timeout INT` | `120` | Seconds per agent attempt. |
+| `--fail-fast INT` | `0` | Stop a task after this many consecutive `infra_error` or `timeout` outcomes. Zero disables the limit. |
+| `--model TARGET` | `claude-code` | Agent to evaluate. Accepts `backend`, `model`, or `backend:model` with optional `@effort`. |
+| `--judge-model TARGET` | Selected backend's default model | Judge for `expect:`. Accepts the same syntax as `--model`. |
+| `--user-customizations`<br>`--no-user-customizations` | Spec setting, otherwise on | Load or exclude [your agent's customizations](#portable-scores). |
+| `--verbose` | off | Show `pass@k`, `pass^k`, task expectations, judge reasoning and scripts, and timing by tool. |
+| `--output PATH` | none | Save an extra copy of the results JSON. |
 
 ### Exit codes
 
 | Code | Meaning |
-|---|---|
-| `0` | Ran, and nothing asked for a verdict said no |
-| `1` | Bad input: spec not found, invalid spec, unresolvable skills, two references naming one run, an unknown command, flag or value |
-| `2` | Could not run cleanly: backend misconfiguration, an unavailable model or effort level, a failed setup/cleanup hook, or every attempt `infra_error`/`timeout`/`judge_error` |
-| `3` | Reserved: ran cleanly, but a declared bar was not met |
-| `130` | Interrupted with Ctrl-C; the partial run was saved |
+| --- | --- |
+| `0` | The command completed. Individual tasks can still fail. |
+| `1` | Invalid input, such as a missing spec, an unknown flag, or two references to the same run. |
+| `2` | Caliper could not run cleanly. Check the backend, login, model, hooks, and unusable attempts. |
+| `3` | Reserved for a score below a declared threshold. |
+| `130` | Interrupted with Ctrl-C. Caliper saves completed attempts, if any. |
 
-`2` and `3` are the distinction CI needs: *the eval could not run* is a broken
-pipeline, while *the skill did not clear the bar* is the answer you asked for.
-When each code fires, and why `caliper compare` never fails on a regression, is
-in [Exit codes in detail](docs/results.md#exit-codes-in-detail). For specific
-errors, see [Troubleshooting](docs/troubleshooting.md).
+In CI, check the results JSON for your pass criteria. `caliper compare`
+reports regressions and still exits `0`. See [exit codes in detail](docs/results.md#exit-codes-in-detail)
+and [troubleshooting](docs/troubleshooting.md).
 
 ### Usage metrics
 
-Caliper sends anonymous command counts to the maintainers through PostHog. They
-are on by default. The first command prints a one-time notice and sends
-nothing, so you can opt out before anything leaves your machine:
+Caliper sends anonymous command counts to PostHog by default. The first
+command prints a notice and sends nothing. Run `caliper telemetry disable`
+to opt out.
 
-```bash
-caliper telemetry disable
-```
-
-Only the command name, Caliper version, OS family, selected backend, command
-outcome and a duration bucket are sent. No installation ID, prompts, outputs,
-paths, skill names, model names, raw arguments or error text are included.
-`CALIPER_TELEMETRY_DISABLED=1` or `DO_NOT_TRACK=1` turns collection off
-regardless of the saved preference. CI is never collected unless you run
-`caliper telemetry enable` there. Telemetry failures never change command output
-or exit codes. The exact payload and privacy boundaries are in
-[Usage telemetry](docs/telemetry.md).
+The [payload](docs/telemetry.md#payload) contains the command name, Caliper
+version, OS family, backend, outcome, and duration bucket. It excludes prompts,
+outputs, paths, skill names, model names, and installation IDs.
+`CALIPER_TELEMETRY_DISABLED=1` or `DO_NOT_TRACK=1` overrides the saved
+preference. CI sends nothing unless you explicitly enable collection.
 
 ## Agent skills
 
-### `evaluate-skill`: run and manage evals
+The [quick start](#test-your-own-skill) shows how to install these skills.
 
-Create, validate, run, and summarize evals from inside your agent, with no
-separate terminal. In Claude Code:
+| Skill | When to use it |
+| --- | --- |
+| [`grill-skill`](skills/grill-skill/SKILL.md) | Design an eval from real requests or find gaps in an existing spec. |
+| [`evaluate-skill`](skills/evaluate-skill/SKILL.md) | Create, validate, or run an eval and explain failures. |
+| [`hillclimb-skill`](skills/hillclimb-skill/SKILL.md) | Improve success or reduce token use. The agent edits one thing at a time and tests each change on held-out tasks. Requires at least eight tasks. |
 
-```text
-/evaluate-skill run inbox-triage.eval.yaml --k 3
-/evaluate-skill validate inbox-triage.eval.yaml
-```
-
-In Codex:
+In Claude Code, use a slash command.
 
 ```text
-Use the evaluate-skill skill to run inbox-triage.eval.yaml with k=3 and summarize the result.
+/evaluate-skill run inbox-triage/inbox-triage.eval.yaml
 ```
 
-### `grill-skill`: create evals interactively
-
-`grill-skill` reads your `SKILL.md`, interviews you about what good behavior
-looks like, and writes a spec: happy path, edge case, and adversarial tasks,
-plus neighbour and silence probes for the `description`. Then it runs the eval:
-k=1 to shake out spec errors, an ablated run to check the tasks actually need
-the skill, then a loop of k=3 runs diffed against that ablated run, with each
-failure traced to the `description`, the body, or the task.
+In Codex, ask for the skill by name.
 
 ```text
-/grill-skill ./inbox-triage/SKILL.md
+Use evaluate-skill to run inbox-triage/inbox-triage.eval.yaml and explain failures.
 ```
-
-Skip the path if you're already in the skill's directory. If an `.eval.yaml`
-already exists next to your skill, `grill-skill` interviews you about gaps
-instead of starting from scratch.
-
-### `hillclimb-skill`: let the agent improve the skill
-
-`hillclimb-skill` edits your `SKILL.md` against its eval, one change a round.
-It sets a third of the tasks aside as held-out, reads only the failures of the
-rest, and keeps a change only when the held-out tasks improve too, so the skill
-gets better at the job rather than at the eval. It measures the eval's noise
-first, and reports the held-out result against the baseline at the end. Aim it
-at a higher score, or at fewer tokens for the same score.
-
-```text
-/hillclimb-skill ./inbox-triage/SKILL.md
-```
-
-It needs an eval with at least 8 tasks; build one with `grill-skill` first.
 
 ## Documentation
 
-| | |
+| Guide | What you'll find |
 | --- | --- |
-| **[Spec reference](docs/spec-reference.md)** | Every `.eval.yaml` field and the judging rules |
-| **[Backends](docs/backends.md)** | Setup per agent, `--model` syntax, MCP support |
-| **[Results](docs/results.md)** | Scoring, `caliper compare`, exit codes, the results JSON schema |
-| **[Troubleshooting](docs/troubleshooting.md)** | Judge, model and login errors, and what to do about them |
-| **[Usage telemetry](docs/telemetry.md)** | What anonymous usage metrics send, and how to opt out |
-| **[Glossary](docs/CONTEXT.md)** | Spec, neighbourhood, activation, ablation, attempt… |
-| **[Feature map](docs/feature-map.md)** | Every command, spec feature and backend, and the test that proves it |
-| **[State machines](docs/statecharts.md)** | How an attempt ends, how a stop reaches an agent, and hillclimb's held-out split |
-| **[Formal verification](docs/formal-verification.md)** | Kani bounded model-checking proofs over scoring, comparisons, and state machines |
-| **[Benchmarks](docs/benchmarks.md)** | Rust vs legacy Python CLI performance measurements |
-| **[Design decisions](docs/adr/)** | Architecture Decision Records |
+| [Examples](examples/) | Runnable specs for false success, tool misuse, runaway loops, prompt regressions, stale context, and mid-conversation tasks |
+| [Spec reference](docs/spec-reference.md) | Every YAML field, including Git sources, MCP servers, hooks, conversation history, and judging rules |
+| [Backends](docs/backends.md) | Agent setup, model selection, and support for MCP and conversation history |
+| [Results](docs/results.md) | Scoring, comparisons, exit codes, and the results JSON schema |
+| [Troubleshooting](docs/troubleshooting.md) | Fixes for judge, model, and login errors |
+| [Usage telemetry](docs/telemetry.md) | What Caliper sends and how to opt out |
+| [Glossary](docs/CONTEXT.md) | Caliper terms and definitions |
+
+Upgrading a spec that still uses `skill:`? Follow the
+[`skills:` migration guide](docs/MIGRATING-to-skills.md).
 
 ## Contributing
 
-Contributions are welcome. See [`CONTRIBUTING.md`](.github/CONTRIBUTING.md) for
-good first areas, the pre-PR checklist, the pinned Rust toolchain formatting and
-clippy convention, and the one-time `pre-commit install` step.
+See the [contributor guide](.github/CONTRIBUTING.md) for setup, tests, and
+where to start. The [feature map](docs/feature-map.md) links each command,
+flag, and backend to its tests.
+
+[Design decisions](docs/adr/) · [State machines](docs/statecharts.md) ·
+[Formal verification](docs/formal-verification.md) · [Benchmarks](docs/benchmarks.md)
 
 ## License
 
