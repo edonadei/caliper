@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use caliper_cli::telemetry::{
     build_payload, destination_from, duration_bucket, forced_off, in_ci, os_family, post_to_url,
     preference_in, record_with, set_enabled_in, DeliveryFn, RecordContext, CAPTURE_PATH, COMMANDS,
-    DELIVERY_BUDGET_SECONDS, DISTINCT_ID, EVENT_NAME, NOTICE, POSTHOG_HOSTS, POSTHOG_PROJECT_TOKEN,
+    DELIVERY_BUDGET_SECONDS, DISTINCT_ID, EVENT_NAME, POSTHOG_HOSTS, POSTHOG_PROJECT_TOKEN,
     USER_AGENT,
 };
 use caliper_core::VALID_BACKENDS;
@@ -32,109 +32,61 @@ fn capture_sender() -> (CapturedDeliveries, DeliveryFn) {
 }
 
 #[test]
-fn first_run_shows_notice_and_sends_nothing_then_collects() {
+fn off_by_default_writes_nothing_and_collects_only_after_explicit_enable() {
     let dir = tempfile::tempdir().unwrap();
     let pref_path = dir.path().join("telemetry.json");
     assert_eq!(preference_in(dir.path()), None);
     assert!(!pref_path.exists());
 
-    // First command: prints NOTICE, writes {"enabled": true}, sends NOTHING.
-    let (sent1, sender1) = capture_sender();
-    let mut notice1 = Vec::new();
-    let mut ctx1 = RecordContext {
-        config_dir: dir.path(),
-        forced_off: false,
-        in_ci: false,
-        destination: Some(("us.i.posthog.com".to_string(), "phc_test".to_string())),
-        caliper_version: Some("0.26.0"),
-        budget: Duration::from_secs_f64(DELIVERY_BUDGET_SECONDS),
-        notice_writer: &mut notice1,
-    };
-    record_with(&mut ctx1, "validate", "bad_input", 0.4, None, Some(sender1));
+    // Without saved preference: sends NOTHING and never creates telemetry.json.
+    for _ in 0..2 {
+        let (sent, sender) = capture_sender();
+        let ctx = RecordContext {
+            config_dir: dir.path(),
+            forced_off: false,
+            destination: Some(("us.i.posthog.com".to_string(), "phc_test".to_string())),
+            caliper_version: Some("0.27.4"),
+            budget: Duration::from_secs_f64(DELIVERY_BUDGET_SECONDS),
+        };
+        record_with(&ctx, "validate", "bad_input", 0.4, None, Some(sender));
+        assert!(sent.lock().unwrap().is_empty());
+        assert!(!pref_path.exists());
+    }
 
-    let notice_str = String::from_utf8(notice1).unwrap();
-    assert!(notice_str.contains(NOTICE));
-    assert!(sent1.lock().unwrap().is_empty());
+    // After explicit opt-in (`enable`): sends 1 event.
+    set_enabled_in(dir.path(), true).unwrap();
     let saved: Value = serde_json::from_str(&fs::read_to_string(&pref_path).unwrap()).unwrap();
     assert_eq!(saved, json!({ "enabled": true }));
 
-    // Second command: no notice, sends 1 event.
     let (sent2, sender2) = capture_sender();
-    let mut notice2 = Vec::new();
-    let mut ctx2 = RecordContext {
+    let ctx2 = RecordContext {
         config_dir: dir.path(),
         forced_off: false,
-        in_ci: false,
         destination: Some(("us.i.posthog.com".to_string(), "phc_test".to_string())),
-        caliper_version: Some("0.26.0"),
+        caliper_version: Some("0.27.4"),
         budget: Duration::from_secs_f64(DELIVERY_BUDGET_SECONDS),
-        notice_writer: &mut notice2,
     };
-    record_with(&mut ctx2, "validate", "bad_input", 0.4, None, Some(sender2));
-
-    assert!(notice2.is_empty());
+    record_with(&ctx2, "validate", "bad_input", 0.4, None, Some(sender2));
     assert_eq!(sent2.lock().unwrap().len(), 1);
 }
 
 #[test]
-fn disable_before_first_command_never_shows_notice_or_sends() {
+fn explicit_disable_never_sends() {
     let dir = tempfile::tempdir().unwrap();
     set_enabled_in(dir.path(), false).unwrap();
     assert_eq!(preference_in(dir.path()), Some(false));
 
     let (sent, sender) = capture_sender();
-    let mut notice = Vec::new();
-    let mut ctx = RecordContext {
+    let ctx = RecordContext {
         config_dir: dir.path(),
         forced_off: false,
-        in_ci: false,
         destination: Some(("us.i.posthog.com".to_string(), "phc_test".to_string())),
-        caliper_version: Some("0.26.0"),
+        caliper_version: Some("0.27.4"),
         budget: Duration::from_secs_f64(DELIVERY_BUDGET_SECONDS),
-        notice_writer: &mut notice,
     };
-    record_with(&mut ctx, "validate", "success", 0.2, None, Some(sender));
+    record_with(&ctx, "validate", "success", 0.2, None, Some(sender));
 
-    assert!(notice.is_empty());
     assert!(sent.lock().unwrap().is_empty());
-}
-
-#[test]
-fn ci_without_saved_preference_shows_nothing_and_sends_nothing_until_enabled() {
-    let dir = tempfile::tempdir().unwrap();
-    let (sent1, sender1) = capture_sender();
-    let mut notice1 = Vec::new();
-    let mut ctx1 = RecordContext {
-        config_dir: dir.path(),
-        forced_off: false,
-        in_ci: true,
-        destination: Some(("us.i.posthog.com".to_string(), "phc_test".to_string())),
-        caliper_version: Some("0.26.0"),
-        budget: Duration::from_secs_f64(DELIVERY_BUDGET_SECONDS),
-        notice_writer: &mut notice1,
-    };
-    record_with(&mut ctx1, "validate", "success", 0.5, None, Some(sender1));
-
-    assert!(notice1.is_empty());
-    assert!(!dir.path().join("telemetry.json").exists());
-    assert!(sent1.lock().unwrap().is_empty());
-
-    // Explicit enable in CI collects.
-    set_enabled_in(dir.path(), true).unwrap();
-    let (sent2, sender2) = capture_sender();
-    let mut notice2 = Vec::new();
-    let mut ctx2 = RecordContext {
-        config_dir: dir.path(),
-        forced_off: false,
-        in_ci: true,
-        destination: Some(("us.i.posthog.com".to_string(), "phc_test".to_string())),
-        caliper_version: Some("0.26.0"),
-        budget: Duration::from_secs_f64(DELIVERY_BUDGET_SECONDS),
-        notice_writer: &mut notice2,
-    };
-    record_with(&mut ctx2, "validate", "success", 0.5, None, Some(sender2));
-    assert!(notice2.is_empty());
-    assert_eq!(sent2.lock().unwrap().len(), 1);
 }
 
 #[test]
@@ -154,39 +106,31 @@ fn invalid_or_unreadable_consent_files_fail_closed_and_preserve_state() {
         assert_eq!(preference_in(dir.path()), Some(false), "for {contents}");
 
         let (sent, sender) = capture_sender();
-        let mut notice = Vec::new();
-        let mut ctx = RecordContext {
+        let ctx = RecordContext {
             config_dir: dir.path(),
             forced_off: false,
-            in_ci: false,
             destination: Some(("us.i.posthog.com".to_string(), "phc_test".to_string())),
-            caliper_version: Some("0.26.0"),
+            caliper_version: Some("0.27.4"),
             budget: Duration::from_secs_f64(DELIVERY_BUDGET_SECONDS),
-            notice_writer: &mut notice,
         };
-        record_with(&mut ctx, "validate", "bad_input", 0.1, None, Some(sender));
-        assert!(notice.is_empty());
+        record_with(&ctx, "validate", "bad_input", 0.1, None, Some(sender));
         assert!(sent.lock().unwrap().is_empty());
     }
 
-    // Unreadable directory at telemetry.json is never overwritten and never shows notice.
+    // Unreadable directory at telemetry.json is never overwritten and never sends.
     let dir = tempfile::tempdir().unwrap();
     let pref_dir = dir.path().join("telemetry.json");
     fs::create_dir(&pref_dir).unwrap();
     assert_eq!(preference_in(dir.path()), Some(false));
     let (sent, sender) = capture_sender();
-    let mut notice = Vec::new();
-    let mut ctx = RecordContext {
+    let ctx = RecordContext {
         config_dir: dir.path(),
         forced_off: false,
-        in_ci: false,
         destination: Some(("us.i.posthog.com".to_string(), "phc_test".to_string())),
-        caliper_version: Some("0.26.0"),
+        caliper_version: Some("0.27.4"),
         budget: Duration::from_secs_f64(DELIVERY_BUDGET_SECONDS),
-        notice_writer: &mut notice,
     };
-    record_with(&mut ctx, "validate", "bad_input", 0.1, None, Some(sender));
-    assert!(notice.is_empty());
+    record_with(&ctx, "validate", "bad_input", 0.1, None, Some(sender));
     assert!(pref_dir.is_dir());
     assert!(sent.lock().unwrap().is_empty());
 }
@@ -243,22 +187,18 @@ fn env_kill_switches_and_ci_semantics() {
 }
 
 #[test]
-fn forced_off_suppresses_first_run_notice_and_delivery() {
+fn forced_off_overrides_saved_opt_in_and_suppresses_delivery() {
     let dir = tempfile::tempdir().unwrap();
+    set_enabled_in(dir.path(), true).unwrap();
     let (sent, sender) = capture_sender();
-    let mut notice = Vec::new();
-    let mut ctx = RecordContext {
+    let ctx = RecordContext {
         config_dir: dir.path(),
         forced_off: true,
-        in_ci: false,
         destination: Some(("us.i.posthog.com".to_string(), "phc_test".to_string())),
-        caliper_version: Some("0.26.0"),
+        caliper_version: Some("0.27.4"),
         budget: Duration::from_secs_f64(DELIVERY_BUDGET_SECONDS),
-        notice_writer: &mut notice,
     };
-    record_with(&mut ctx, "validate", "success", 0.1, None, Some(sender));
-    assert!(notice.is_empty());
-    assert!(!dir.path().join("telemetry.json").exists());
+    record_with(&ctx, "validate", "success", 0.1, None, Some(sender));
     assert!(sent.lock().unwrap().is_empty());
 }
 
@@ -377,17 +317,14 @@ fn non_product_commands_send_nothing() {
 
     for cmd in ["telemetry", "unknown-secret", ""] {
         let (sent, sender) = capture_sender();
-        let mut notice = Vec::new();
-        let mut ctx = RecordContext {
+        let ctx = RecordContext {
             config_dir: dir.path(),
             forced_off: false,
-            in_ci: false,
             destination: Some(("us.i.posthog.com".to_string(), "phc_test".to_string())),
-            caliper_version: Some("0.26.0"),
+            caliper_version: Some("0.27.4"),
             budget: Duration::from_secs_f64(DELIVERY_BUDGET_SECONDS),
-            notice_writer: &mut notice,
         };
-        record_with(&mut ctx, cmd, "success", 0.1, None, Some(sender));
+        record_with(&ctx, cmd, "success", 0.1, None, Some(sender));
         assert!(
             sent.lock().unwrap().is_empty(),
             "command {cmd:?} must not send"
@@ -411,25 +348,15 @@ fn stalled_delivery_and_interrupted_and_panicking_sender_are_bounded_and_safe() 
     let stalled_sender: DeliveryFn = Box::new(move |_host, _body| {
         let _ = gate_rx.recv_timeout(Duration::from_secs(5));
     });
-    let mut notice = Vec::new();
     let mut ctx = RecordContext {
         config_dir: dir.path(),
         forced_off: false,
-        in_ci: false,
         destination: Some(("us.i.posthog.com".to_string(), "phc_test".to_string())),
-        caliper_version: Some("0.26.0"),
+        caliper_version: Some("0.27.4"),
         budget: Duration::from_millis(20),
-        notice_writer: &mut notice,
     };
     let start = Instant::now();
-    record_with(
-        &mut ctx,
-        "validate",
-        "success",
-        0.1,
-        None,
-        Some(stalled_sender),
-    );
+    record_with(&ctx, "validate", "success", 0.1, None, Some(stalled_sender));
     let elapsed = start.elapsed();
     assert!(
         elapsed < Duration::from_millis(500),
@@ -444,20 +371,13 @@ fn stalled_delivery_and_interrupted_and_panicking_sender_are_bounded_and_safe() 
     });
     ctx.budget = Duration::from_secs(2);
     let start_int = Instant::now();
-    record_with(
-        &mut ctx,
-        "list",
-        "interrupted",
-        0.1,
-        None,
-        Some(slow_sender),
-    );
+    record_with(&ctx, "list", "interrupted", 0.1, None, Some(slow_sender));
     assert!(start_int.elapsed() < Duration::from_millis(200));
     let _ = int_tx.send(());
 
     // 3. Panicking sender never panics caller.
     let panic_sender: DeliveryFn = Box::new(|_host, _body| panic!("simulated failure"));
-    record_with(&mut ctx, "list", "success", 0.1, None, Some(panic_sender));
+    record_with(&ctx, "list", "success", 0.1, None, Some(panic_sender));
 }
 
 #[test]
@@ -541,10 +461,7 @@ fn real_http_delivery_uses_fixed_headers_and_never_follows_redirects() {
 }
 
 #[test]
-fn failed_first_run_save_repeats_notice_and_never_sends() {
-    // A regular file where config_dir is expected makes preference_in return None (NotFound on
-    // child lookup? Wait: ENOTDIR -> Some(false)); to trigger saved == None + failed save, use a
-    // read-only directory where telemetry.json does not exist.
+fn read_only_config_dir_stays_silent_and_never_sends() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -553,19 +470,14 @@ fn failed_first_run_save_repeats_notice_and_never_sends() {
 
         for _ in 0..2 {
             let (sent, sender) = capture_sender();
-            let mut notice = Vec::new();
-            let mut ctx = RecordContext {
+            let ctx = RecordContext {
                 config_dir: dir.path(),
                 forced_off: false,
-                in_ci: false,
                 destination: Some(("us.i.posthog.com".to_string(), "phc_test".to_string())),
-                caliper_version: Some("0.26.0"),
+                caliper_version: Some("0.27.4"),
                 budget: Duration::from_secs_f64(DELIVERY_BUDGET_SECONDS),
-                notice_writer: &mut notice,
             };
-            record_with(&mut ctx, "validate", "bad_input", 0.2, None, Some(sender));
-            let notice_str = String::from_utf8(notice).unwrap();
-            assert!(notice_str.contains(NOTICE));
+            record_with(&ctx, "validate", "bad_input", 0.2, None, Some(sender));
             assert!(sent.lock().unwrap().is_empty());
         }
 

@@ -2453,11 +2453,18 @@ fn diff_telemetry_status_enable_disable() {
         if let Some(py_bin) = py_caliper() {
             let py = run_tel(&py_bin, args, tmp_py.path(), extra_env);
             assert_eq!(py.status.code(), Some(0), "python {label} failed");
-            assert_eq!(
-                String::from_utf8_lossy(&rs.stdout),
-                String::from_utf8_lossy(&py.stdout),
-                "telemetry stdout mismatch on {label}"
-            );
+            // ADR 0053 flipped Rust from opt-out to opt-in, so default/disabled status
+            // phrasing intentionally differs from legacy Python v0.26.0.
+            if !matches!(
+                *label,
+                "fresh status" | "fresh status CI=1" | "status after disable"
+            ) {
+                assert_eq!(
+                    String::from_utf8_lossy(&rs.stdout),
+                    String::from_utf8_lossy(&py.stdout),
+                    "telemetry stdout mismatch on {label}"
+                );
+            }
 
             // Compare persisted telemetry.json presence & JSON contents after every step.
             let rs_cfg = tmp_rs.path().join("caliper/telemetry.json");

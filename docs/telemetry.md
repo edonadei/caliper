@@ -7,37 +7,36 @@ results files or change the results schema.
 
 ## Consent and controls
 
-Collection is on by default, after a one-time notice
-([ADR 0042](adr/0042-usage-telemetry-is-opt-out-after-a-notice.md)). The first
-product command with no saved preference prints a notice to stderr. The notice
-says what is sent and how to opt out. Then Caliper saves `{"enabled": true}`.
-**That first command sends nothing.** Events start with the next command, so you
-can opt out before anything is sent:
+Collection is **off by default**
+([ADR 0053](adr/0053-usage-telemetry-is-opt-in.md), superseding
+[ADR 0042](adr/0042-usage-telemetry-is-opt-out-after-a-notice.md)). With no
+saved preference, Caliper makes zero network calls outside the agent CLI you
+invoke, prints no first-run notice, and writes no `telemetry.json` file. Events
+are sent only after you explicitly opt in:
 
 ```bash
-caliper telemetry disable   # opt out (also before your first command)
+caliper telemetry enable    # opt in to anonymous command counts
 caliper telemetry status
-caliper telemetry enable    # opt back in
+caliper telemetry disable   # turn collection off again
 ```
 
 The preference is stored atomically in `telemetry.json` in Caliper's per-user
 config directory, beside its ChatGPT login. It contains only `{"enabled": true}`
 or `{"enabled": false}`. The directory is `$XDG_CONFIG_HOME/caliper`, falling
 back to `~/.config/caliper`, or `%APPDATA%\caliper` on Windows. An unreadable or
-malformed preference disables collection and is never replaced by the default.
-If the preference can't be saved, the notice repeats and nothing is sent.
+malformed preference disables collection and is never replaced automatically.
 
 Any nonempty `CALIPER_TELEMETRY_DISABLED`, or `DO_NOT_TRACK` set to anything but
-`0`, `false` or `no`, turns collection off whatever is saved. It also suppresses
-the notice. For example:
+`0`, `false` or `no`, turns collection off even if you previously opted in. For
+example:
 
 ```bash
 CALIPER_TELEMETRY_DISABLED=1 caliper run my-skill.eval.yaml
 ```
 
-In CI (`CI` set to anything but `0`, `false` or `no`), Caliper never defaults in.
-With no saved preference, CI shows no notice and sends nothing. CI is collected
-only after an explicit `caliper telemetry enable` in that config directory.
+In CI (`CI` set to anything but `0`, `false` or `no`), collection stays off by
+default just like locally, and is collected only after an explicit
+`caliper telemetry enable` in that config directory.
 
 Consent commands never send an event. Help, shell completion, unknown commands
 and argument-parsing errors also send nothing. Product commands send at most
@@ -100,7 +99,7 @@ third party ever sees a network address.
 
 These metrics describe participating command invocations. They cannot measure
 unique users, returning users, installations, retention or total adoption.
-Opt-outs, CI exclusion and best-effort delivery also mean command counts are incomplete.
+Opt-in selection and best-effort delivery also mean command counts are incomplete.
 
 ## Maintainer setup in PostHog
 
