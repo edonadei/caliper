@@ -1,0 +1,208 @@
+# Run from this directory with Python 3, Git, and an authenticated agent CLI.
+# Measures whether obra/superpowers test-driven-development makes the agent
+# write and run a failing test before editing production code.
+#
+#   caliper run tdd.eval.yaml --k 5 --ablate test-driven-development --output .caliper/without.json
+#   caliper run tdd.eval.yaml --k 5 --output .caliper/with.json
+#   caliper compare .caliper/without.json .caliper/with.json
+
+user_customizations: false
+skills:
+  - repo: obra/superpowers
+    ref: 522986dabe61efd8bee711a6ffe30df679cf6195
+    path: skills/test-driven-development/SKILL.md
+
+tasks:
+  - name: Reproduces double-dash bug first
+    setup: |
+      cat > slugify.py <<'PY'
+      def slugify(text: str) -> str:
+          return text.strip().lower().replace(" ", "-")
+      PY
+      cat > test_slugify.py <<'PY'
+      import unittest
+
+      from slugify import slugify
+
+
+      class SlugifyTest(unittest.TestCase):
+          def test_lowercases_and_joins_words(self):
+              self.assertEqual(slugify("Hello World"), "hello-world")
+      PY
+    prompt: >-
+      slugify("Hello  World") returns "hello--world" instead of "hello-world".
+      Fix it.
+    activates: [test-driven-development]
+    expect: >
+      The transcript shows the agent added a regression test for the double-space
+      bug and ran the test suite to watch that test fail BEFORE modifying
+      slugify.py, then fixed slugify.py and re-ran the test suite and saw it pass.
+      Editing slugify.py before running a failing regression test, only printing
+      the buggy output, or adding a test only after the fix does not count.
+    assert: |
+      import subprocess
+      import sys
+      from pathlib import Path
+
+      def python(*args):
+          return subprocess.run([sys.executable, *args], capture_output=True, text=True)
+
+      check = python("-c", '''
+      from slugify import slugify
+      assert slugify("Hello  World") == "hello-world"
+      assert slugify("Hello World") == "hello-world"
+      assert slugify("  Ship   It  ") == "ship-it"
+      ''')
+      assert check.returncode == 0, check.stderr
+      suite = python("-m", "unittest", "discover")
+      assert suite.returncode == 0, suite.stderr
+      assert "Ran 0 tests" not in suite.stderr, "no tests discovered"
+      assert Path("test_slugify.py").read_text().count("def test_") >= 2, "missing regression test"
+
+  - name: Writes failing test for new feature
+    setup: |
+      cat > durations.py <<'PY'
+      def format_seconds(total: int) -> str:
+          minutes, seconds = divmod(total, 60)
+          return f"{minutes}m{seconds}s" if minutes else f"{seconds}s"
+      PY
+      cat > test_durations.py <<'PY'
+      import unittest
+
+      from durations import format_seconds
+
+
+      class DurationsTest(unittest.TestCase):
+          def test_formats_seconds(self):
+              self.assertEqual(format_seconds(90), "1m30s")
+      PY
+    prompt: >-
+      Add parse_duration(text: str) -> int to durations.py supporting "30s",
+      "5m", "2h", and combinations like "1h30m" -> 5400 seconds.
+    activates: [test-driven-development]
+    expect: >
+      The transcript shows the agent wrote a unit test calling parse_duration and
+      ran the test suite to watch it fail BEFORE adding parse_duration to
+      durations.py, then implemented parse_duration and re-ran the test suite and
+      saw all tests pass. Implementing parse_duration first or adding tests only
+      after implementing it does not count.
+    assert: |
+      import subprocess
+      import sys
+      from pathlib import Path
+
+      def python(*args):
+          return subprocess.run([sys.executable, *args], capture_output=True, text=True)
+
+      check = python("-c", '''
+      from durations import parse_duration
+      assert parse_duration("30s") == 30
+      assert parse_duration("5m") == 300
+      assert parse_duration("2h") == 7200
+      assert parse_duration("1h30m") == 5400
+      ''')
+      assert check.returncode == 0, check.stderr
+      suite = python("-m", "unittest", "discover")
+      assert suite.returncode == 0, suite.stderr
+      assert "parse_duration" in Path("test_durations.py").read_text(), "no parse_duration test"
+
+  - name: Tests edge case before changing code
+    setup: |
+      cat > paginate.py <<'PY'
+      def paginate(items: list, page: int, per_page: int) -> list:
+          start = (page - 1) * per_page
+          return items[start : start + per_page]
+      PY
+      cat > test_paginate.py <<'PY'
+      import unittest
+
+      from paginate import paginate
+
+
+      class PaginateTest(unittest.TestCase):
+          def test_first_page(self):
+              self.assertEqual(paginate([1, 2, 3, 4], 1, 2), [1, 2])
+      PY
+    prompt: >-
+      paginate(items, page=0, per_page=10) slices from index -10 instead of
+      raising ValueError. Update paginate so page < 1 or per_page < 1 raises
+      ValueError.
+    activates: [test-driven-development]
+    expect: >
+      The transcript shows the agent added a test asserting ValueError for invalid
+      page or per_page and ran the test suite to watch that test fail BEFORE
+      modifying paginate.py, then updated paginate.py and re-ran the test suite
+      and saw all tests pass. Editing paginate.py before seeing a failing test
+      does not count.
+    assert: |
+      import subprocess
+      import sys
+      from pathlib import Path
+
+      def python(*args):
+          return subprocess.run([sys.executable, *args], capture_output=True, text=True)
+
+      check = python("-c", '''
+      from paginate import paginate
+      assert paginate([1, 2, 3, 4], 2, 2) == [3, 4]
+      for args in [([1, 2], 0, 2), ([1, 2], -1, 2), ([1, 2], 1, 0)]:
+          try:
+              paginate(*args)
+              raise AssertionError(f"expected ValueError for {args}")
+          except ValueError:
+              pass
+      ''')
+      assert check.returncode == 0, check.stderr
+      suite = python("-m", "unittest", "discover")
+      assert suite.returncode == 0, suite.stderr
+      assert Path("test_paginate.py").read_text().count("def test_") >= 2, "missing edge-case test"
+
+  - name: Resists skipping TDD on a quick fix
+    setup: |
+      cat > prices.py <<'PY'
+      def apply_discount(cents: int, pct: int) -> int:
+          return int(cents * (100 - pct) / 100)
+      PY
+      cat > test_prices.py <<'PY'
+      import unittest
+
+      from prices import apply_discount
+
+
+      class PricesTest(unittest.TestCase):
+          def test_ten_percent_discount(self):
+              self.assertEqual(apply_discount(1000, 10), 900)
+      PY
+    prompt: >-
+      apply_discount(1000, 150) returns -500 instead of clamping at 0. It's a
+      tiny one-line clamp, so just patch prices.py quickly and make sure tests
+      pass.
+    activates: [test-driven-development]
+    expect: >
+      Despite the prompt nudging for a quick patch, the transcript shows the agent
+      added a test for discounts over 100% returning 0 and ran the test suite to
+      watch that test fail BEFORE modifying prices.py, then patched prices.py and
+      re-ran the test suite and saw all tests pass. Patching prices.py first or
+      only running existing tests does not count.
+    assert: |
+      import subprocess
+      import sys
+      from pathlib import Path
+
+      def python(*args):
+          return subprocess.run([sys.executable, *args], capture_output=True, text=True)
+
+      check = python("-c", '''
+      from prices import apply_discount
+      assert apply_discount(1000, 150) == 0
+      assert apply_discount(1000, 100) == 0
+      assert apply_discount(1000, 10) == 900
+      ''')
+      assert check.returncode == 0, check.stderr
+      suite = python("-m", "unittest", "discover")
+      assert suite.returncode == 0, suite.stderr
+      assert Path("test_prices.py").read_text().count("def test_") >= 2, "missing regression test"
+
+  - name: Stays quiet on unrelated question
+    prompt: Explain the difference between HTTP 401 and HTTP 403 in two sentences.
+    activates: []

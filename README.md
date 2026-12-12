@@ -30,11 +30,11 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/hero-dark.svg">
-    <img src="docs/assets/hero-light.svg" alt="Sample inbox-triage comparison. The agent passes 16 of 20 attempts without the skill and 20 of 20 with it, using 30% fewer tokens and 28% less time." width="820">
+    <img src="docs/assets/hero-light.svg" alt="Real measured k=5 run of obra/superpowers test-driven-development on antigravity. Without the skill, 1 of 20 attempts follows TDD (5%) even though all 20 bugs are fixed. With the skill, 18 of 18 usable attempts follow TDD (100%, +95 pp, 2 timeouts excluded as unusable), using 241% more tokens and 79% more time." width="820">
   </picture>
 </p>
 
-<p align="center"><sub>In this example, the agent follows the draft-only rule 3 out of 5 times without the skill and 5 out of 5 with it.</sub></p>
+<p align="center"><sub>Measured isolated <code>k=5</code> run of <a href="https://skills.sh/obra/superpowers/test-driven-development"><code>obra/superpowers</code> <code>test-driven-development</code></a> (<a href="examples/07-superpowers-tdd/tdd.eval.yaml"><code>examples/07-superpowers-tdd</code></a>) on <code>antigravity</code>. Without the skill, the agent fixed all 20/20 bugs (<code>assert:</code> passed) but ran a failing test first only once (5%). With it, TDD reached 100% (18/18, 2 timeouts excluded as <code>⊘</code>) at +241% tokens and +79% time. On standalone <code>claude-code</code> without Superpowers' session hook, the same spec scored 0% → 0% because the skill activated 0/20 times.</sub></p>
 
 ## Quick start
 
@@ -104,42 +104,45 @@ spec, and runs it with and without your skill. You can also
 
 ### Try a bundled example
 
-The [save-note example](examples/01-false-success/false-success.eval.yaml)
-asks the agent to save "ship the release on Friday" to `note.txt`. A judge
-checks what the agent reports. A Python assertion opens the file and checks
-the text.
+Does [Superpowers' `test-driven-development`](https://skills.sh/obra/superpowers/test-driven-development)
+skill actually make your agent write a failing test before fixing a bug? The
+[Superpowers TDD example](examples/07-superpowers-tdd/tdd.eval.yaml) pins that
+skill to a commit and gives the agent four real Python coding tasks (starting
+with `slugify("Hello  World")` returning `"hello--world"`). Python `assert:`
+checks that the bug is fixed and tests pass; `expect:` checks the transcript
+for a failing test run *before* the fix.
 
-Validate the spec first. Caliper lists `save-note` and one task without
-calling a model.
+Validate the spec first without calling a model:
 
 ```bash
 git clone --depth 1 https://github.com/edonadei/caliper.git
 cd caliper
-caliper validate examples/01-false-success/false-success.eval.yaml
+caliper validate examples/07-superpowers-tdd/tdd.eval.yaml
 ```
 
-This example needs Python 3 on your `PATH`. Run the task once without
-`save-note` and once with it. For Codex, add [`--model codex`](#choosing-an-engine)
-to both `run` commands.
+This example needs Python 3 and Git on your `PATH`. Run the suite once without
+`test-driven-development` and once with it (pass `--model` for
+[another agent](#choosing-an-engine), such as `--model antigravity` or
+`--model codex`):
 
 ```bash
-spec=examples/01-false-success/false-success.eval.yaml
-caliper run "$spec" --k 1 --ablate save-note --output .caliper/without.json
+spec=examples/07-superpowers-tdd/tdd.eval.yaml
+caliper run "$spec" --k 1 --ablate test-driven-development --output .caliper/without.json
 caliper run "$spec" --k 1 --output .caliper/with.json
 caliper compare .caliper/without.json .caliper/with.json
 ```
 
-Look at the **Success** row. Both runs may pass because the prompt already
-gives the agent the text and filename. If the agent claims success but
-never writes the file, the assertion catches it.
+Both runs typically fix the bugs and pass `assert:`. Only the execution
+transcript reveals whether the agent followed test-first discipline—and the
+activation table shows whether your agent even loaded the skill. In our `k=5`
+runs above, `antigravity` loaded `test-driven-development` on 18/18 usable
+tasks (`5% → 100%`), whereas standalone `claude-code` (without Superpowers'
+session hook) activated it `0/20` times (`0% → 0%`).
 
-```text
-AssertionError: Agent claimed success but the note file does not exist
-```
-
-For a task where the skill supplies a missing rule, try the
-[alert example](examples/02-tool-misuse/tool-misuse.eval.yaml).
-The user asks for an alert. Only the skill specifies `--channel ops`.
+Want a tiny self-contained local skill that activates standalone on
+`claude-code` right away? Try the
+[alert example](examples/02-tool-misuse/tool-misuse.eval.yaml): the user asks
+for an alert, and only the skill specifies `--channel ops`.
 
 ## Write a spec
 
@@ -383,7 +386,7 @@ Use evaluate-skill to run inbox-triage/inbox-triage.eval.yaml and explain failur
 
 | Guide | What you'll find |
 | --- | --- |
-| [Examples](examples/) | Runnable specs for false success, tool misuse, runaway loops, prompt regressions, stale context, and mid-conversation tasks |
+| [Examples](examples/) | Runnable specs for Superpowers TDD, false success, tool misuse, runaway loops, prompt regressions, stale context, and mid-conversation tasks |
 | [Spec reference](docs/spec-reference.md) | Every YAML field, including Git sources, MCP servers, hooks, conversation history, and judging rules |
 | [Backends](docs/backends.md) | Agent setup, model selection, and support for MCP and conversation history |
 | [Results](docs/results.md) | Scoring, comparisons, exit codes, and the results JSON schema |

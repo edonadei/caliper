@@ -1,9 +1,10 @@
 # Examples
 
-Six small evals, one per common way agents fail. Each folder holds a spec
-(`*.eval.yaml`) and a tiny `SKILL.md` it tests, and each one passes as-is. Run
-one first to confirm your setup works, then copy it next to your own skill and
-edit the marked lines.
+Seven small evals, one per common way agents fail. Folders `01` through `06`
+hold a spec (`*.eval.yaml`) and a tiny local `SKILL.md` it tests; `07` pins a
+widely installed public skill (`obra/superpowers` `test-driven-development`)
+from GitHub. Run one first to confirm your setup works, then copy it next to
+your own skill and edit the marked lines.
 
 | Example | The failure it catches | Reach for it when your skill… |
 | --- | --- | --- |
@@ -13,6 +14,7 @@ edit the marked lines.
 | [`04-prompt-regression`](04-prompt-regression/prompt-regression.eval.yaml) | A prompt edit breaks cases that used to pass | is being actively edited |
 | [`05-context-boundary`](05-context-boundary/context-boundary.eval.yaml) | An old note is treated as the current source of truth | loads memory, transcripts, ADRs, or team notes |
 | [`06-mid-conversation`](06-mid-conversation/mid-conversation.eval.yaml) | The agent drops a discipline it agreed to a few turns earlier | is entered by a slash command, or only matters once a plan is agreed |
+| [`07-superpowers-tdd`](07-superpowers-tdd/tdd.eval.yaml) | The agent fixes the bug and leaves passing tests, but never ran a failing test first | enforces a workflow order (`obra/superpowers` `test-driven-development`) |
 
 ## Run one
 
@@ -42,10 +44,10 @@ caliper run runaway-loops.eval.yaml --k 3 --timeout 90
   task has both, both must pass.
 - **`--k`** runs each task that many times. The score is the fraction of runs
   that passed, so one lucky run can't hide a flaky skill.
-- **A neighbour from GitHub.** `02` and `05` also declare a real skill from a
-  public repo (`repo:`/`ref:`/`path:`). Caliper clones it into its cache on the
-  first run, so those two need `git` and network once. Swap it for a skill that
-  could compete with yours, or delete the entry.
+- **A skill or neighbour from GitHub.** `02`, `05`, and `07` declare a real
+  skill from a public repo (`repo:`/`ref:`/`path:`). Caliper clones it into its
+  cache on the first run, so those need `git` and network once. Swap it for a
+  skill that could compete with yours, or delete the entry.
 
 ## What each example teaches
 
@@ -82,6 +84,16 @@ go ahead." The `assert:` checks the bug is fixed and a new test exists, and
 `slugify.py` the planted `cat` shows, because the agent trusts the history over
 the disk. With `--ablate repro-first` the turn stays as typed, and the agent
 fixes the code without a test first. Not on hermes.
+
+**Superpowers TDD: check workflow order and cross-agent activation.** Pins
+`obra/superpowers` `test-driven-development` at a 40-character commit SHA and
+tests four coding tasks plus a silence probe. Both arms typically pass `assert:`
+(fixing the bugs and leaving passing tests on disk), so only the execution
+transcript reveals whether the agent wrote and ran a failing test *before*
+editing code. It also shows why activation is scored per backend: `antigravity`
+activates the standalone skill and jumps from 5% to 100% (`k=5`), while
+standalone `claude-code` without Superpowers' session hook activates it 0/20
+times.
 
 ## Adapt one to your skill
 
