@@ -331,6 +331,15 @@ pub fn diff_runs(a: &RunResults, b: &RunResults) -> Result<RunComparison, Incomp
         });
     }
 
+    let mut unknown_model_sides = Vec::new();
+    if a_run.model.as_deref().is_none_or(str::is_empty) {
+        unknown_model_sides.push("A");
+    }
+    if b_run.model.as_deref().is_none_or(str::is_empty) {
+        unknown_model_sides.push("B");
+    }
+    let unknown_model = !unknown_model_sides.is_empty();
+
     let judged = a_usage.judged_attempts > 0 && b_usage.judged_attempts > 0;
     let judge_warn: Option<String> = if judged
         && a_run.judge_backend.is_some()
@@ -394,6 +403,17 @@ pub fn diff_runs(a: &RunResults, b: &RunResults) -> Result<RunComparison, Incomp
     if let Some(ref warn) = judge_warn {
         warnings.push(warn.clone());
     }
+    if unknown_model {
+        let reason = if a_run.backend == b_run.backend {
+            "the two runs may have used different models"
+        } else {
+            "unknown which model produced the scores"
+        };
+        warnings.push(format!(
+            "{} did not record a model — {reason}",
+            unknown_model_sides.join(" and ")
+        ));
+    }
 
     Ok(RunComparison {
         a: a_run.clone(),
@@ -412,6 +432,7 @@ pub fn diff_runs(a: &RunResults, b: &RunResults) -> Result<RunComparison, Incomp
         user_customizations_mismatch: custom_warn.is_some(),
         cross_backend_user_customizations: cross_warn.is_some(),
         judge_mismatch: judge_warn.is_some(),
+        unknown_model,
         skill_drift,
         warnings,
         a_usage,

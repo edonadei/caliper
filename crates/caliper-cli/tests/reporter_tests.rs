@@ -1279,3 +1279,60 @@ fn comparison_unmatched_unmeasured_probes_and_shortened_warnings() {
     assert!(out.contains("MCP servers differ"));
     assert!(out.contains("setups differ"));
 }
+
+#[test]
+fn comparison_unknown_model_flags_header_and_warning() {
+    let mk = |backend: &str, model: Option<&str>| {
+        let mut r = make_results(vec![make_task("t1", true, "ok")], 1);
+        r.run.backend = backend.to_string();
+        r.run.model = model.map(str::to_string);
+        r
+    };
+
+    // Both unknown -> header shows "unknown model" on both sides (never "same") and warns.
+    let comp_both = diff_runs(&mk("antigravity", None), &mk("antigravity", None)).unwrap();
+    assert!(comp_both.unknown_model);
+    let out_both = format_comparison(&comp_both, false, false);
+    let eng_both = header_row(&out_both, "engine");
+    assert_eq!(eng_both.matches("unknown model").count(), 2, "{eng_both}");
+    assert!(!eng_both.contains("same"), "{eng_both}");
+    assert!(out_both.contains("A and B did not record a model"));
+    assert!(out_both.contains("the two runs may have used different models"));
+    let json_both: serde_json::Value =
+        serde_json::from_str(&comparison_to_json(&comp_both)).unwrap();
+    assert_eq!(json_both["unknown_model"], true);
+
+    // One unknown -> shows unknown model beside concrete model and warns.
+    let comp_one = diff_runs(
+        &mk("antigravity", None),
+        &mk("antigravity", Some("gemini-4-neon-high")),
+    )
+    .unwrap();
+    let out_one = format_comparison(&comp_one, false, false);
+    let eng_one = header_row(&out_one, "engine");
+    assert!(eng_one.contains("antigravity · unknown model"), "{eng_one}");
+    assert!(
+        eng_one.contains("antigravity · gemini-4-neon-high"),
+        "{eng_one}"
+    );
+    assert!(out_one.contains("A did not record a model"));
+
+    // Both known -> collapses to "same", no unknown-model warning.
+    let comp_known = diff_runs(
+        &mk("antigravity", Some("gemini-4-neon-high")),
+        &mk("antigravity", Some("gemini-4-neon-high")),
+    )
+    .unwrap();
+    assert!(!comp_known.unknown_model);
+    let out_known = format_comparison(&comp_known, false, false);
+    let eng_known = header_row(&out_known, "engine");
+    assert!(
+        eng_known.contains("antigravity · gemini-4-neon-high"),
+        "{eng_known}"
+    );
+    assert!(eng_known.contains("same"), "{eng_known}");
+    assert!(!out_known.contains("did not record a model"));
+    let json_known: serde_json::Value =
+        serde_json::from_str(&comparison_to_json(&comp_known)).unwrap();
+    assert_eq!(json_known["unknown_model"], false);
+}
