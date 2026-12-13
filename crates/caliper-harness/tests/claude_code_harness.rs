@@ -833,3 +833,123 @@ elif mode == "judge_ok":
     assert!(jargv.contains(&"--settings"));
     assert_eq!(jargv[jargv.len() - 2..], ["--", "--help"]);
 }
+
+#[test]
+fn claude_attempt_extracts_resolved_model_ignoring_subagents_and_synthetic_errors() {
+    let _lock = global_lock();
+    let script = r#"
+import json, sys
+if sys.argv[1:] == ["--version"]:
+    print("2.1.325 (Claude Code)")
+    sys.exit(0)
+mode = MODE_FILE.read_text().strip()
+if mode == "subagent":
+    events = [
+        {"type": "system", "subtype": "init", "model": "claude-opus-5-5"},
+        {"type": "assistant", "parent_tool_use_id": None, "message": {
+            "model": "claude-opus-5-5",
+            "content": [{"type": "tool_use", "id": "tu1", "name": "Task", "input": {}}],
+        }},
+        {"type": "assistant", "parent_tool_use_id": "tu1", "message": {
+            "model": "claude-haiku-5-5",
+            "content": [{"type": "text", "text": "subagent work"}],
+        }},
+        {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "tu1", "content": "done"}]}},
+        {"type": "assistant", "parent_tool_use_id": None, "message": {
+            "model": "claude-opus-5-5",
+            "content": [{"type": "text", "text": "all done"}],
+        }},
+        {"type": "result", "is_error": False, "result": "all done", "modelUsage": {
+            "claude-haiku-5-5": {"inputTokens": 50},
+            "claude-opus-5-5": {"inputTokens": 200},
+        }},
+    ]
+    for ev in events:
+        print(json.dumps(ev), flush=True)
+elif mode == "alias":
+    events = [
+        {"type": "system", "subtype": "init", "model": "sonnet"},
+        {"type": "result", "is_error": False, "result": "ok", "modelUsage": {
+            "claude-sonnet-5-5": {"inputTokens": 10},
+        }},
+    ]
+    for ev in events:
+        print(json.dumps(ev), flush=True)
+elif mode == "init_only":
+    events = [
+        {"type": "system", "subtype": "init", "model": "claude-opus-5-5"},
+        {"type": "assistant", "message": {"content": [{"type": "text", "text": "ok"}]}},
+        {"type": "result", "is_error": False, "result": "ok"},
+    ]
+    for ev in events:
+        print(json.dumps(ev), flush=True)
+elif mode == "synthetic_err":
+    events = [
+        {"type": "system", "subtype": "init", "model": "bogus-model"},
+        {"type": "assistant", "parent_tool_use_id": None, "message": {
+            "model": "<synthetic>",
+            "content": [{"type": "text", "text": "API error"}],
+        }},
+        {"type": "result", "is_error": True, "result": "API error", "modelUsage": {}},
+    ]
+    for ev in events:
+        print(json.dumps(ev), flush=True)
+    sys.exit(1)
+elif mode == "multi_usage_no_assistant":
+    events = [
+        {"type": "system", "subtype": "init", "model": "claude-opus-5-5"},
+        {"type": "result", "is_error": False, "result": "ok", "modelUsage": {
+            "claude-haiku-5-5": {"inputTokens": 10},
+            "claude-opus-5-5": {"inputTokens": 100},
+        }},
+    ]
+    for ev in events:
+        print(json.dumps(ev), flush=True)
+"#;
+    let env = FakeClaudeEnv::new(script, None);
+
+    // 1. Default run without --model picks top-level assistant model, not subagent haiku.
+    env.set_mode("subagent");
+    let res = get_harness("claude-code", None, None)
+        .unwrap()
+        .run(&env.ctx())
+        .unwrap();
+    assert_eq!(res.resolved_model.as_deref(), Some("claude-opus-5-5"));
+
+    // 2. Single-key modelUsage overrides an unexpanded alias in init.
+    env.set_mode("alias");
+    let mut ctx_alias = env.ctx();
+    ctx_alias.model = Some("sonnet".to_string());
+    let res_alias = get_harness("claude-code", Some("sonnet"), None)
+        .unwrap()
+        .run(&ctx_alias)
+        .unwrap();
+    assert_eq!(
+        res_alias.resolved_model.as_deref(),
+        Some("claude-sonnet-5-5")
+    );
+
+    // 3. init.model acts as fallback when assistant and modelUsage omit model.
+    env.set_mode("init_only");
+    let res_init = get_harness("claude-code", None, None)
+        .unwrap()
+        .run(&env.ctx())
+        .unwrap();
+    assert_eq!(res_init.resolved_model.as_deref(), Some("claude-opus-5-5"));
+
+    // 4. Multi-key modelUsage with no assistant model prefers init.model over alphabetical haiku.
+    env.set_mode("multi_usage_no_assistant");
+    let res_multi = get_harness("claude-code", None, None)
+        .unwrap()
+        .run(&env.ctx())
+        .unwrap();
+    assert_eq!(res_multi.resolved_model.as_deref(), Some("claude-opus-5-5"));
+
+    // 5. Error result with `<synthetic>` assistant model and echoed init.model records None.
+    env.set_mode("synthetic_err");
+    let res_err = get_harness("claude-code", None, None)
+        .unwrap()
+        .run(&env.ctx())
+        .unwrap();
+    assert_eq!(res_err.resolved_model, None);
+}
