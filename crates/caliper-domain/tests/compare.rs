@@ -55,7 +55,7 @@ fn meta(spec: &str, k: usize) -> RunMeta {
         timestamp: Utc.with_ymd_and_hms(2026, 7, 1, 12, 0, 0).unwrap(),
         k,
         backend: "claude-code".to_string(),
-        model: None,
+        model: Some("claude-opus-5-5".to_string()),
         effort: None,
         effort_source: None,
         era: Some(ERA_INSTALL_AND_DISCOVER.to_string()),
@@ -661,4 +661,63 @@ fn skill_drift_records_path_and_git_but_warns_only_on_git() {
     la.skill_snapshots = vec![empty_snap.clone()];
     lb.skill_snapshots = vec![empty_snap];
     assert!(diff_runs(&la, &lb).unwrap().skill_drift.is_empty());
+}
+
+#[test]
+fn unknown_model_warnings_for_same_and_cross_backend_runs() {
+    let mk = |backend: &str, model: Option<&str>| {
+        let mut r = run(vec![task("alpha", &[P], "task-001")], "demo", 1);
+        r.run.backend = backend.to_string();
+        r.run.model = model.map(str::to_string);
+        r
+    };
+
+    // Both sides unknown on same backend
+    let both = diff_runs(&mk("antigravity", None), &mk("antigravity", None)).unwrap();
+    assert!(both.unknown_model);
+    assert_eq!(
+        both.warnings,
+        vec!["A and B did not record a model — the two runs may have used different models"]
+    );
+
+    // Only A unknown on same backend
+    let only_a = diff_runs(
+        &mk("antigravity", None),
+        &mk("antigravity", Some("gemini-4-neon-high")),
+    )
+    .unwrap();
+    assert!(only_a.unknown_model);
+    assert_eq!(
+        only_a.warnings,
+        vec!["A did not record a model — the two runs may have used different models"]
+    );
+
+    // Only B empty string treated as unknown
+    let only_b = diff_runs(
+        &mk("antigravity", Some("gemini-4-neon-high")),
+        &mk("antigravity", Some("")),
+    )
+    .unwrap();
+    assert!(only_b.unknown_model);
+    assert_eq!(
+        only_b.warnings,
+        vec!["B did not record a model — the two runs may have used different models"]
+    );
+
+    // Cross-backend with one unknown model
+    let cross = diff_runs(&mk("antigravity", None), &mk("codex", Some("gpt-6.1-sol"))).unwrap();
+    assert!(cross.unknown_model);
+    assert_eq!(
+        cross.warnings,
+        vec!["A did not record a model — unknown which model produced the scores"]
+    );
+
+    // Both sides record concrete models -> no unknown-model flag or warning
+    let known = diff_runs(
+        &mk("antigravity", Some("gemini-4-neon-high")),
+        &mk("antigravity", Some("gemini-4-neon-high")),
+    )
+    .unwrap();
+    assert!(!known.unknown_model);
+    assert!(known.warnings.is_empty());
 }

@@ -936,6 +936,7 @@ fn results_doc_matches_outcomes_exit_codes_and_all_serialized_schema_fields() {
         user_customizations_mismatch: false,
         cross_backend_user_customizations: false,
         judge_mismatch: false,
+        unknown_model: false,
         skill_drift: vec![SkillDriftRecord {
             name: "alpha".to_string(),
             source_kind: "path".to_string(),
@@ -1061,6 +1062,7 @@ fn results_doc_matches_outcomes_exit_codes_and_all_serialized_schema_fields() {
         "user_customizations_mismatch",
         "cross_backend_user_customizations",
         "judge_mismatch",
+        "unknown_model",
         "a_matched_activation_avg",
         "b_matched_activation_avg",
         "aggregate_activation_delta",
