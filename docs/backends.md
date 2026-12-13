@@ -118,8 +118,8 @@ Each saved run's `RunMeta` records the engine that was actually used: the skill
 `backend`/`model`, and the `judge_backend`/`judge_model` that graded it. Results
 stay traceable even though the spec doesn't pin an engine.
 
-- The skill `model` is the concrete model the agent reported running, wherever
-  the backend reports it (`codex`, `pi`, `opencode`, `hermes`, and `antigravity` do), not the one you asked for. A
+- The skill `model` is the concrete model the agent reported running (all six
+  backends report it), not the one you asked for. A
   default-model run records the resolved model instead of a bare "default".
 - If the backend reports a different model than `--model` named, the run records
   what actually ran and prints a warning. If attempts report different models,
@@ -172,7 +172,9 @@ discoverable even in an isolated run. Caliper reads which ones the CLI exposed
 from its `init` event, and reports any the agent reaches for as
 **built-in skills**: shown in the report and in `builtin_activated`, never scored
 against `activates:`. The other backends don't list their built-in skills yet,
-so they record `builtin_activated: null`.
+so they record `builtin_activated: null`. Attempts also record the resolved
+model from Claude Code's `stream-json` events (preferring top-level assistant
+messages over subagent usage and ignoring synthetic error replies).
 
 ## Codex
 
