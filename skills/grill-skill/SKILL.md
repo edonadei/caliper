@@ -17,10 +17,20 @@ An eval answers four questions, and the interview covers each:
 
 ## Entry point
 
-`/grill-skill [path]`: optional path to a `SKILL.md`.
+`/grill-skill [path] [--quick]`: optional path to a `SKILL.md`, and optional `--quick` mode.
 
 - **Path given**: use it.
 - **No path**: look for `SKILL.md` in the cwd; if found, confirm before proceeding, else ask where it is.
+- **`--quick` (strictly opt-in)**: runs only when the user passes `--quick` or explicitly asks to skip the interview. Never skip the interview on a plain `/grill-skill` invocation.
+
+### Quick mode (`--quick`)
+
+When the user explicitly opts into `--quick` (or asks to skip the interview):
+
+1. Read the `SKILL.md` (and sibling files if present) and draft 5 starter tasks directly to `<dir-name>.eval.yaml` beside `SKILL.md`: 4 execution tasks covering happy path, edge case, adversarial, and one rule-specific check (each with `activates: [<skill-name>]`, `assert:` where checkable, and `expect:`), plus 1 unrelated silence probe (`activates: []`). Never name the skill in a prompt and never pin an engine in the spec.
+2. Run `caliper validate <spec>`, then a `k=1` sanity check (`caliper run <spec> --k 1 --no-user-customizations`) to catch broken `setup:` hooks or syntax errors before spending full runs.
+3. Run the isolated control (`caliper run <spec> --k 3 --ablate <skill-name> --no-user-customizations`) and full run (`caliper run <spec> --k 3 --no-user-customizations`), then `caliper compare <control-json> <spec-name>`.
+4. Present the `compare` delta, activation recall, and any task that already passed 3/3 without the skill. Note the saved spec path and cached control path, then ask whether the user wants to sharpen the spec via the full interview or edit `SKILL.md` and re-run (continuing into Phase 5).
 
 ## Phase 1 — Understand
 
