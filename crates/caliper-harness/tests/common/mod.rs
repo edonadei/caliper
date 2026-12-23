@@ -214,6 +214,93 @@ pub fn skill_ref(name: &str, md: PathBuf) -> SkillRef {
     SkillRef::from_path(name, md)
 }
 
+/// One request a [`FakeHttpMcp`] received.
+#[derive(Debug, Clone)]
+pub struct HttpCall {
+    pub method: String,
+    pub headers: Vec<(String, String)>,
+    pub body: String,
+}
+
+impl HttpCall {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+/// A local HTTP server that answers every request with `reply`: status, headers, body.
+pub struct FakeHttpMcp {
+    pub url: String,
+    server: Arc<tiny_http::Server>,
+    calls: Arc<Mutex<Vec<HttpCall>>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+pub type HttpReply = (u16, Vec<(&'static str, String)>, String);
+
+impl FakeHttpMcp {
+    pub fn new(reply: impl Fn(&HttpCall) -> HttpReply + Send + 'static) -> Self {
+        let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").unwrap());
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let (srv, log) = (server.clone(), calls.clone());
+        let thread = std::thread::spawn(move || {
+            for mut req in srv.incoming_requests() {
+                let mut body = String::new();
+                req.as_reader().read_to_string(&mut body).unwrap();
+                let call = HttpCall {
+                    method: req.method().to_string(),
+                    headers: req
+                        .headers()
+                        .iter()
+                        .map(|h| (h.field.to_string(), h.value.to_string()))
+                        .collect(),
+                    body,
+                };
+                let (status, headers, text) = reply(&call);
+                log.lock().unwrap().push(call);
+                let mut resp = tiny_http::Response::from_string(text).with_status_code(status);
+                for (k, v) in headers {
+                    resp.add_header(tiny_http::Header::from_bytes(k, v).unwrap());
+                }
+                let _ = req.respond(resp);
+            }
+        });
+        Self {
+            url: format!("http://{}/mcp", server.server_addr()),
+            server,
+            calls,
+            thread: Some(thread),
+        }
+    }
+
+    /// A healthy server that answers `initialize` in plain JSON.
+    pub fn healthy() -> Self {
+        Self::new(|_| (200, json_type(), HTTP_INIT.to_string()))
+    }
+
+    pub fn calls(&self) -> Vec<HttpCall> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+impl Drop for FakeHttpMcp {
+    fn drop(&mut self) {
+        self.server.unblock();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+pub const HTTP_INIT: &str = r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","capabilities":{},"serverInfo":{"name":"t","version":"1"}}}"#;
+
+pub fn json_type() -> Vec<(&'static str, String)> {
+    vec![("Content-Type", "application/json".to_string())]
+}
+
 pub fn mcp_stdio(cmd: &str, args: Vec<&str>) -> McpServer {
     let mut s = McpServer::stdio(cmd);
     s.args = args.into_iter().map(str::to_string).collect();

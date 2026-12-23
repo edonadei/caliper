@@ -24,7 +24,7 @@ use crate::base::{
     CommandSpec, HarnessBackend, HarnessError, PromptCall, StderrMode, DEFAULT_ENV_PASSTHROUGH,
 };
 use crate::history::{ClaudeSessionFormat, PlantedSession, SessionFormat};
-use crate::mcp::{merge_user_servers, resolve_servers};
+use crate::mcp::{merge_user_servers, resolve_servers, SseMcp};
 use crate::path_util::{home_dir, truncate_chars};
 
 const REFRESH_MS: f64 = 5.0 * 60.0 * 1000.0;
@@ -473,6 +473,14 @@ impl CliHarnessHooks for ClaudeCodeHooks {
     }
 
     fn speaks_modern_mcp(&self) -> bool {
+        true
+    }
+
+    fn sse_mcp(&self) -> SseMcp {
+        SseMcp::ByType
+    }
+
+    fn signs_in_to_mcp(&self, _ctx: &RunContext) -> bool {
         true
     }
 

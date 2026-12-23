@@ -262,6 +262,22 @@ mcp:
   exiting, or unresponsive server stops the run with a configuration error
   rather than producing a task score. Servers removed by `--ablate` aren't
   checked.
+- **Remote servers are checked with an `initialize` request.** The run stops with
+  a configuration error when a remote server is unreachable or keeps answering
+  5xx after three retries, refuses the connection with a 401 or 403, or doesn't
+  answer like an MCP server.
+  - **Sign-in.** A 401 or 403 passes when the agent may use a login you already
+    have: on `claude-code`, and on `pi` with your customizations loaded. It still
+    stops the run if the spec sets an `Authorization` header, or sets other
+    headers and the server doesn't ask for a bearer token.
+  - **HTTP+SSE.** `claude-code` opens a `type: sse` server directly, so one that
+    speaks only Streamable HTTP needs `type: http`. A server that speaks only the
+    older HTTP+SSE transport stops the run on `codex`, `pi` and `antigravity`,
+    which can't connect to it.
+  - **Not judged.** A redirect, a 429 or a certificate Caliper can't verify
+    passes, because the agent may still connect. An expired certificate stops the
+    run. With `HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY` set in your shell, only
+    servers on localhost are checked.
 - **Backend support varies.** See
   [MCP support by backend](backends.md#mcp-support-by-backend).
 

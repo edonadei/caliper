@@ -14,7 +14,7 @@ use tempfile::TempDir;
 
 use common::{
     echo_server_fixture, global_lock, mcp_stdio, python_bin, run_context, simple_spec, simple_task,
-    write_python_cli, write_skill, EnvGuard,
+    write_python_cli, write_skill, EnvGuard, FakeHttpMcp,
 };
 
 fn fixture_path(rel: &str) -> PathBuf {
@@ -837,12 +837,14 @@ fn pi_native_mcp_staging_escaping_codemode_attribution_and_ablation() {
         .env
         .insert("SECRET".to_string(), "${PI_TEST_MCP_BANG}".to_string());
 
-    let mut remote_srv = McpServer::remote("http", "https://x.example/mcp");
+    let http = FakeHttpMcp::healthy();
+    let sse = FakeHttpMcp::healthy();
+    let mut remote_srv = McpServer::remote("http", &http.url);
     remote_srv.headers.insert(
         "Authorization".to_string(),
         "Bearer ${PI_TEST_MCP_TOKEN}".to_string(),
     );
-    let sse_srv = McpServer::remote("sse", "https://y.example/mcp");
+    let sse_srv = McpServer::remote("sse", &sse.url);
 
     let mut servers = IndexMap::new();
     servers.insert("my-echo".to_string(), echo_srv);
@@ -866,11 +868,11 @@ fn pi_native_mcp_staging_escaping_codemode_attribution_and_ablation() {
                     "env": {"SECRET": "$!literal"}
                 },
                 "remote": {
-                    "url": "https://x.example/mcp",
+                    "url": http.url,
                     "headers": {"Authorization": "Bearer s3cr$$t"}
                 },
                 "legacy": {
-                    "url": "https://y.example/mcp"
+                    "url": sse.url
                 }
             }
         })

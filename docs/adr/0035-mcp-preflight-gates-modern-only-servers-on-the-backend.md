@@ -54,3 +54,35 @@ revision does not allow: a `resultType` other than `complete`, a `ttlMs` that
 is not a whole number from 0 to 2^53 − 1, or a `cacheScope` other than `public`
 or `private`. Each of these made Claude Code drop the tools. So did `error:
 null` beside the result, which preflight still rejects.
+
+## Amendment: a remote server is checked with `initialize`
+
+Preflight skipped `http` and `sse` servers, so a dead URL or a wrong token cost
+the agent its tools and scored as a task failure. It now sends each remote
+server an `initialize`, closes any session it opened, and stops the run only on a
+failure the agent would hit too. When the answer proves nothing, the server passes, because stopping a run
+that would have worked is worse than the old behaviour.
+
+- **Down.** An unreachable server, a timeout or a 5xx is retried three times, as
+  Claude Code does, before the run stops.
+- **401 or 403.** Stops the run, unless the backend declares `signs_in_to_mcp`
+  and the user's own login could fix it. An `Authorization` header in the spec
+  rules that out: Claude Code then reports a failed connection and never falls
+  back to OAuth. Other headers, such as an API key, rule it out unless the server
+  asks for a bearer token.
+- **2026-07-28 only.** Such a server usually rejects `initialize` with -32601 or
+  an error from -32020 to -32022. On a backend with `speaks_modern_mcp` that
+  passes, and any other error is settled by asking `server/discover`.
+- **HTTP+SSE only.** A server that refuses the POST with 400, 404 or 405 gets a
+  `GET`. If that opens a 2024-11-05 `endpoint` stream, the server passes unless
+  the backend declares `SseMcp::Unsupported`. Claude Code opens a `type: sse`
+  server with a `GET` alone, so preflight does too.
+- **Not judged.** Redirects, 429, unexpired certificates that Caliper's bundled
+  roots can't verify, and servers off localhost when the host sets a proxy
+  variable. Attempts don't inherit that variable, but an agent can read a proxy
+  from its own settings.
+
+A firewall that refuses Caliper's client but not the agent's would still stop
+the run. The tool list isn't checked, so a remote server whose 2026-07-28
+`tools/list` is malformed still gets through. Checking it means speaking both
+revisions over HTTP; do that if it ever costs someone a run.

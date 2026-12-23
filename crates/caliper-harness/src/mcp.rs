@@ -1,4 +1,4 @@
-//! Shared MCP path anchoring, secret interpolation, merging, and stdio preflight (docs/adr/0009, 0011, 0035).
+//! Shared MCP path anchoring, secret interpolation, merging, and preflight (docs/adr/0009, 0011, 0035).
 
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, BufReader, Write};
@@ -15,10 +15,11 @@ use serde_json::{json, Map, Value};
 use thiserror::Error;
 
 use crate::base::HarnessError;
+use crate::mcp_remote;
 use crate::path_util::resolve_path;
 
 const KNOWN_VERSIONS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
-const MODERN_VERSION: &str = "2026-07-28";
+pub(crate) const MODERN_VERSION: &str = "2026-07-28";
 const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0; // 2^53 - 1
 
 fn env_var_re() -> &'static Regex {
@@ -26,7 +27,7 @@ fn env_var_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}").expect("valid env var regex"))
 }
 
-/// Cooperative cancellation while checking a declared stdio MCP server.
+/// Cooperative cancellation while checking a declared MCP server.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[error("MCP preflight interrupted")]
 pub struct McpPreflightInterrupted;
@@ -225,7 +226,17 @@ pub fn merge_user_servers(
     merged
 }
 
-/// Options controlling stdio MCP server preflight.
+/// How a backend's agent reaches a server on the older HTTP+SSE transport.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SseMcp {
+    Unsupported,
+    /// Tries Streamable HTTP first, whatever the spec's `type`.
+    Fallback,
+    /// Goes straight to SSE for `type: sse`, and falls back to it for `type: http`.
+    ByType,
+}
+
+/// Options controlling MCP server preflight.
 #[derive(Debug, Clone, Copy)]
 pub struct PreflightOptions<'a> {
     pub extra_path: &'a [String],
@@ -233,6 +244,9 @@ pub struct PreflightOptions<'a> {
     pub cwd: Option<&'a Path>,
     pub timeout: f64,
     pub speaks_modern: bool,
+    pub sse: SseMcp,
+    /// The agent can sign in to a remote server itself, so a 401 or 403 may not be a failure.
+    pub signs_in: bool,
 }
 
 impl Default for PreflightOptions<'_> {
@@ -243,12 +257,14 @@ impl Default for PreflightOptions<'_> {
             cwd: None,
             timeout: 15.0,
             speaks_modern: false,
+            sse: SseMcp::Fallback,
+            signs_in: false,
         }
     }
 }
 
-/// Verify each local stdio MCP server speaks MCP before the agent starts (docs/adr/0035).
-pub fn preflight_stdio_servers(
+/// Verify each declared MCP server answers before the agent starts (docs/adr/0035).
+pub fn preflight_servers(
     declared: &IndexMap<String, McpServer>,
     options: PreflightOptions<'_>,
 ) -> Result<(), HarnessError> {
@@ -257,10 +273,9 @@ pub fn preflight_stdio_servers(
     let resolved = resolve_servers(Some(declared))?;
 
     for (name, server) in &resolved {
-        if cancel::requested() {
-            return Err(HarnessError::PreflightInterrupted(McpPreflightInterrupted));
-        }
+        stop_if_cancelled()?;
         if server.is_remote {
+            mcp_remote::check(server, name, &options, deadline)?;
             continue;
         }
 
@@ -318,11 +333,22 @@ pub fn preflight_stdio_servers(
     Ok(())
 }
 
+pub(crate) fn stop_if_cancelled() -> Result<(), HarnessError> {
+    if cancel::requested() {
+        return Err(HarnessError::PreflightInterrupted(McpPreflightInterrupted));
+    }
+    Ok(())
+}
+
+pub(crate) fn server_error(name: &str, detail: &str) -> HarnessError {
+    HarnessError::Configuration(format!("MCP server '{name}' {detail}"))
+}
+
 fn client_info() -> Value {
     json!({"name": "caliper-preflight", "version": "1"})
 }
 
-fn init_params() -> Value {
+pub(crate) fn init_params() -> Value {
     json!({
         "protocolVersion": "2025-03-26",
         "capabilities": {},
@@ -330,7 +356,7 @@ fn init_params() -> Value {
     })
 }
 
-fn modern_meta() -> Value {
+pub(crate) fn modern_meta() -> Value {
     json!({
         "io.modelcontextprotocol/protocolVersion": MODERN_VERSION,
         "io.modelcontextprotocol/clientInfo": client_info(),
@@ -484,7 +510,7 @@ impl Session {
     }
 
     fn fail(&self, detail: &str) -> HarnessError {
-        HarnessError::Configuration(format!("MCP server '{}' {detail}", self.name))
+        server_error(&self.name, detail)
     }
 
     fn unsupported(&self, supported: Option<&Value>) -> HarnessError {

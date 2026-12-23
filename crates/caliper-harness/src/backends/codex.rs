@@ -25,6 +25,7 @@ use crate::base::{
 };
 use crate::cli_config::{CliConfig, Codec};
 use crate::history::{CodexRolloutFormat, PlantedSession, SessionFormat};
+use crate::mcp::SseMcp;
 use crate::path_util::truncate_chars;
 use crate::user_layer::copy_user_tree;
 
@@ -634,6 +635,10 @@ impl CliHarnessHooks for CodexHooks {
 
     fn supports_mcp(&self) -> bool {
         true
+    }
+
+    fn sse_mcp(&self) -> SseMcp {
+        SseMcp::Unsupported
     }
 
     fn cli_config(&self) -> Option<CliConfig> {
