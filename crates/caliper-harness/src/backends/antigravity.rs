@@ -1,7 +1,8 @@
 //! Antigravity CLI (`agy`) harness backend (docs/adr/0013, 0036, 0038, 0043, 0050).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::fs;
+use std::path::{Component, Path, PathBuf};
 
 use caliper_core::{
     finite_number, mcp_tool_name, merge_intervals, valid_seconds, valid_seconds_json,
@@ -11,9 +12,9 @@ use indexmap::IndexMap;
 use serde_json::{json, Map, Value};
 
 use crate::base::{
-    default_model_flags, isolated_env, resolve_cli, sum_usage, timed_stream_events, AgentReport,
-    CliHarness, CliHarnessHooks, CommandSpec, HarnessBackend, HarnessError, PromptCall,
-    DEFAULT_ENV_PASSTHROUGH,
+    default_model_flags, isolated_env, resolve_cli, stream_events, sum_usage, timed_stream_events,
+    AgentReport, CliHarness, CliHarnessHooks, CommandSpec, HarnessBackend, HarnessError,
+    PromptCall, DEFAULT_ENV_PASSTHROUGH,
 };
 use crate::cli_config::{CliConfig, Codec};
 use crate::history::PlantedSession;
@@ -71,6 +72,49 @@ fn agy_mcp_config() -> CliConfig {
         std::iter::empty::<&str>(),
     )
     .with_servers_key("mcpServers")
+}
+
+fn non_empty_trimmed(val: Option<&Value>) -> Option<&str> {
+    val.and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn is_safe_conversation_id(cid: &str) -> bool {
+    if cid.is_empty() || cid.contains('/') || cid.contains('\\') {
+        return false;
+    }
+    let mut comps = Path::new(cid).components();
+    matches!(
+        (comps.next(), comps.next()),
+        (Some(Component::Normal(_)), None)
+    )
+}
+
+fn transcript_model(config_home: &Path, conversation_id: &str) -> Option<String> {
+    if !is_safe_conversation_id(conversation_id) {
+        return None;
+    }
+    let path = config_home
+        .join("antigravity-cli")
+        .join("brain")
+        .join(conversation_id)
+        .join(".system_generated")
+        .join("logs")
+        .join("transcript.jsonl");
+    let text = fs::read_to_string(path).ok()?;
+    let mut model: Option<String> = None;
+    for ev in stream_events(&text) {
+        let is_model_step = ev.get("type").and_then(Value::as_str) == Some("PLANNER_RESPONSE")
+            || ev.get("source").and_then(Value::as_str) == Some("MODEL");
+        if !is_model_step {
+            continue;
+        }
+        if let Some(m) = non_empty_trimmed(ev.get("model")) {
+            model = Some(m.to_string());
+        }
+    }
+    model
 }
 
 struct ToolMeta {
@@ -171,13 +215,20 @@ impl AntigravityHooks {
         let mut native: Vec<f64> = Vec::new();
         let mut seen_tool = false;
         let mut timed = proc.stdout_lines.is_some();
+        let mut conversation_id: Option<String> = None;
 
         for (ts, ev) in timed_stream_events(proc) {
             let ts_f = ts.and_then(finite_number);
             let kind = ev.get("event").and_then(Value::as_str);
+            if let Some(cid) = non_empty_trimmed(ev.get("conversation_id")) {
+                conversation_id = Some(cid.to_string());
+            }
 
             if kind == Some("result") {
                 if let Some(res) = ev.get("result").and_then(Value::as_object) {
+                    if let Some(cid) = non_empty_trimmed(res.get("conversation_id")) {
+                        conversation_id = Some(cid.to_string());
+                    }
                     timed |= res
                         .get("duration_seconds")
                         .and_then(valid_seconds_json)
@@ -205,6 +256,9 @@ impl AntigravityHooks {
             let Some(step) = ev.get("step_update").and_then(Value::as_object) else {
                 continue;
             };
+            if let Some(cid) = non_empty_trimmed(step.get("conversation_id")) {
+                conversation_id = Some(cid.to_string());
+            }
 
             let idx_val = step.get("step_index");
             let idx_key = idx_val
@@ -341,11 +395,18 @@ impl AntigravityHooks {
             );
         }
 
-        if let Some(c) = ctx {
+        let config_home = if let Some(c) = ctx {
             let home = self.attempt_config_home(c);
             let mut srvs: Vec<String> = agy_mcp_config().servers(&home).into_iter().collect();
             srvs.sort();
             report.mcp_servers = Some(srvs);
+            home
+        } else {
+            self.user_config_home()
+        };
+        if let Some(ref cid) = conversation_id {
+            // agy's stdout stream omits the model; read it from the conversation transcript.
+            report.resolved_model = transcript_model(&config_home, cid);
         }
 
         report

@@ -2039,11 +2039,17 @@ try:
     msg = json.loads(raw).get("message", {}).get("content", "")
 except Exception:
     msg = raw
-if "verdict" in msg and "mode" in msg:
-    verdict = json.dumps({"mode": "verdict", "passed": True, "reasoning": "ok"})
-    print(json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": verdict}}))
-    sys.exit(0)
 home = pathlib.Path(os.environ["HOME"])
+def write_transcript(cid, model):
+    tf = home / ".gemini" / "antigravity-cli" / "brain" / cid / ".system_generated" / "logs" / "transcript.jsonl"
+    tf.parent.mkdir(parents=True, exist_ok=True)
+    tf.write_text(json.dumps({"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "model": model}) + "\n", encoding="utf-8")
+if "verdict" in msg and "mode" in msg:
+    write_transcript("cj", "gemini-4-neon-high")
+    verdict = json.dumps({"mode": "verdict", "passed": True, "reasoning": "ok"})
+    print(json.dumps({"event": "result", "result": {"conversation_id": "cj", "status": "SUCCESS", "response": verdict}}))
+    sys.exit(0)
+write_transcript("c1", "gemini-4-neon-high")
 pathlib.Path("agent_done.txt").write_text("All done.\n")
 skill_md = home / ".gemini" / "antigravity-cli" / "skills" / "my-skill" / "SKILL.md"
 events = [
@@ -2118,6 +2124,8 @@ for ev in events:
         assert_eq!(saved.len(), 1);
         let r = assert_report_json_parity(&saved[0], "antigravity saved run");
         assert_eq!(r["run"]["backend"], "antigravity");
+        assert_eq!(r["run"]["model"], "gemini-4-neon-high");
+        assert_eq!(r["run"]["judge_model"], "gemini-4-neon-high");
         assert_eq!(r["task_results"][0]["attempts"][0]["outcome"], "pass");
         assert_eq!(
             r["task_results"][0]["attempts"][0]["activated"],

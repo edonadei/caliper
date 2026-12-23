@@ -118,14 +118,14 @@ Each saved run's `RunMeta` records the engine that was actually used: the skill
 `backend`/`model`, and the `judge_backend`/`judge_model` that graded it. Results
 stay traceable even though the spec doesn't pin an engine.
 
-- The skill `model` is the concrete model the agent reported running, wherever
-  the backend reports it (`codex`, `pi`, `opencode`, and `hermes` do), not the one you asked for. A
+- The skill `model` is the concrete model the agent reported running (all six
+  backends report it), not the one you asked for. A
   default-model run records the resolved model instead of a bare "default".
 - If the backend reports a different model than `--model` named, the run records
   what actually ran and prints a warning. If attempts report different models,
   the run records the most common one and warns.
 - The `judge_model` likewise comes from the judge's own output when it reports
-  one (the `claude-code`, `codex`, `pi`, and `opencode` judges do), even when you named a model, so
+  one (the `claude-code`, `codex`, `pi`, `opencode`, and `antigravity` judges do), even when you named a model, so
   `--judge-model claude-code:opus` records the id `opus` resolved to.
   Otherwise it's the model you named.
 - `judge_model` stays empty for an `assert:`-only run, where no LLM judge ran.
@@ -172,7 +172,9 @@ discoverable even in an isolated run. Caliper reads which ones the CLI exposed
 from its `init` event, and reports any the agent reaches for as
 **built-in skills**: shown in the report and in `builtin_activated`, never scored
 against `activates:`. The other backends don't list their built-in skills yet,
-so they record `builtin_activated: null`.
+so they record `builtin_activated: null`. Attempts also record the resolved
+model from Claude Code's `stream-json` events (preferring top-level assistant
+messages over subagent usage and ignoring synthetic error replies).
 
 ## Codex
 
@@ -372,6 +374,10 @@ list them.
   setup guidance.
 - Self-update is turned off during attempts and judge calls, so one run can't
   swap the binary under another.
+- Because `agy`'s `stream-json` output omits the model name, Caliper reads the
+  resolved model from the conversation's persisted transcript
+  (`~/.gemini/antigravity-cli/brain/<conversation_id>/.system_generated/logs/transcript.jsonl`)
+  for both attempts and judge calls.
 - Set `AGY_CLI_PATH` to force a specific binary. Otherwise Caliper looks on
   `PATH`, then in `~/.local/bin/agy` (`%LOCALAPPDATA%\agy\bin\agy.exe` on
   Windows), where the installer puts it.

@@ -89,9 +89,9 @@ backend of the model being evaluated), and the actual
 engine that produced a result is recorded per run in `RunMeta` — both the skill
 `backend`/`model`/`effort` **and** the `judge_backend`/`judge_model`/
 `judge_effort` that graded it. The
-skill `model` is the one the backend reported running (`codex`, `pi`, `opencode`, and `hermes` do),
+skill `model` is the one the backend reported running (all six backends do),
 not the one requested, and the `judge_model` is the one the judge reports when it
-reports one (`claude-code`, `codex`, `pi`, and `opencode` do) — a concrete model rather than a bare
+reports one (`claude-code`, `codex`, `pi`, `opencode`, and `antigravity` do) — a concrete model rather than a bare
 "default" — so de-pinning never costs reproducibility. Corollary: a spec cannot express "this is meant for
 `codex`/`pi`"; a non-default backend must be named at every invocation until a
 project-level default lands (the unified-harness-config direction).

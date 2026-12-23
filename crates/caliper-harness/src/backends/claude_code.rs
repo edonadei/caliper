@@ -177,10 +177,32 @@ fn claude_argv(
     argv
 }
 
+fn valid_claude_model(raw: Option<&Value>) -> Option<String> {
+    let model = raw?.as_str()?.trim();
+    if model.is_empty() || model == "<synthetic>" {
+        None
+    } else {
+        Some(model.to_string())
+    }
+}
+
+fn model_usage_models(obj: &Map<String, Value>) -> Vec<String> {
+    let Some(usage) = obj.get("modelUsage").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    usage
+        .keys()
+        .map(|k| k.trim())
+        .filter(|k| !k.is_empty() && *k != "<synthetic>")
+        .map(str::to_string)
+        .collect()
+}
+
 fn read_claude_stream(proc: &ProcessResult) -> AgentReport {
     let mut report = AgentReport::new();
     let mut init: Option<Map<String, Value>> = None;
     let mut first_result: Option<Map<String, Value>> = None;
+    let mut assistant_model: Option<String> = None;
     let mut timer = ToolTimer::new();
 
     for (ts, ev) in timed_stream_events(proc) {
@@ -193,33 +215,36 @@ fn read_claude_stream(proc: &ProcessResult) -> AgentReport {
                 init = Some(ev);
             }
         } else if etype == "assistant" {
-            if let Some(content) = ev
-                .get("message")
-                .and_then(Value::as_object)
-                .and_then(|m| m.get("content"))
-                .and_then(Value::as_array)
-            {
-                for blk in content {
-                    let Some(blk_obj) = blk.as_object() else {
-                        continue;
-                    };
-                    match blk_obj.get("type").and_then(Value::as_str) {
-                        Some("text") => {
-                            if let Some(text) = blk_obj.get("text").and_then(Value::as_str) {
-                                report.say_part(text);
+            if let Some(msg) = ev.get("message").and_then(Value::as_object) {
+                if is_top {
+                    if let Some(m) = valid_claude_model(msg.get("model")) {
+                        assistant_model = Some(m);
+                    }
+                }
+                if let Some(content) = msg.get("content").and_then(Value::as_array) {
+                    for blk in content {
+                        let Some(blk_obj) = blk.as_object() else {
+                            continue;
+                        };
+                        match blk_obj.get("type").and_then(Value::as_str) {
+                            Some("text") => {
+                                if let Some(text) = blk_obj.get("text").and_then(Value::as_str) {
+                                    report.say_part(text);
+                                }
                             }
+                            Some("tool_use") => {
+                                let name = blk_obj
+                                    .get("name")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_string);
+                                let input =
+                                    blk_obj.get("input").and_then(Value::as_object).cloned();
+                                let idx = report.tool(name, input, None, None, None);
+                                let tid = blk_obj.get("id").and_then(Value::as_str).unwrap_or("");
+                                timer.start(tid, ts_f, Some(idx), is_top);
+                            }
+                            _ => {}
                         }
-                        Some("tool_use") => {
-                            let name = blk_obj
-                                .get("name")
-                                .and_then(Value::as_str)
-                                .map(str::to_string);
-                            let input = blk_obj.get("input").and_then(Value::as_object).cloned();
-                            let idx = report.tool(name, input, None, None, None);
-                            let tid = blk_obj.get("id").and_then(Value::as_str).unwrap_or("");
-                            timer.start(tid, ts_f, Some(idx), is_top);
-                        }
-                        _ => {}
                     }
                 }
             }
@@ -317,6 +342,25 @@ fn read_claude_stream(proc: &ProcessResult) -> AgentReport {
             false,
         );
     }
+
+    let result_is_error = first_result
+        .as_ref()
+        .is_some_and(|r| r.get("is_error").is_some_and(is_truthy_json));
+    let usage_models = first_result
+        .as_ref()
+        .map(model_usage_models)
+        .unwrap_or_default();
+    let init_model = if result_is_error {
+        None
+    } else {
+        init.as_ref()
+            .and_then(|ev| valid_claude_model(ev.get("model")))
+    };
+    // Prefer top-level assistant model, then single-key modelUsage, then init.model.
+    report.resolved_model = assistant_model
+        .or_else(|| (usage_models.len() == 1).then(|| usage_models[0].clone()))
+        .or(init_model)
+        .or_else(|| usage_models.into_iter().next());
 
     if let Some(init_ev) = init {
         if let Some(srvs) = init_ev.get("mcp_servers").and_then(Value::as_array) {
@@ -954,11 +998,9 @@ impl CliHarnessHooks for ClaudeCodeHooks {
         if report.answer().is_empty() && proc.returncode == 0 {
             report.final_output = proc.stdout.trim().to_string();
         }
-        if let Some(env) = json_dict(proc.stdout.trim()) {
-            if let Some(usage) = env.get("modelUsage").and_then(Value::as_object) {
-                if let Some(model) = usage.keys().next() {
-                    report.resolved_model = Some(model.clone());
-                }
+        if report.resolved_model.is_none() {
+            if let Some(env) = json_dict(proc.stdout.trim()) {
+                report.resolved_model = model_usage_models(&env).into_iter().next();
             }
         }
         report

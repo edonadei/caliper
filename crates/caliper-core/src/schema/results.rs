@@ -1846,6 +1846,8 @@ pub struct RunComparison {
     #[serde(default)]
     pub judge_mismatch: bool,
     #[serde(default)]
+    pub unknown_model: bool,
+    #[serde(default)]
     pub skill_drift: Vec<SkillDriftRecord>,
     pub warnings: Vec<String>,
     pub a_usage: UsageTotals,
@@ -2004,6 +2006,7 @@ impl Serialize for RunComparison {
             user_customizations_mismatch: bool,
             cross_backend_user_customizations: bool,
             judge_mismatch: bool,
+            unknown_model: bool,
             skill_drift: &'a [SkillDriftRecord],
             warnings: &'a [String],
             a_usage: &'a UsageTotals,
@@ -2040,6 +2043,7 @@ impl Serialize for RunComparison {
             user_customizations_mismatch: self.user_customizations_mismatch,
             cross_backend_user_customizations: self.cross_backend_user_customizations,
             judge_mismatch: self.judge_mismatch,
+            unknown_model: self.unknown_model,
             skill_drift: &self.skill_drift,
             warnings: &self.warnings,
             a_usage: &self.a_usage,

@@ -2552,16 +2552,33 @@ pub fn format_comparison_with(comp: &RunComparison, verbose: bool, opts: &Render
         run_id(b),
     ]);
 
-    let diff_eng = eng_from_meta(a, false, false, &g).plain_text()
-        != eng_from_meta(b, false, false, &g).plain_text();
-    add_env(
-        &mut meta_rows,
-        "engine",
-        eng_from_meta(a, false, true, &g),
-        eng_from_meta(b, false, true, &g),
-        diff_eng,
-        Style::BoldCyan,
-    );
+    let (ea, eb, diff_eng, eng_st) = if comp.unknown_model {
+        let mk = |run: &RunMeta| {
+            let model = run
+                .model
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .or(Some("unknown model"));
+            eng_parts(
+                Some(run.backend.as_str()),
+                model,
+                run.effort.as_deref(),
+                run.effort_source,
+                &g,
+            )
+        };
+        (mk(a), mk(b), true, Style::Yellow)
+    } else {
+        let diff = eng_from_meta(a, false, false, &g).plain_text()
+            != eng_from_meta(b, false, false, &g).plain_text();
+        (
+            eng_from_meta(a, false, true, &g),
+            eng_from_meta(b, false, true, &g),
+            diff,
+            Style::BoldCyan,
+        )
+    };
+    add_env(&mut meta_rows, "engine", ea, eb, diff_eng, eng_st);
     add_cli(
         &mut meta_rows,
         "cli",

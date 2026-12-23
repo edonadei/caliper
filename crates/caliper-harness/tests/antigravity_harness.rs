@@ -765,3 +765,176 @@ time.sleep(10)
     let total = res.tool_seconds.expect("tool_seconds");
     assert!((total - dur).abs() < 1e-6);
 }
+
+fn write_agy_transcript(config_home: &Path, cid: &str, lines: &[Value]) {
+    let path = config_home
+        .join("antigravity-cli/brain")
+        .join(cid)
+        .join(".system_generated/logs/transcript.jsonl");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let body = lines
+        .iter()
+        .map(|v| serde_json::to_string(v).unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(path, format!("{body}\n")).unwrap();
+}
+
+#[test]
+fn antigravity_extracts_resolved_model_from_transcript_for_attempt_and_judge() {
+    let _lock = global_lock();
+    let mut env = EnvGuard::new();
+    let tmp = TempDir::new().unwrap();
+    let real_home = tmp.path().join("real");
+    let work = tmp.path().join("work");
+    fs::create_dir_all(&real_home).unwrap();
+    fs::create_dir_all(&work).unwrap();
+
+    // 1. Isolated attempt without --model reads resolved_model from transcript.jsonl
+    let script_path = tmp.path().join("agy-with-transcript");
+    let script = r#"#!/usr/bin/env python3
+import json, os, pathlib, sys
+if sys.argv[1:] == ['--version']:
+    print('1.5.30')
+    sys.exit(0)
+_ = sys.stdin.read()
+cid = os.environ.get('FAKE_AGY_CID', 'cid-attempt-1')
+home = pathlib.Path(os.environ['HOME'])
+if os.environ.get('FAKE_AGY_WRITE_TRANSCRIPT', '1') == '1':
+    tf = home / '.gemini' / 'antigravity-cli' / 'brain' / cid / '.system_generated' / 'logs' / 'transcript.jsonl'
+    tf.parent.mkdir(parents=True, exist_ok=True)
+    rows = [
+        {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "model": "ignore-user-field", "content": "hi"},
+        {"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "model": "gemini-4-neon-high", "content": "step1"},
+        {"step_index": 2, "source": "MODEL", "type": "GENERIC", "status": "DONE"},
+        {"step_index": 3, "source": "MODEL", "type": "PLANNER_RESPONSE", "model": os.environ.get('FAKE_AGY_MODEL', 'gemini-4-neon-high'), "content": "ok"},
+    ]
+    tf.write_text('\n'.join(json.dumps(r) for r in rows) + '\n', encoding='utf-8')
+print(json.dumps({"event": "init", "conversation_id": cid, "init": {"cwd": os.getcwd(), "tools": []}}))
+print(json.dumps({"event": "result", "result": {"conversation_id": cid, "status": "SUCCESS", "response": "ok\n", "usage": {"input_tokens": 10, "output_tokens": 2}}}))
+"#;
+    let cli = write_python_cli(&script_path, script);
+    clean_agy_env(&mut env, &real_home, Some(&cli));
+
+    let res = get_harness("antigravity", None, None)
+        .unwrap()
+        .run(&run_context(
+            tmp.path().join("iso1").to_string_lossy(),
+            work.to_string_lossy(),
+        ))
+        .unwrap();
+    assert_eq!(res.resolved_model.as_deref(), Some("gemini-4-neon-high"));
+
+    // 2. Explicit shorthand/effort resolved to concrete model in transcript wins over requested
+    let mut ctx2 = run_context(
+        tmp.path().join("iso2").to_string_lossy(),
+        work.to_string_lossy(),
+    );
+    ctx2.model = Some("gemini-4-neon".to_string());
+    let script_low = write_python_cli(
+        &tmp.path().join("agy-low"),
+        &script.replace("gemini-4-neon-high", "gemini-4-neon-low"),
+    );
+    env.set("AGY_CLI_PATH", &script_low.to_string_lossy());
+    let res2 = get_harness("antigravity", Some("gemini-4-neon"), Some("low"))
+        .unwrap()
+        .run(&ctx2)
+        .unwrap();
+    assert_eq!(res2.resolved_model.as_deref(), Some("gemini-4-neon-low"));
+
+    // 3. Missing transcript falls back to requested model (or None when unrequested)
+    let log = tmp.path().join("calls.jsonl");
+    let ev_only = serde_json::to_string(&json!({
+        "event": "result",
+        "result": {"conversation_id": "cid-missing", "status": "SUCCESS", "response": "ok"}
+    }))
+    .unwrap();
+    let cli_no_tf = make_fake_agy(&tmp.path().join("cno"), &log, &ev_only, "", 0);
+    env.set("AGY_CLI_PATH", &cli_no_tf.to_string_lossy());
+    let res_none = get_harness("antigravity", None, None)
+        .unwrap()
+        .run(&run_context(
+            tmp.path().join("iso3").to_string_lossy(),
+            work.to_string_lossy(),
+        ))
+        .unwrap();
+    assert_eq!(res_none.resolved_model, None);
+    let mut ctx_req = run_context(
+        tmp.path().join("iso4").to_string_lossy(),
+        work.to_string_lossy(),
+    );
+    ctx_req.model = Some("gemini-4-carbon-low".to_string());
+    let res_req = get_harness("antigravity", Some("gemini-4-carbon-low"), None)
+        .unwrap()
+        .run(&ctx_req)
+        .unwrap();
+    assert_eq!(
+        res_req.resolved_model.as_deref(),
+        Some("gemini-4-carbon-low")
+    );
+
+    // 4. Judge run_prompt reads transcript for its conversation_id from user_config_home,
+    // ignoring sibling conversations, missing conversation_id, and traversal IDs.
+    let user_gemini = real_home.join(".gemini");
+    write_agy_transcript(
+        &user_gemini,
+        "cid-judge",
+        &[
+            json!({"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "model": "gemini-4-neon-high"}),
+        ],
+    );
+    write_agy_transcript(
+        &user_gemini,
+        "cid-other",
+        &[
+            json!({"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "model": "wrong-model"}),
+        ],
+    );
+
+    let j_ev = serde_json::to_string(&json!({
+        "event": "result",
+        "result": {"conversation_id": "cid-judge", "status": "SUCCESS", "response": "{\"pass\": true}"}
+    }))
+    .unwrap();
+    let cli_j = make_fake_agy(&tmp.path().join("cj"), &log, &j_ev, "", 0);
+    env.set("AGY_CLI_PATH", &cli_j.to_string_lossy());
+    let j_res = get_harness("antigravity", None, None)
+        .unwrap()
+        .run_prompt("Grade", &work, 30)
+        .unwrap();
+    assert_eq!(j_res.resolved_model.as_deref(), Some("gemini-4-neon-high"));
+
+    let j_no_cid_ev = serde_json::to_string(&json!({
+        "event": "result",
+        "result": {"status": "SUCCESS", "response": "{\"pass\": true}"}
+    }))
+    .unwrap();
+    let cli_jn = make_fake_agy(&tmp.path().join("cjn"), &log, &j_no_cid_ev, "", 0);
+    env.set("AGY_CLI_PATH", &cli_jn.to_string_lossy());
+    let jn_res = get_harness("antigravity", None, None)
+        .unwrap()
+        .run_prompt("Grade", &work, 30)
+        .unwrap();
+    assert_eq!(jn_res.resolved_model, None);
+
+    // Path traversal conversation_id must never read outside brain/<cid>
+    let escaped = user_gemini.join("antigravity-cli/.system_generated/logs/transcript.jsonl");
+    fs::create_dir_all(escaped.parent().unwrap()).unwrap();
+    fs::write(
+        &escaped,
+        "{\"type\":\"PLANNER_RESPONSE\",\"source\":\"MODEL\",\"model\":\"escaped-model\"}\n",
+    )
+    .unwrap();
+    let j_trav_ev = serde_json::to_string(&json!({
+        "event": "result",
+        "result": {"conversation_id": "..", "status": "SUCCESS", "response": "{\"pass\": true}"}
+    }))
+    .unwrap();
+    let cli_jt = make_fake_agy(&tmp.path().join("cjt"), &log, &j_trav_ev, "", 0);
+    env.set("AGY_CLI_PATH", &cli_jt.to_string_lossy());
+    let jt_res = get_harness("antigravity", None, None)
+        .unwrap()
+        .run_prompt("Grade", &work, 30)
+        .unwrap();
+    assert_eq!(jt_res.resolved_model, None);
+}

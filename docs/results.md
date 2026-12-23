@@ -245,12 +245,17 @@ How to read the diff:
   availability can move the score for reasons unrelated to the skill. Two
   different backends with user customizations warn too, since each CLI loads its
   own setup; isolate both runs (`--no-user-customizations`) for a harness comparison.
+- **An unrecorded model warns** (`unknown_model`). When either side has no
+  recorded `model` (for example an older saved run or a backend that could not
+  report its default), the `engine` row turns yellow showing `unknown model`
+  instead of collapsing to `same`, and `compare` warns that the two runs may
+  have used different models.
 - **A different judge warns** (`judge_mismatch`). When an LLM judge graded
   both runs and the judge backend or model differs, part of the delta may be a
   stricter or looser grader. Re-run with the same `--judge-model`. A judge left
   on its CLI's default model shows as `<backend> · default model` in the header
   (`<backend> (default model)` in the warning); when the CLI
-  reports the model it ran (claude-code, codex, pi, and opencode do), that model is compared, so the
+  reports the model it ran (claude-code, codex, pi, opencode, and antigravity do), that model is compared, so the
   warning can fire even when neither run named one. Runs where no LLM judge ran
   (`assert:`-only, or saved before `judge_seconds`) never trigger it.
 
