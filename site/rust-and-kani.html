@@ -155,6 +155,7 @@ code {
   padding: 2px 5px;
   border-radius: 4px;
   color: var(--ink);
+  overflow-wrap: anywhere;
 }
 pre {
   background: var(--surface-code);
@@ -167,6 +168,7 @@ pre {
 }
 pre code {
   background: none;
+  overflow-wrap: normal;
   padding: 0;
   font-size: 13.5px;
 }
@@ -260,7 +262,7 @@ footer {
   <p>Through <code>v0.26.0</code>, Caliper was 9,629 lines of Python with 35,124 lines of tests. Today it is a five-crate Rust workspace compiling to a 7.44 MiB stripped binary, with 24 Kani SMT proofs checking its scoring math, retry policies, comparison algebra, and state machines directly against the production Rust code. Here is why I rewrote it, what the benchmarks show (including the one where Rust is only 2.5x faster), what Kani proves, and where I still lean on plain tests and Python.</p>
 
   <div class="callout">
-    Want to poke at the <code>pass@k</code> vs. <code>pass^k</code> scoring simulator, all 6 shipped failure-mode <code>.eval.yaml</code> specs, interactive benchmark charts, all 24 Kani proofs, and a 30-second setup command builder in your browser first? Open the <a href="./">offline interactive Caliper bench &rarr;</a>
+    Want to poke at the <code>pass@k</code> vs. <code>pass^k</code> scoring simulator, all 7 shipped failure-mode <code>.eval.yaml</code> specs, interactive benchmark charts, all 24 Kani proofs, and a 30-second setup command builder in your browser first? Open the <a href="./">offline interactive Caliper bench &rarr;</a>
   </div>
 
   <h2>Why rewrite a subprocess runner in Rust?</h2>
@@ -478,7 +480,7 @@ assert_eq!(total_invocations, ff_threshold * 3);</code></pre>
 
   <h2>Try it on a skill you actually use</h2>
 
-  <p>If you want to explore the scoring math, six shipped failure-mode examples, benchmarks, and all 24 Kani proofs without installing anything, open the <a href="./">interactive Caliper bench</a> (includes a command builder for all 6 agent CLIs).</p>
+  <p>If you want to explore the scoring math, seven shipped failure-mode examples, benchmarks, and all 24 Kani proofs without installing anything, open the <a href="./">interactive Caliper bench</a> (includes a command builder for all 6 agent CLIs).</p>
 
   <p>Or install the native binary (zero telemetry by default) and measure whether your <code>SKILL.md</code> holds up across <code>k=5</code> runs and when ablated against the bare agent:</p>
 
@@ -491,7 +493,7 @@ curl -fsSL https://github.com/edonadei/caliper/releases/latest/download/install.
 npm install -g caliper-eval</code></pre>
   </div>
 
-  <p>To let your agent scaffold and run a 60-second bare-vs-skill check (or full interview):</p>
+  <p>To let your agent scaffold and run a 5-task bare-vs-skill check without the interview (about 35 agent runs):</p>
 
   <div class="copy-box">
     <button type="button" class="btn copy-btn" data-copy="cmd-skills">Copy</button>

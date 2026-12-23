@@ -5,10 +5,10 @@
 > [0041](0041-usage-telemetry-has-no-installation-identity.md) remain unchanged.
 
 Caliper's anonymous usage metrics are **off by default**. With no saved
-preference, Caliper makes zero network calls outside the agent CLI you invoke,
-prints no first-run notice to stderr, and writes no `telemetry.json` file.
-Collection starts only after an explicit `caliper telemetry enable`, and can
-still be overridden at any time with `caliper telemetry disable`,
+preference, Caliper sends no telemetry, prints no first-run notice to stderr,
+and writes no `telemetry.json` file. Collection starts only after an explicit
+`caliper telemetry enable`, and can still be overridden at any time with
+`caliper telemetry disable`,
 `CALIPER_TELEMETRY_DISABLED=1`, or `DO_NOT_TRACK=1`.
 
 Two facts reversed ADR 0042's trade-off after the Rust rewrite (ADR 0051):
@@ -33,6 +33,9 @@ Two facts reversed ADR 0042's trade-off after the Rust rewrite (ADR 0051):
   analytics host after a CLI returns erode trust even more than a bounded wait.
 - **Keep opt-out and send only on `caliper run`.** Rejected: removes the fast-command
   latency penalty, but keeps default-on phone-home behavior.
+- **Honour every saved `{"enabled": true}`.** Rejected: the old notice saved that
+  value itself, so it can't be told apart from a deliberate choice, and
+  upgraded users would keep sending without ever having opted in.
 - **Remove telemetry completely.** Rejected: keeping the privacy-audited,
   opt-in implementation lets contributors and users who want to share backend
   counts opt in cleanly with `caliper telemetry enable`.
@@ -44,6 +47,6 @@ Two facts reversed ADR 0042's trade-off after the Rust rewrite (ADR 0051):
   default interactive execution.
 - Opt-in event counts will be smaller and self-selected; use them only as
   supplemental signal alongside package-registry and GitHub metrics.
-- Existing installations with `{"enabled": true}` already saved in
-  `telemetry.json` keep their saved preference until they run
-  `caliper telemetry disable`.
+- `caliper telemetry enable` saves `{"enabled": true, "opt_in": true}`. A bare
+  `{"enabled": true}` from an earlier release counts as no preference, so
+  anyone who enabled telemetry deliberately must do so once more.

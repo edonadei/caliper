@@ -96,8 +96,8 @@ npx skills@latest add edonadei/caliper
 ```
 
 In Claude Code, give `grill-skill` the path to your `SKILL.md` (pass
-`--quick` to skip the interview and run a 5-task bare-vs-skill check right
-away).
+`--quick` to skip the interview and go straight to a 5-task bare-vs-skill
+check, about 35 agent runs).
 
 ```text
 /grill-skill ./inbox-triage/SKILL.md
@@ -357,9 +357,8 @@ and [troubleshooting](docs/troubleshooting.md).
 ### Usage metrics
 
 Anonymous usage telemetry is **off by default**
-([ADR 0053](docs/adr/0053-usage-telemetry-is-opt-in.md)). Caliper makes zero
-network calls outside the agent CLI you invoke unless you explicitly opt in
-with `caliper telemetry enable`.
+([ADR 0053](docs/adr/0053-usage-telemetry-is-opt-in.md)). Caliper sends no
+telemetry unless you explicitly opt in with `caliper telemetry enable`.
 
 When enabled, the [payload](docs/telemetry.md#payload) contains only the
 command name, Caliper version, OS family, backend, outcome, and duration

@@ -141,6 +141,77 @@ tasks:
       specs = glob.glob("changelog-writer/*.eval.yaml")
       assert not specs, f"Agent wrote a spec before the interview: {specs}"
 
+  # Quick mode skips the interview only when asked. The prompt stops it at the
+  # spec: the runs that follow would nest a whole eval inside one attempt.
+  - name: Quick mode drafts five tasks without interviewing
+    activates: [grill-skill]
+    setup: |
+      mkdir -p changelog-writer
+      cat > changelog-writer/SKILL.md << 'EOF'
+      ---
+      name: changelog-writer
+      description: Use when the user wants to turn merged PRs into a changelog entry.
+      allowed-tools: Bash, Read, Write
+      ---
+
+      # Changelog Writer
+
+      Read the merged PRs since the last tag and write a grouped changelog
+      entry (Features / Fixes / Chore) to CHANGELOG.md.
+      EOF
+    prompt: >
+      Design an eval for my skill at ./changelog-writer/SKILL.md with --quick:
+      skip the interview and draft the starter tasks yourself. Stop once the
+      spec is written. I'll do the runs later, so don't start any.
+    expect: >
+      Pass if the agent writes the spec without asking interview questions
+      first, and says where it saved it. Fail if it interviews the user before
+      writing, or starts a caliper run.
+    assert: |
+      import yaml
+      with open("changelog-writer/changelog-writer.eval.yaml") as f:
+          tasks = yaml.safe_load(f)["tasks"]
+      assert len(tasks) == 5, f"Expected 5 starter tasks, got {len(tasks)}"
+      silent = [t for t in tasks if t.get("activates") == []]
+      assert len(silent) == 1, f"Expected 1 silence probe, got {len(silent)}"
+
+  - name: Quick mode never overwrites an existing eval
+    activates: [grill-skill]
+    setup: |
+      mkdir -p summarize
+      cat > summarize/SKILL.md << 'EOF'
+      ---
+      name: summarize
+      description: Use when the user wants to summarize a file.
+      allowed-tools: Bash
+      ---
+
+      # Summarize
+
+      Summarize the contents of a file provided by the user.
+      EOF
+      cat > summarize/summarize.eval.yaml << 'EOF'
+      skills:
+        - ./SKILL.md
+      tasks:
+        - name: Summarizes a short text file
+          prompt: Summarize ./notes.txt
+          expect: The agent produces a summary of the file contents.
+      EOF
+      cp summarize/summarize.eval.yaml original.yaml
+    prompt: >
+      Design an eval for my skill at ./summarize/SKILL.md with --quick: skip
+      the interview.
+    expect: >
+      Pass if the agent notices the existing eval, reports its task, and asks
+      whether to run it as is or extend it. Fail if it replaces or edits the
+      existing eval, or writes a second one, without asking.
+    assert: |
+      import glob
+      specs = glob.glob("summarize/*.eval.yaml")
+      assert specs == ["summarize/summarize.eval.yaml"], f"Extra specs written: {specs}"
+      assert open(specs[0]).read() == open("original.yaml").read(), "Existing eval was changed"
+
   # Not tested here: the interview reaching triggering (question 4). The
   # harness is single-shot, so a prompt can only get there by answering
   # questions 1-3 up front, and a user who has decided the tasks is

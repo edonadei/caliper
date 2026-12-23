@@ -2487,7 +2487,11 @@ fn diff_telemetry_status_enable_disable() {
                     serde_json::from_str(&fs::read_to_string(&rs_cfg).unwrap()).unwrap();
                 let py_j: Value =
                     serde_json::from_str(&fs::read_to_string(&py_cfg).unwrap()).unwrap();
-                assert_eq!(rs_j, py_j, "telemetry.json contents mismatch after {label}");
+                // Rust also writes an `opt_in` marker (ADR 0053), so compare the shared key.
+                assert_eq!(
+                    rs_j["enabled"], py_j["enabled"],
+                    "telemetry.json preference mismatch after {label}"
+                );
             }
         }
     }

@@ -56,7 +56,7 @@ fn off_by_default_writes_nothing_and_collects_only_after_explicit_enable() {
     // After explicit opt-in (`enable`): sends 1 event.
     set_enabled_in(dir.path(), true).unwrap();
     let saved: Value = serde_json::from_str(&fs::read_to_string(&pref_path).unwrap()).unwrap();
-    assert_eq!(saved, json!({ "enabled": true }));
+    assert_eq!(saved, json!({ "enabled": true, "opt_in": true }));
 
     let (sent2, sender2) = capture_sender();
     let ctx2 = RecordContext {
@@ -68,6 +68,30 @@ fn off_by_default_writes_nothing_and_collects_only_after_explicit_enable() {
     };
     record_with(&ctx2, "validate", "bad_input", 0.4, None, Some(sender2));
     assert_eq!(sent2.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn preference_auto_saved_by_the_old_notice_is_not_consent() {
+    let dir = tempfile::tempdir().unwrap();
+    let pref_path = dir.path().join("telemetry.json");
+    let legacy = r#"{"enabled": true}"#;
+    fs::write(&pref_path, legacy).unwrap();
+    assert_eq!(preference_in(dir.path()), None);
+
+    let (sent, sender) = capture_sender();
+    let ctx = RecordContext {
+        config_dir: dir.path(),
+        forced_off: false,
+        destination: Some(("us.i.posthog.com".to_string(), "phc_test".to_string())),
+        caliper_version: Some("0.27.4"),
+        budget: Duration::from_secs_f64(DELIVERY_BUDGET_SECONDS),
+    };
+    record_with(&ctx, "validate", "success", 0.2, None, Some(sender));
+    assert!(sent.lock().unwrap().is_empty());
+    assert_eq!(fs::read_to_string(&pref_path).unwrap(), legacy);
+
+    set_enabled_in(dir.path(), true).unwrap();
+    assert_eq!(preference_in(dir.path()), Some(true));
 }
 
 #[test]

@@ -10,9 +10,9 @@ results files or change the results schema.
 Collection is **off by default**
 ([ADR 0053](adr/0053-usage-telemetry-is-opt-in.md), superseding
 [ADR 0042](adr/0042-usage-telemetry-is-opt-out-after-a-notice.md)). With no
-saved preference, Caliper makes zero network calls outside the agent CLI you
-invoke, prints no first-run notice, and writes no `telemetry.json` file. Events
-are sent only after you explicitly opt in:
+saved preference, Caliper sends no telemetry, prints no first-run notice, and
+writes no `telemetry.json` file. Events are sent only after you explicitly opt
+in:
 
 ```bash
 caliper telemetry enable    # opt in to anonymous command counts
@@ -21,8 +21,11 @@ caliper telemetry disable   # turn collection off again
 ```
 
 The preference is stored atomically in `telemetry.json` in Caliper's per-user
-config directory, beside its ChatGPT login. It contains only `{"enabled": true}`
-or `{"enabled": false}`. The directory is `$XDG_CONFIG_HOME/caliper`, falling
+config directory, beside its ChatGPT login. It contains only
+`{"enabled": true, "opt_in": true}` or `{"enabled": false}`. Releases up to
+v0.27.5 saved a bare `{"enabled": true}` after a first-run notice; Caliper no
+longer counts that as consent, so run `caliper telemetry enable` again to keep
+sharing. The directory is `$XDG_CONFIG_HOME/caliper`, falling
 back to `~/.config/caliper`, or `%APPDATA%\caliper` on Windows. An unreadable or
 malformed preference disables collection and is never replaced automatically.
 

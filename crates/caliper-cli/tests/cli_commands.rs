@@ -958,7 +958,7 @@ fn telemetry_status_enable_disable_and_error_handling() {
         .unwrap()
         .contains("Collection disabled by default in CI. Opt in with: caliper telemetry enable"));
 
-    // Enable -> saves {"enabled": true} and prints status with destination.
+    // Enable -> saves the opt-in and prints status with destination.
     let mut en_buf = Vec::new();
     assert_eq!(
         telemetry_with(

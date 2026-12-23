@@ -4,16 +4,16 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Caliper: Measure whether your AI agent skill actually works</title>
-<meta name="description" content="Interactive launch bench for Caliper v0.27.4: live pass@k vs pass^k scoring simulator, inbox-triage ablation &amp; activation-theft walkthrough, 6 shipped failure-mode specs, Rust vs Python benchmarks, and 24 Kani SMT proofs.">
+<meta name="description" content="Interactive launch bench for Caliper: live pass@k vs pass^k scoring simulator, Superpowers TDD ablation &amp; activation-theft walkthrough, 7 shipped failure-mode specs, Rust vs Python benchmarks, and 24 Kani SMT proofs.">
 <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%230b5d7e'/%3E%3Cpath d='M7 9h18v3H19v11h-3V12h-3v8h-3v-8H7V9z' fill='%23f6f4ee'/%3E%3C/svg%3E">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://edonadei.github.io/caliper/">
 <meta property="og:title" content="Caliper: Measure whether your AI agent skill actually works">
-<meta property="og:description" content="Interactive pass@k vs pass^k scoring lab, 6 shipped failure-mode specs, Python vs Rust benchmarks, and 24 Kani SMT proofs for Caliper v0.27.4.">
+<meta property="og:description" content="Interactive pass@k vs pass^k scoring lab, 7 shipped failure-mode specs, Python vs Rust benchmarks, and 24 Kani SMT proofs for Caliper.">
 <meta property="og:image" content="https://edonadei.github.io/caliper/social-preview.png">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="Caliper: Measure whether your AI agent skill actually works">
-<meta name="twitter:description" content="Interactive pass@k vs pass^k scoring lab, 6 shipped failure-mode specs, Python vs Rust benchmarks, and 24 Kani SMT proofs for Caliper.">
+<meta name="twitter:description" content="Interactive pass@k vs pass^k scoring lab, 7 shipped failure-mode specs, Python vs Rust benchmarks, and 24 Kani SMT proofs for Caliper.">
 <meta name="twitter:image" content="https://edonadei.github.io/caliper/social-preview.png">
 <script>
 (function(){
@@ -1247,7 +1247,7 @@ footer {
         <path d="M45 72 L54 81 L71 61" fill="none" stroke="var(--pass)" stroke-width="7.5" stroke-linecap="round" stroke-linejoin="round"/>
       </svg>
       <span>Caliper</span>
-      <span class="brand-ver">v0.27.4</span>
+      <span class="brand-ver">v0.27.5</span>
     </a>
 
     <nav class="nav-links" aria-label="Sections">
@@ -1295,7 +1295,7 @@ footer {
         <aside class="spec-ledger" aria-label="Verified release specifications">
           <div class="spec-row">
             <span class="spec-key">Release / commit</span>
-            <span class="spec-val">v0.27.4 <small>main · ca04e47 · MIT</small></span>
+            <span class="spec-val">v0.27.5 <small>main · e6195fd · MIT</small></span>
           </div>
           <div class="spec-row">
             <span class="spec-key">Binary &amp; startup</span>
@@ -1307,7 +1307,7 @@ footer {
           </div>
           <div class="spec-row">
             <span class="spec-key">Verification</span>
-            <span class="spec-val">24/24 Kani · 440 tests <small>CBMC 6.11 + CaDiCaL · #![forbid(unsafe_code)]</small></span>
+            <span class="spec-val">24/24 Kani · 440+ tests <small>CBMC 6.11 + CaDiCaL · #![forbid(unsafe_code)]</small></span>
           </div>
         </aside>
       </div>
@@ -1343,7 +1343,7 @@ footer {
         </div>
         <div class="tabs" role="tablist" aria-label="Scoring lab modes">
           <button type="button" class="tab-btn active" role="tab" aria-selected="true" data-lab-tab="reliability">Reliability &amp; pass@k</button>
-          <button type="button" class="tab-btn" role="tab" aria-selected="false" data-lab-tab="ablation">Ablation (inbox-triage)</button>
+          <button type="button" class="tab-btn" role="tab" aria-selected="false" data-lab-tab="ablation">Ablation (Superpowers TDD)</button>
           <button type="button" class="tab-btn" role="tab" aria-selected="false" data-lab-tab="activation">Activation theft</button>
         </div>
       </div>
@@ -1537,7 +1537,7 @@ footer {
       <div class="bench">
         <div class="bench-toolbar">
           <span style="font-size:13px; color:var(--ink-secondary)" id="bench-subtitle"></span>
-          <span class="pill-tag">Source: docs/benchmarks.md · ca04e47</span>
+          <span class="pill-tag">Source: docs/benchmarks.md</span>
         </div>
         <div id="bench-body"></div>
         <div class="why-rust-grid">
@@ -1608,7 +1608,7 @@ footer {
       <div class="band-head">
         <div>
           <h2>Try Caliper on your setup in 30 seconds</h2>
-          <p>Pick how you install tools, which coding-agent CLI you already have logged in, and the workflow you want. Every flag below is verified against <code>main</code> (<code>v0.27.4</code>).</p>
+          <p>Pick how you install tools, which coding-agent CLI you already have logged in, and the workflow you want. Every flag below is verified against <code>main</code> (<code>v0.27.5</code>).</p>
         </div>
       </div>
 
@@ -1644,7 +1644,7 @@ footer {
               <div class="opt-pills" id="pick-workflow">
                 <button type="button" class="opt-pill active" data-val="ablate">Ablate &amp; compare</button>
                 <button type="button" class="opt-pill" data-val="example">Run shipped example</button>
-                <button type="button" class="opt-pill" data-val="grill-quick">grill-skill --quick (60s)</button>
+                <button type="button" class="opt-pill" data-val="grill-quick">grill-skill --quick (no interview)</button>
                 <button type="button" class="opt-pill" data-val="grill">grill-skill interview</button>
                 <button type="button" class="opt-pill" data-val="hillclimb">hillclimb-skill loop</button>
               </div>
@@ -1697,7 +1697,7 @@ footer {
 <footer>
   <div class="wrap footer-inner">
     <div>
-      <strong>Caliper v0.27.4</strong> · MIT License © Emrick Donadei · Single-file offline showcase (zero CDN requests, zero analytics, every number verified against <code>main</code> <code>ca04e47</code>).
+      <strong>Caliper v0.27.5</strong> · MIT License © Emrick Donadei · Single-file offline showcase (zero CDN requests, zero analytics).
     </div>
     <div class="footer-links">
       <a href="https://github.com/edonadei/caliper" target="_blank" rel="noopener">Repository</a>
@@ -2709,7 +2709,7 @@ footer {
   });
   renderKani();
 
-  // ── MODULE 4: 30-SECOND COMMAND BUILDER (ALL FLAGS VERIFIED ON ca04e47) ─────
+  // ── MODULE 4: 30-SECOND COMMAND BUILDER (ALL FLAGS VERIFIED ON v0.27.5) ─────
   var INSTALL_CMDS = {
     brew: { label: 'Install native binary via Homebrew', cmd: 'brew install edonadei/tap/caliper' },
     curl: { label: 'Install native binary (macOS / Linux)', cmd: 'curl -fsSL https://github.com/edonadei/caliper/releases/latest/download/install.sh | sh' },
@@ -2821,7 +2821,7 @@ footer {
         ? '/grill-skill ./my-skill/SKILL.md --quick'
         : 'Use the grill-skill skill in --quick mode (skip the interview) to draft 5 tasks and compare bare vs full for ./my-skill/SKILL.md' + (builder.backend !== 'claude-code' ? ' using --model ' + builder.backend : '') + '.';
       steps.push({
-        title: 'Inside your agent · Skip interview, draft 5 tasks, ablate & compare in ~60s',
+        title: 'Inside your agent · Skip interview, draft 5 tasks, ablate & compare (~35 agent runs)',
         cmd: quickPrompt
       });
     } else if (builder.workflow === 'grill') {

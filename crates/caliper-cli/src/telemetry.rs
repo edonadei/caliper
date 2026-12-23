@@ -54,9 +54,9 @@ fn is_valid_token(token: &str) -> bool {
 
 /// Read the saved telemetry preference from the given config directory.
 ///
-/// Returns `None` if `telemetry.json` does not exist yet, `Some(true)` only when the file
-/// contains a JSON object with `"enabled": true`, and `Some(false)` for any other value or
-/// unreadable/malformed file.
+/// `Some(true)` needs both `"enabled": true` and `"opt_in": true`. A bare `"enabled": true` was
+/// saved by the first-run notice of releases before ADR 0053, so it reads as `None`, like a
+/// missing file. Any other value, or an unreadable file, is `Some(false)`.
 pub fn preference_in(dir: &Path) -> Option<bool> {
     let path = dir.join("telemetry.json");
     let raw = match fs::read_to_string(&path) {
@@ -68,12 +68,10 @@ pub fn preference_in(dir: &Path) -> Option<bool> {
         Ok(val) => val,
         Err(_) => return Some(false),
     };
-    let enabled = parsed
-        .as_object()
-        .and_then(|map| map.get("enabled"))
-        .and_then(Value::as_bool)
-        == Some(true);
-    Some(enabled)
+    if parsed.get("enabled") != Some(&Value::Bool(true)) {
+        return Some(false);
+    }
+    (parsed.get("opt_in") == Some(&Value::Bool(true))).then_some(true)
 }
 
 /// Read the saved telemetry preference from Caliper's per-user config directory.
@@ -81,12 +79,16 @@ pub fn preference() -> Option<bool> {
     preference_in(&config_home())
 }
 
-/// Atomically persist `{"enabled": value}` to `telemetry.json` in `dir`.
+/// Atomically persist the user's explicit choice to `telemetry.json` in `dir`.
 pub fn set_enabled_in(dir: &Path, value: bool) -> io::Result<()> {
     fs::create_dir_all(dir)?;
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-    let body = serde_json::to_string(&json!({ "enabled": value }))
-        .map_err(|err| io::Error::other(err.to_string()))?;
+    let choice = if value {
+        json!({ "enabled": true, "opt_in": true })
+    } else {
+        json!({ "enabled": false })
+    };
+    let body = serde_json::to_string(&choice).map_err(|err| io::Error::other(err.to_string()))?;
     tmp.write_all(body.as_bytes())?;
     tmp.flush()?;
     tmp.persist(dir.join("telemetry.json"))
@@ -94,7 +96,7 @@ pub fn set_enabled_in(dir: &Path, value: bool) -> io::Result<()> {
     Ok(())
 }
 
-/// Atomically persist `{"enabled": value}` in Caliper's per-user config directory.
+/// Atomically persist the user's explicit choice in Caliper's per-user config directory.
 pub fn set_enabled(value: bool) -> io::Result<()> {
     set_enabled_in(&config_home(), value)
 }
