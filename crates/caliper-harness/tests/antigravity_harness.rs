@@ -129,10 +129,11 @@ fn antigravity_stdin_json_skill_install_settings_keychains_and_env() {
     let work = tmp.path().join("work");
     fs::create_dir_all(&work).unwrap();
 
-    // Seed real settings.json, ADC, and macOS Library/Keychains
+    // Seed real settings.json, sign-in marker, ADC, and macOS Library/Keychains
     let settings = real_home.join(".gemini/antigravity-cli/settings.json");
     fs::create_dir_all(settings.parent().unwrap()).unwrap();
     fs::write(&settings, r#"{"modelProvider": "gemini"}"#).unwrap();
+    fs::write(real_home.join(".gemini/antigravity-unified-session"), "").unwrap();
     let adc_rel = if cfg!(windows) {
         "AppData/Roaming/gcloud/application_default_credentials.json"
     } else {
@@ -212,6 +213,9 @@ fn antigravity_stdin_json_skill_install_settings_keychains_and_env() {
         fs::read_to_string(iso_home.join(".gemini/antigravity-cli/settings.json")).unwrap(),
         r#"{"modelProvider": "gemini"}"#
     );
+    assert!(iso_home
+        .join(".gemini/antigravity-unified-session")
+        .is_file());
     assert_eq!(
         fs::read_to_string(iso_home.join(adc_rel)).unwrap(),
         r#"{"type": "authorized_user"}"#
@@ -255,6 +259,10 @@ fn antigravity_replays_real_skill_and_shell_fixture() {
         .unwrap();
 
     assert_eq!(res.final_output, "The secret word is **PAMPLEMOUSSE**.");
+    // A user without agy's sign-in marker (API key, ADC) gets no made-up one.
+    assert!(!iso_home
+        .join(".gemini/antigravity-unified-session")
+        .exists());
     assert!(!res.salvaged);
     let roles: Vec<&str> = res.transcript.iter().map(|t| t.role.as_str()).collect();
     assert_eq!(
