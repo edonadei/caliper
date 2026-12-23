@@ -476,6 +476,10 @@ impl CliHarnessHooks for ClaudeCodeHooks {
         true
     }
 
+    fn signs_in_to_mcp(&self) -> bool {
+        true
+    }
+
     fn salvages_raw_stdout(&self) -> bool {
         false
     }

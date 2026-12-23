@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use caliper_core::McpServer;
 use caliper_harness::mcp::{
-    interpolate, preflight_stdio_servers, resolve_declared_paths, resolve_servers,
+    interpolate, preflight_servers, resolve_declared_paths, resolve_servers,
     McpPreflightInterrupted, PreflightOptions,
 };
 use caliper_harness::HarnessError;
@@ -16,7 +16,10 @@ use indexmap::IndexMap;
 use serde_json::{json, Value};
 use tempfile::TempDir;
 
-use common::{echo_server_fixture, global_lock, mcp_stdio, python_bin, EnvGuard};
+use common::{
+    echo_server_fixture, global_lock, json_type, mcp_stdio, python_bin, EnvGuard, FakeHttpMcp,
+    HttpReply, HTTP_INIT,
+};
 
 const TOOL_INIT: &str = r#"{'protocolVersion': '2025-03-26', 'capabilities': {'tools': {}}, 'serverInfo': {'name': 'test', 'version': '1'}}"#;
 const EMPTY_INIT: &str = r#"{'protocolVersion': '2025-03-26', 'capabilities': {}, 'serverInfo': {'name': 'test', 'version': '1'}}"#;
@@ -179,13 +182,13 @@ fn preflight_accepts_real_bundled_echo_server_fixture() {
         mcp_stdio(python_bin(), vec![fixture.to_str().unwrap()]),
     );
 
-    preflight_stdio_servers(&servers, PreflightOptions::default()).unwrap();
+    preflight_servers(&servers, PreflightOptions::default()).unwrap();
     // Modern-speaking backend also succeeds via fallback on echo_server.py
     let modern_opts = PreflightOptions {
         speaks_modern: true,
         ..Default::default()
     };
-    preflight_stdio_servers(&servers, modern_opts).unwrap();
+    preflight_servers(&servers, modern_opts).unwrap();
 }
 
 #[test]
@@ -206,7 +209,7 @@ fn preflight_handles_notifications_ping_and_resource_only_server() {
          {TOOLS_REPLY}"
     );
     let servers = write_py(tmp.path(), "ping.py", &ping_code);
-    preflight_stdio_servers(&servers, PreflightOptions::default()).unwrap();
+    preflight_servers(&servers, PreflightOptions::default()).unwrap();
 
     // Resource-only server (no tools capability) does not get tools/list
     let res_code = "import json, sys, threading\n\
@@ -214,7 +217,7 @@ fn preflight_handles_notifications_ping_and_resource_only_server() {
         print(json.dumps({'jsonrpc': '2.0', 'id': request['id'], 'result': {'protocolVersion': '2025-03-26', 'capabilities': {'resources': {}}, 'serverInfo': {'name': 'test', 'version': '1'}}}), flush=True)\n\
         threading.Event().wait()\n";
     let res_servers = write_py(tmp.path(), "resources.py", res_code);
-    preflight_stdio_servers(&res_servers, PreflightOptions::default()).unwrap();
+    preflight_servers(&res_servers, PreflightOptions::default()).unwrap();
 }
 
 #[test]
@@ -229,7 +232,7 @@ fn preflight_validates_legacy_envelopes_versions_tools_and_exit() {
          request = json.loads(sys.stdin.readline())\n\
          print(json.dumps({{'jsonrpc': '2.0', 'id': request['id'], 'result': {EMPTY_INIT}}}), flush=True)\n"
     );
-    let err = preflight_stdio_servers(
+    let err = preflight_servers(
         &write_py(tmp.path(), "exits.py", &one_reply),
         PreflightOptions::default(),
     )
@@ -241,7 +244,7 @@ fn preflight_validates_legacy_envelopes_versions_tools_and_exit() {
         request = json.loads(sys.stdin.readline())\n\
         print(json.dumps({'jsonrpc': '2.0', 'id': request['id'], 'result': {'protocolVersion': 'unsupported', 'capabilities': {}, 'serverInfo': {'name': 't', 'version': '1'}}}), flush=True)\n\
         sys.stdin.readline()\n";
-    let err2 = preflight_stdio_servers(
+    let err2 = preflight_servers(
         &write_py(tmp.path(), "badver.py", bad_ver),
         PreflightOptions::default(),
     )
@@ -255,7 +258,7 @@ fn preflight_validates_legacy_envelopes_versions_tools_and_exit() {
          print(json.dumps({{'jsonrpc': '2.0', 'id': request['id'], 'error': None, 'result': {TOOL_INIT}}}), flush=True)\n\
          {TOOLS_REPLY}"
     );
-    preflight_stdio_servers(
+    preflight_servers(
         &write_py(tmp.path(), "nullerr.py", &null_err),
         PreflightOptions::default(),
     )
@@ -268,7 +271,7 @@ fn preflight_validates_legacy_envelopes_versions_tools_and_exit() {
          print(json.dumps({{'jsonrpc': '2.0', 'id': request['id'], 'error': {{'code': -32603, 'message': 'boom'}}, 'result': {TOOL_INIT}}}), flush=True)\n\
          sys.stdin.readline()\n"
     );
-    let err3 = preflight_stdio_servers(
+    let err3 = preflight_servers(
         &write_py(tmp.path(), "both.py", &both_err),
         PreflightOptions::default(),
     )
@@ -285,7 +288,7 @@ fn preflight_validates_legacy_envelopes_versions_tools_and_exit() {
          print(json.dumps({{'jsonrpc': '2.0', 'id': req2['id'], 'result': {{'tools': [{{'name': 'echo'}}]}}}}), flush=True)\n\
          sys.stdin.readline()\n"
     );
-    let err4 = preflight_stdio_servers(
+    let err4 = preflight_servers(
         &write_py(tmp.path(), "badtool.py", &bad_tool),
         PreflightOptions::default(),
     )
@@ -313,10 +316,10 @@ fn preflight_modern_2026_07_28_gating_validation_and_fallback() {
         speaks_modern: true,
         ..Default::default()
     };
-    preflight_stdio_servers(&srv, modern_opts).unwrap();
+    preflight_servers(&srv, modern_opts).unwrap();
 
     // Rejected with exact message when speaks_modern = false
-    let err = preflight_stdio_servers(&srv, PreflightOptions::default()).unwrap_err();
+    let err = preflight_servers(&srv, PreflightOptions::default()).unwrap_err();
     assert_eq!(
         err.to_string(),
         "MCP server 'modern' speaks only MCP 2026-07-28, which this backend's agent cannot connect \
@@ -325,7 +328,7 @@ fn preflight_modern_2026_07_28_gating_validation_and_fallback() {
 
     // -32022 unsupported version with data.supported
     let disc_32022 = "{'error': {'code': -32022, 'message': 'Unsupported', 'data': {'supported': ['2027-01-01']}}}";
-    let err2 = preflight_stdio_servers(
+    let err2 = preflight_servers(
         &modern_server(tmp.path(), disc_32022, tools_ok),
         modern_opts,
     )
@@ -343,7 +346,7 @@ fn preflight_modern_2026_07_28_gating_validation_and_fallback() {
         "{'result': {'resultType': 'complete', 'tools': [], 'ttlMs': 2**60, 'cacheScope': 'public'}}",
         "{'result': {'resultType': 'complete', 'tools': [], 'ttlMs': 0, 'cacheScope': 'shared'}}",
     ] {
-        let e = preflight_stdio_servers(
+        let e = preflight_servers(
             &modern_server(tmp.path(), disc_ok, bad_tools),
             modern_opts,
         )
@@ -356,7 +359,7 @@ fn preflight_modern_2026_07_28_gating_validation_and_fallback() {
 
     // Modern reply with `error: null` is rejected
     let tools_null_err = "{'result': {'resultType': 'complete', 'tools': []}, 'error': None}";
-    let e_null = preflight_stdio_servers(
+    let e_null = preflight_servers(
         &modern_server(tmp.path(), disc_ok, tools_null_err),
         modern_opts,
     )
@@ -380,7 +383,7 @@ fn preflight_modern_2026_07_28_gating_validation_and_fallback() {
         ),
         tool_init = TOOL_INIT,
     );
-    preflight_stdio_servers(
+    preflight_servers(
         &write_py(tmp.path(), "exitdisc.py", &exit_on_discover),
         modern_opts,
     )
@@ -417,7 +420,7 @@ fn preflight_timeout_shared_deadline_and_cancellation() {
         timeout: 1.6,
         ..Default::default()
     };
-    let err = preflight_stdio_servers(&pair, opts).unwrap_err();
+    let err = preflight_servers(&pair, opts).unwrap_err();
     assert!(
         err.to_string().contains("MCP server 'second'"),
         "expected second server to hit shared deadline, got: {err}"
@@ -454,7 +457,7 @@ fn preflight_timeout_shared_deadline_and_cancellation() {
             timeout: 10.0,
             ..Default::default()
         };
-        preflight_stdio_servers(&stalled_servers, o)
+        preflight_servers(&stalled_servers, o)
     });
 
     let wait_start = Instant::now();
@@ -471,4 +474,232 @@ fn preflight_timeout_shared_deadline_and_cancellation() {
         Err(HarnessError::PreflightInterrupted(McpPreflightInterrupted))
     );
     assert!(!second.exists());
+}
+
+const PROXY_VARS: [&str; 6] = [
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+];
+
+/// Remote preflight skips itself behind a proxy, so drop any the test host sets.
+fn without_proxy() -> EnvGuard {
+    let mut env = EnvGuard::new();
+    for var in PROXY_VARS {
+        env.remove(var);
+    }
+    env
+}
+
+fn remote(url: &str, headers: &[(&str, &str)]) -> IndexMap<String, McpServer> {
+    let mut server = McpServer::remote("http", url);
+    for (k, v) in headers {
+        server.headers.insert(k.to_string(), v.to_string());
+    }
+    IndexMap::from([("gdrive".to_string(), server)])
+}
+
+/// Preflight a remote server that gives every request the same answer.
+fn preflight_reply(reply: HttpReply, opts: PreflightOptions<'_>) -> Result<(), HarnessError> {
+    let http = FakeHttpMcp::new(move |_| reply.clone());
+    preflight_servers(&remote(&http.url, &[]), opts)
+}
+
+fn closed_port_url() -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    format!("http://{}/k3y", listener.local_addr().unwrap())
+}
+
+#[test]
+fn preflight_remote_accepts_json_and_sse_and_closes_the_session() {
+    let _lock = global_lock();
+    cancel::reset();
+    let _env = without_proxy();
+
+    let http = FakeHttpMcp::new(|_| {
+        let mut headers = json_type();
+        headers.push(("Mcp-Session-Id", "s1".to_string()));
+        (200, headers, HTTP_INIT.to_string())
+    });
+    let servers = remote(&http.url, &[("Authorization", "Bearer tok")]);
+    preflight_servers(&servers, PreflightOptions::default()).unwrap();
+    let calls = http.calls();
+    let methods: Vec<&str> = calls.iter().map(|c| c.method.as_str()).collect();
+    assert_eq!(methods, ["POST", "DELETE"]);
+    assert!(calls[0].body.contains("\"initialize\""));
+    assert_eq!(calls[0].header("Authorization"), Some("Bearer tok"));
+    assert_eq!(
+        calls[0].header("Accept"),
+        Some("application/json, text/event-stream")
+    );
+    assert_eq!(calls[1].header("Mcp-Session-Id"), Some("s1"));
+
+    let sse = vec![("Content-Type", "text/event-stream".to_string())];
+    let stream = format!(
+        ": hi\nid: 0\ndata:\n\ndata: {{\"jsonrpc\":\"2.0\",\"method\":\"x\"}}\n\ndata: {HTTP_INIT}\n\n"
+    );
+    preflight_reply((200, sse, stream), PreflightOptions::default()).unwrap();
+}
+
+#[test]
+fn preflight_remote_refused_credentials_stop_unless_the_agent_can_sign_in() {
+    let _lock = global_lock();
+    cancel::reset();
+    let _env = without_proxy();
+    let signs_in = PreflightOptions {
+        signs_in: true,
+        ..Default::default()
+    };
+
+    for status in [401, 403] {
+        let http = FakeHttpMcp::new(move |_| (status, vec![], String::new()));
+        let anonymous = remote(&http.url, &[]);
+        let with_token = remote(&http.url, &[("authorization", "Bearer s3cr3t")]);
+
+        preflight_servers(&anonymous, signs_in).unwrap();
+        for (servers, opts) in [
+            (&anonymous, PreflightOptions::default()),
+            (&with_token, PreflightOptions::default()),
+            (&with_token, signs_in),
+        ] {
+            assert_eq!(
+                preflight_servers(servers, opts).unwrap_err().to_string(),
+                format!(
+                    "MCP server 'gdrive' refused the connection with HTTP {status}. Check the \
+                     credentials in its headers."
+                )
+            );
+        }
+    }
+}
+
+#[test]
+fn preflight_remote_retries_transient_failures_and_reports_a_down_server() {
+    let _lock = global_lock();
+    cancel::reset();
+    let _env = without_proxy();
+
+    let seen = std::sync::atomic::AtomicUsize::new(0);
+    let http =
+        FakeHttpMcp::new(
+            move |_| match seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                0 => (503, vec![], String::new()),
+                _ => (200, json_type(), HTTP_INIT.to_string()),
+            },
+        );
+    preflight_servers(&remote(&http.url, &[]), PreflightOptions::default()).unwrap();
+    assert_eq!(http.calls().len(), 2);
+
+    let short = PreflightOptions {
+        timeout: 1.0,
+        ..Default::default()
+    };
+    let down = remote(&closed_port_url(), &[("Authorization", "Bearer s3cr3t")]);
+    let err = preflight_servers(&down, short).unwrap_err().to_string();
+    assert!(
+        err.starts_with("MCP server 'gdrive' could not be reached: Connection Failed"),
+        "{err}"
+    );
+    assert!(!err.contains("k3y") && !err.contains("s3cr3t"), "{err}");
+
+    let err = preflight_reply((503, vec![], String::new()), short).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "MCP server 'gdrive' answered initialize with HTTP 503"
+    );
+}
+
+#[test]
+fn preflight_remote_gates_modern_only_servers_on_the_backend() {
+    let _lock = global_lock();
+    cancel::reset();
+    let _env = without_proxy();
+    let modern = PreflightOptions {
+        speaks_modern: true,
+        ..Default::default()
+    };
+    for (status, code) in [(400, -32020), (400, -32022), (404, -32601)] {
+        let body =
+            format!(r#"{{"jsonrpc":"2.0","id":1,"error":{{"code":{code},"message":"no"}}}}"#);
+        let reply = (status, json_type(), body);
+        preflight_reply(reply.clone(), modern).unwrap();
+        let err = preflight_reply(reply, PreflightOptions::default()).unwrap_err();
+        assert!(
+            err.to_string().contains("may speak only MCP 2026-07-28"),
+            "{err}"
+        );
+    }
+}
+
+#[test]
+fn preflight_remote_tells_an_old_sse_server_from_a_wrong_url() {
+    let _lock = global_lock();
+    cancel::reset();
+    let _env = without_proxy();
+    let opts = PreflightOptions::default();
+
+    let old_sse = FakeHttpMcp::new(|call| match call.method.as_str() {
+        "GET" => (
+            200,
+            vec![("Content-Type", "text/event-stream".to_string())],
+            "event: endpoint\ndata: /messages\n\n".to_string(),
+        ),
+        _ => (405, vec![], String::new()),
+    });
+    preflight_servers(&remote(&old_sse.url, &[]), opts).unwrap();
+
+    let err = preflight_reply((404, vec![], String::new()), opts).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "MCP server 'gdrive' answered initialize with HTTP 404. Check its url and headers."
+    );
+    let page = (200, vec![], "<html>Welcome</html>".to_string());
+    let err = preflight_reply(page, opts).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "MCP server 'gdrive' did not answer initialize with an MCP response. Check its url."
+    );
+}
+
+#[test]
+fn preflight_remote_passes_what_it_cannot_judge() {
+    let _lock = global_lock();
+    cancel::reset();
+    let mut env = without_proxy();
+    let opts = PreflightOptions::default();
+
+    preflight_reply((429, vec![], String::new()), opts).unwrap();
+
+    let elsewhere = FakeHttpMcp::healthy();
+    let to = elsewhere.url.clone();
+    let redirect = FakeHttpMcp::new(move |_| (307, vec![("Location", to.clone())], String::new()));
+    preflight_servers(&remote(&redirect.url, &[]), opts).unwrap();
+    assert!(elsewhere.calls().is_empty(), "redirect was followed");
+
+    env.set("HTTPS_PROXY", "http://proxy.internal:3128");
+    preflight_servers(&remote(&closed_port_url(), &[]), opts).unwrap();
+}
+
+#[test]
+fn preflight_remote_stalled_server_yields_to_cancellation() {
+    let _lock = global_lock();
+    cancel::reset();
+    let _env = without_proxy();
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let servers = remote(&format!("http://{}", listener.local_addr().unwrap()), &[]);
+    let start = Instant::now();
+    let handle = thread::spawn(move || preflight_servers(&servers, PreflightOptions::default()));
+    let _conn = listener.accept().unwrap();
+    cancel::request();
+    let res = handle.join().unwrap();
+    cancel::reset();
+    assert_eq!(
+        res,
+        Err(HarnessError::PreflightInterrupted(McpPreflightInterrupted))
+    );
+    assert!(start.elapsed() < Duration::from_secs(5));
 }

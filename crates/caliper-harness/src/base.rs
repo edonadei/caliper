@@ -78,7 +78,7 @@ pub enum HarnessError {
     #[error(transparent)]
     Cancelled(#[from] StepCancelled),
 
-    /// Cooperative cancellation interrupted stdio MCP preflight.
+    /// Cooperative cancellation interrupted MCP preflight.
     #[error(transparent)]
     PreflightInterrupted(#[from] McpPreflightInterrupted),
 }
@@ -445,6 +445,11 @@ pub trait CliHarnessHooks: Send + Sync {
     }
 
     fn speaks_modern_mcp(&self) -> bool {
+        false
+    }
+
+    /// Whether the agent can use its own login on a remote MCP server (docs/adr/0035).
+    fn signs_in_to_mcp(&self) -> bool {
         false
     }
 
@@ -1486,8 +1491,9 @@ pub fn run_cli_attempt<H: CliHarnessHooks + ?Sized>(
                 cwd: Some(Path::new(&ctx.workdir)),
                 timeout: ctx.timeout as f64,
                 speaks_modern: harness.speaks_modern_mcp(),
+                signs_in: harness.signs_in_to_mcp(),
             };
-            mcp::preflight_stdio_servers(servers, opts)?;
+            mcp::preflight_servers(servers, opts)?;
         }
     }
 

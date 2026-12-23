@@ -12,7 +12,7 @@ use tempfile::TempDir;
 
 use common::{
     echo_server_fixture, global_lock, mcp_stdio, python_bin, run_context, write_python_cli,
-    EnvGuard,
+    EnvGuard, FakeHttpMcp,
 };
 
 /// Write a fake `opencode` executable handling `--version`, `import`, and `run`.
@@ -324,7 +324,8 @@ fn opencode_mcp_staging_longest_prefix_and_disabled_user_server() {
     let echo_arg = echo_py.to_string_lossy().into_owned();
     let mut mail_srv = mcp_stdio(python_bin(), vec![&echo_arg]);
     mail_srv.env.insert("K".to_string(), "v".to_string());
-    let mut archive_srv = McpServer::remote("http", "https://x/mcp");
+    let http = FakeHttpMcp::healthy();
+    let mut archive_srv = McpServer::remote("http", &http.url);
     archive_srv.headers.insert("A".to_string(), "b".to_string());
 
     let mut servers = IndexMap::new();
@@ -362,7 +363,7 @@ fn opencode_mcp_staging_longest_prefix_and_disabled_user_server() {
             },
             "mail.archive": {
                 "type": "remote",
-                "url": "https://x/mcp",
+                "url": http.url,
                 "headers": {"A": "b"}
             }
         })

@@ -262,6 +262,14 @@ mcp:
   exiting, or unresponsive server stops the run with a configuration error
   rather than producing a task score. Servers removed by `--ablate` aren't
   checked.
+- **Remote servers get one `initialize` request.** The run stops with a
+  configuration error when a remote server is unreachable or keeps answering
+  5xx after three retries, refuses the connection with a 401 or 403, or doesn't
+  answer like an MCP server. On `claude-code`, a 401 or 403 from a server with no
+  `Authorization` header passes, because the agent may sign in with your own
+  OAuth login. The check is skipped when `HTTP_PROXY`, `HTTPS_PROXY` or
+  `ALL_PROXY` is set. A redirect, a 429 or a certificate Caliper doesn't trust
+  also passes, because the agent may still connect.
 - **Backend support varies.** See
   [MCP support by backend](backends.md#mcp-support-by-backend).
 

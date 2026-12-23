@@ -11,7 +11,7 @@ use tempfile::TempDir;
 
 use common::{
     echo_server_fixture, global_lock, mcp_stdio, python_bin, run_context, write_python_cli,
-    write_skill, EnvGuard,
+    write_skill, EnvGuard, FakeHttpMcp,
 };
 
 fn fixture_path(rel: &str) -> PathBuf {
@@ -429,7 +429,8 @@ fn antigravity_mcp_config_and_user_customizations_direct_children_and_precedence
     // 1. Isolated MCP staging + stdio preflight
     let echo_py = echo_server_fixture();
     let echo_arg = echo_py.to_string_lossy().into_owned();
-    let mut remote_srv = McpServer::remote("http", "https://x/mcp");
+    let http = FakeHttpMcp::healthy();
+    let mut remote_srv = McpServer::remote("http", &http.url);
     remote_srv.headers.insert(
         "Authorization".to_string(),
         "Bearer ${AGY_TEST_MCP_TOKEN}".to_string(),
@@ -452,7 +453,7 @@ fn antigravity_mcp_config_and_user_customizations_direct_children_and_precedence
         json!({
             "mcpServers": {
                 "echo": {"command": python_bin(), "args": [echo_arg]},
-                "remote": {"url": "https://x/mcp", "headers": {"Authorization": "Bearer s3cret"}}
+                "remote": {"url": http.url, "headers": {"Authorization": "Bearer s3cret"}}
             }
         })
     );

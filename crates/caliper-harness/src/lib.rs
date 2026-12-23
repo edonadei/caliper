@@ -12,6 +12,7 @@ pub mod environment;
 pub mod history;
 pub mod judge;
 pub mod mcp;
+mod mcp_remote;
 pub mod runner;
 pub mod user_layer;
 

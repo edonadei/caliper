@@ -11,7 +11,7 @@ use tempfile::TempDir;
 
 use common::{
     echo_server_fixture, global_lock, python_bin, run_context, skill_ref, write_python_cli,
-    write_skill, EnvGuard,
+    write_skill, EnvGuard, FakeHttpMcp,
 };
 
 fn write_script(dir: &Path, name: &str, record: &Path, mode: &Path, body: &str) -> PathBuf {
@@ -252,7 +252,8 @@ RECORD_FILE.write_text(json.dumps({
     stdio.args = vec![echo.to_string_lossy().into_owned()];
     servers.insert("echo".to_string(), stdio);
 
-    let mut remote = McpServer::remote("http", "https://mcp.example.com/gdrive");
+    let http = FakeHttpMcp::healthy();
+    let mut remote = McpServer::remote("http", &http.url);
     remote.headers.insert(
         "Authorization".to_string(),
         "Bearer ${MCP_TOKEN}".to_string(),
@@ -271,7 +272,7 @@ RECORD_FILE.write_text(json.dumps({
     assert!(cfg["mcp_servers"].get("echo").is_some());
     assert_eq!(
         cfg["mcp_servers"]["gdrive"]["url"].as_str(),
-        Some("https://mcp.example.com/gdrive")
+        Some(http.url.as_str())
     );
     assert_eq!(
         cfg["mcp_servers"]["gdrive"]["headers"]["Authorization"].as_str(),

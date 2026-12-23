@@ -445,7 +445,7 @@ error, never a silent no-op.
 - **Remote OAuth** isn't supported for declared `mcp:` servers on `codex`, `pi`,
   `hermes`, `antigravity` or `opencode`: it needs an interactive browser flow
   the harness can't drive.
-- **A stdio server that speaks only MCP 2026-07-28** works only on `claude-code`
+- **A server that speaks only MCP 2026-07-28** works only on `claude-code`
   2.1.292 or later. On `codex`, `pi`, `hermes`, `antigravity` and `opencode`, the preflight stops the run with a
   configuration error
   ([ADR 0035](adr/0035-mcp-preflight-gates-modern-only-servers-on-the-backend.md)).

@@ -1,4 +1,4 @@
-//! Shared MCP path anchoring, secret interpolation, merging, and stdio preflight (docs/adr/0009, 0011, 0035).
+//! Shared MCP path anchoring, secret interpolation, merging, and preflight (docs/adr/0009, 0011, 0035).
 
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, BufReader, Write};
@@ -15,10 +15,11 @@ use serde_json::{json, Map, Value};
 use thiserror::Error;
 
 use crate::base::HarnessError;
+use crate::mcp_remote::{self, RemoteClient};
 use crate::path_util::resolve_path;
 
 const KNOWN_VERSIONS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
-const MODERN_VERSION: &str = "2026-07-28";
+pub(crate) const MODERN_VERSION: &str = "2026-07-28";
 const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0; // 2^53 - 1
 
 fn env_var_re() -> &'static Regex {
@@ -26,7 +27,7 @@ fn env_var_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}").expect("valid env var regex"))
 }
 
-/// Cooperative cancellation while checking a declared stdio MCP server.
+/// Cooperative cancellation while checking a declared MCP server.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[error("MCP preflight interrupted")]
 pub struct McpPreflightInterrupted;
@@ -225,7 +226,7 @@ pub fn merge_user_servers(
     merged
 }
 
-/// Options controlling stdio MCP server preflight.
+/// Options controlling MCP server preflight.
 #[derive(Debug, Clone, Copy)]
 pub struct PreflightOptions<'a> {
     pub extra_path: &'a [String],
@@ -233,6 +234,8 @@ pub struct PreflightOptions<'a> {
     pub cwd: Option<&'a Path>,
     pub timeout: f64,
     pub speaks_modern: bool,
+    /// The agent can sign in to a remote server itself, so a 401 may not be a failure.
+    pub signs_in: bool,
 }
 
 impl Default for PreflightOptions<'_> {
@@ -243,12 +246,13 @@ impl Default for PreflightOptions<'_> {
             cwd: None,
             timeout: 15.0,
             speaks_modern: false,
+            signs_in: false,
         }
     }
 }
 
-/// Verify each local stdio MCP server speaks MCP before the agent starts (docs/adr/0035).
-pub fn preflight_stdio_servers(
+/// Verify each declared MCP server answers before the agent starts (docs/adr/0035).
+pub fn preflight_servers(
     declared: &IndexMap<String, McpServer>,
     options: PreflightOptions<'_>,
 ) -> Result<(), HarnessError> {
@@ -261,6 +265,11 @@ pub fn preflight_stdio_servers(
             return Err(HarnessError::PreflightInterrupted(McpPreflightInterrupted));
         }
         if server.is_remote {
+            let client = RemoteClient {
+                speaks_modern: options.speaks_modern,
+                signs_in: options.signs_in,
+            };
+            mcp_remote::check(server, name, options.env, client, deadline)?;
             continue;
         }
 
@@ -322,7 +331,7 @@ fn client_info() -> Value {
     json!({"name": "caliper-preflight", "version": "1"})
 }
 
-fn init_params() -> Value {
+pub(crate) fn init_params() -> Value {
     json!({
         "protocolVersion": "2025-03-26",
         "capabilities": {},

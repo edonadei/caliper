@@ -54,3 +54,26 @@ revision does not allow: a `resultType` other than `complete`, a `ttlMs` that
 is not a whole number from 0 to 2^53 − 1, or a `cacheScope` other than `public`
 or `private`. Each of these made Claude Code drop the tools. So did `error:
 null` beside the result, which preflight still rejects.
+
+## Amendment: a remote server is checked with one `initialize`
+
+Preflight skipped `http` and `sse` servers, so a dead URL or a wrong token cost
+the agent its tools and scored as a task failure. It now sends each remote
+server one `initialize` and stops the run only on a failure the agent would hit
+too. When the answer proves nothing, the server passes, because stopping a run
+that would have worked is worse than the old behaviour.
+
+- **Down.** An unreachable server, a timeout or a 5xx is retried three times, as
+  Claude Code does, before the run stops.
+- **401 or 403.** Stops the run, except on a backend that declares
+  `signs_in_to_mcp` when the spec sets no `Authorization` header. Claude Code can
+  then use the user's OAuth login. With that header set it reports a failed
+  connection and never falls back to OAuth.
+- **2026-07-28 only.** Such a server rejects `initialize` with -32601 or an error
+  from -32020 to -32022. That passes only with `speaks_modern_mcp`.
+- **Not judged.** Redirects, 429, certificates outside Caliper's bundled roots,
+  and any run with a proxy variable set.
+
+The tool list isn't checked, so a remote server whose 2026-07-28 `tools/list` is
+malformed still gets through. Checking it means speaking both revisions over
+HTTP; do that if it ever costs someone a run.
