@@ -444,7 +444,8 @@ error, never a silent no-op.
   so it sees only the declared set.
 - **Remote OAuth** isn't supported for declared `mcp:` servers on `codex`, `pi`,
   `hermes`, `antigravity` or `opencode`: it needs an interactive browser flow
-  the harness can't drive.
+  the harness can't drive. On `pi`, a login you already have for the same server
+  is copied in when your customizations are loaded.
 - **A server that speaks only MCP 2026-07-28** works only on `claude-code`
   2.1.292 or later. On `codex`, `pi`, `hermes`, `antigravity` and `opencode`, the preflight stops the run with a
   configuration error

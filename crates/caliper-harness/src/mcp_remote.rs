@@ -1,18 +1,19 @@
 //! Remote (`http`/`sse`) MCP preflight: one `initialize` request that fails only on
 //! what would also cost the agent its tools (docs/adr/0035).
 
-use std::collections::BTreeMap;
 use std::error::Error as _;
 use std::io::{BufRead, BufReader};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use caliper_runtime::cancel;
 use serde_json::{json, Value};
 use ureq::{Agent, ErrorKind, Request, Response, Transport};
 
 use crate::base::HarnessError;
-use crate::mcp::{init_params, McpPreflightInterrupted, ResolvedMcpServer, MODERN_VERSION};
+use crate::mcp::{
+    init_params, modern_meta, server_error, stop_if_cancelled, PreflightOptions, ResolvedMcpServer,
+    SseMcp, MODERN_VERSION,
+};
 
 const RETRY_DELAYS: [Duration; 3] = [
     Duration::from_millis(500),
@@ -23,11 +24,12 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const POLL: Duration = Duration::from_millis(50);
 const PROXY_VARS: [&str; 3] = ["http_proxy", "https_proxy", "all_proxy"];
 
-/// How the backend's agent connects to a remote server.
+/// The part of [`PreflightOptions`] that outlives the caller on the exchange thread.
 #[derive(Clone, Copy)]
-pub(crate) struct RemoteClient {
-    pub speaks_modern: bool,
-    pub signs_in: bool,
+struct RemoteClient {
+    speaks_modern: bool,
+    sse: SseMcp,
+    signs_in: bool,
 }
 
 enum Verdict {
@@ -41,48 +43,47 @@ enum Verdict {
 pub(crate) fn check(
     server: &ResolvedMcpServer,
     name: &str,
-    env: Option<&BTreeMap<String, String>>,
-    client: RemoteClient,
+    options: &PreflightOptions<'_>,
     deadline: Instant,
 ) -> Result<(), HarnessError> {
     // Caliper doesn't follow proxy settings, so its own direct request would prove nothing.
-    if behind_proxy(env) {
+    if behind_proxy() && !is_loopback(server) {
         return Ok(());
     }
-    let fail = |detail: String| {
-        Err(HarnessError::Configuration(format!(
-            "MCP server '{name}' {detail}"
-        )))
+    let client = RemoteClient {
+        speaks_modern: options.speaks_modern,
+        sse: options.sse,
+        signs_in: options.signs_in,
     };
     let mut delays = RETRY_DELAYS.iter();
     loop {
         match attempt(server, client, deadline)? {
             Verdict::Pass => return Ok(()),
-            Verdict::Broken(detail) => return fail(detail),
+            Verdict::Broken(detail) => return Err(server_error(name, &detail)),
             Verdict::Transient(detail) => match delays.next() {
                 Some(&delay) if Instant::now() + delay < deadline => pause(delay)?,
-                _ => return fail(detail),
+                _ => return Err(server_error(name, &detail)),
             },
         }
     }
 }
 
-fn behind_proxy(env: Option<&BTreeMap<String, String>>) -> bool {
-    let is_proxy = |key: &str, value: &str| {
-        !value.is_empty() && PROXY_VARS.iter().any(|var| key.eq_ignore_ascii_case(var))
-    };
-    match env {
-        Some(env) => env.iter().any(|(k, v)| is_proxy(k, v)),
-        None => std::env::vars_os()
-            .any(|(k, v)| is_proxy(&k.to_string_lossy(), v.to_string_lossy().as_ref())),
-    }
+/// Reads the host's variables: attempts get none, but an agent can take its proxy from
+/// its own settings file.
+fn behind_proxy() -> bool {
+    std::env::vars_os().any(|(key, value)| {
+        !value.is_empty()
+            && PROXY_VARS
+                .iter()
+                .any(|var| key.to_string_lossy().eq_ignore_ascii_case(var))
+    })
 }
 
-fn stop_if_cancelled() -> Result<(), HarnessError> {
-    if cancel::requested() {
-        return Err(HarnessError::PreflightInterrupted(McpPreflightInterrupted));
-    }
-    Ok(())
+fn is_loopback(server: &ResolvedMcpServer) -> bool {
+    let url = server.url.as_deref().unwrap_or("");
+    ureq::get(url)
+        .request_url()
+        .is_ok_and(|u| matches!(u.host(), "localhost" | "127.0.0.1" | "[::1]"))
 }
 
 fn pause(delay: Duration) -> Result<(), HarnessError> {
@@ -105,7 +106,23 @@ fn attempt(
     let (tx, rx) = mpsc::sync_channel(1);
     let server = server.clone();
     std::thread::spawn(move || {
-        let _ = tx.send(exchange(&server, client, limit));
+        // Redirects stay unfollowed, so declared credentials never reach another host.
+        let agent = ureq::AgentBuilder::new()
+            .timeout(limit)
+            .redirects(0)
+            .build();
+        if client.sse == SseMcp::ByType && server.transport == "sse" {
+            let _ = tx.send(sse_exchange(&agent, &server, client));
+            return;
+        }
+        let (verdict, session) = exchange(&agent, &server, client);
+        let _ = tx.send(verdict);
+        if let Some(id) = session {
+            let _ = request(&agent, "DELETE", &server, "application/json")
+                .set("Mcp-Session-Id", &id)
+                .timeout(Duration::from_secs(2))
+                .call();
+        }
     });
     loop {
         stop_if_cancelled()?;
@@ -128,87 +145,165 @@ fn request(agent: &Agent, method: &str, server: &ResolvedMcpServer, accept: &str
         .request(method, url)
         .set("User-Agent", "caliper-preflight");
     for (key, value) in &server.headers {
-        req = req.set(key, value);
+        req = req.set(key, value.trim()); // agents strip a secret's trailing newline
     }
     req.set("Accept", accept)
 }
 
-fn exchange(server: &ResolvedMcpServer, client: RemoteClient, limit: Duration) -> Verdict {
-    // Redirects stay unfollowed, so declared credentials never reach another host.
-    let agent = ureq::AgentBuilder::new()
-        .timeout(limit)
-        .redirects(0)
-        .build();
-    let body = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": init_params()});
-    let sent = request(
-        &agent,
-        "POST",
-        server,
-        "application/json, text/event-stream",
-    )
-    .set("Content-Type", "application/json")
-    .send_string(&body.to_string());
-    let resp = match sent {
-        Ok(resp) | Err(ureq::Error::Status(_, resp)) => resp,
-        Err(ureq::Error::Transport(err)) => return transport_verdict(&err),
-    };
+fn post(
+    agent: &Agent,
+    server: &ResolvedMcpServer,
+    body: &Value,
+    headers: &[(&str, &str)],
+) -> Result<Response, Verdict> {
+    let mut req = request(agent, "POST", server, "application/json, text/event-stream")
+        .set("Content-Type", "application/json");
+    for (key, value) in headers {
+        req = req.set(key, value);
+    }
+    answered(req.send_string(&body.to_string()))
+}
 
+fn answered(sent: Result<Response, ureq::Error>) -> Result<Response, Verdict> {
+    match sent {
+        Ok(resp) | Err(ureq::Error::Status(_, resp)) => Ok(resp),
+        Err(ureq::Error::Transport(err)) => Err(transport_verdict(&err)),
+    }
+}
+
+/// Send `initialize`, and return the verdict with any session left to close.
+fn exchange(
+    agent: &Agent,
+    server: &ResolvedMcpServer,
+    client: RemoteClient,
+) -> (Verdict, Option<String>) {
+    let body = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": init_params()});
+    let resp = match post(agent, server, &body, &[]) {
+        Ok(resp) => resp,
+        Err(verdict) => return (verdict, None),
+    };
+    if let Some(verdict) = status_verdict(&resp, server, client) {
+        return (verdict, None);
+    }
+    let status = resp.status();
+    let session = resp.header("Mcp-Session-Id").map(str::to_string);
+    let streamed = is_event_stream(&resp);
+    let verdict = match read_reply(resp) {
+        Some(reply) if reply["result"]["protocolVersion"].is_string() => Verdict::Pass,
+        Some(reply) if reply["error"].is_object() => {
+            rejection_verdict(&reply["error"], agent, server, client)
+        }
+        _ if matches!(status, 400 | 404 | 405) && opens_sse_endpoint(agent, server) => {
+            if client.sse == SseMcp::Unsupported {
+                Verdict::Broken(
+                    "speaks only the older HTTP+SSE transport, which this backend's agent \
+                     cannot connect to."
+                        .to_string(),
+                )
+            } else {
+                Verdict::Pass
+            }
+        }
+        _ => match status {
+            200..=299 if streamed => {
+                Verdict::Transient("closed its stream before answering initialize".to_string())
+            }
+            200..=299 => Verdict::Broken(
+                "did not answer initialize with an MCP response. Check its url.".to_string(),
+            ),
+            _ => Verdict::Broken(format!(
+                "answered initialize with HTTP {status}. Check its url and headers."
+            )),
+        },
+    };
+    (verdict, session)
+}
+
+/// Open a `type: sse` server the way an agent that honours the type does: with a GET only.
+fn sse_exchange(agent: &Agent, server: &ResolvedMcpServer, client: RemoteClient) -> Verdict {
+    let resp = match answered(request(agent, "GET", server, "text/event-stream").call()) {
+        Ok(resp) => resp,
+        Err(verdict) => return verdict,
+    };
+    if let Some(verdict) = status_verdict(&resp, server, client) {
+        return verdict;
+    }
+    let status = resp.status();
+    if names_endpoint(resp) {
+        return Verdict::Pass;
+    }
+    Verdict::Broken(format!(
+        "did not open an SSE stream (HTTP {status}). Check its url, or use type: http if it \
+         speaks Streamable HTTP."
+    ))
+}
+
+/// What the status alone settles, before the body is read.
+fn status_verdict(
+    resp: &Response,
+    server: &ResolvedMcpServer,
+    client: RemoteClient,
+) -> Option<Verdict> {
     let status = resp.status();
     match status {
-        401 | 403 if client.signs_in && !declares_authorization(server) => return Verdict::Pass,
-        401 | 403 => {
-            return Verdict::Broken(format!(
-                "refused the connection with HTTP {status}. Check the credentials in its headers."
-            ))
-        }
+        401 | 403 if client.signs_in && may_need_sign_in(resp, server) => Some(Verdict::Pass),
+        401 | 403 => Some(Verdict::Broken(format!(
+            "refused the connection with HTTP {status}. Check the credentials in its headers."
+        ))),
         // Parallel attempts can trip a rate limit that the agent itself wouldn't.
-        300..=399 | 429 => return Verdict::Pass,
-        500..=599 => return Verdict::Transient(format!("answered initialize with HTTP {status}")),
-        _ => {}
+        300..=399 | 429 => Some(Verdict::Pass),
+        500..=599 => Some(Verdict::Transient(format!(
+            "answered initialize with HTTP {status}"
+        ))),
+        _ => None,
     }
+}
 
-    let session = resp.header("Mcp-Session-Id").map(str::to_string);
-    let streamed = resp.content_type() == "text/event-stream";
-    let reply = read_reply(resp, streamed);
-    if let Some(id) = session {
-        let _ = request(&agent, "DELETE", server, "application/json")
-            .set("Mcp-Session-Id", &id)
-            .timeout(Duration::from_secs(2))
-            .call();
-    }
+/// Whether the user's own login could fix a refusal. With other headers declared, such as an
+/// API key, only a server that asks for a bearer token qualifies.
+fn may_need_sign_in(resp: &Response, server: &ResolvedMcpServer) -> bool {
+    let asks_for_bearer = || {
+        resp.all("WWW-Authenticate")
+            .iter()
+            .any(|v| v.trim_start().to_ascii_lowercase().starts_with("bearer"))
+    };
+    !declares_authorization(server) && (server.headers.is_empty() || asks_for_bearer())
+}
 
-    if reply
-        .as_ref()
-        .is_some_and(|r| r["result"]["protocolVersion"].is_string())
-    {
-        return Verdict::Pass;
-    }
-    let error_code = reply.as_ref().and_then(|r| r["error"]["code"].as_i64());
+fn rejection_verdict(
+    error: &Value,
+    agent: &Agent,
+    server: &ResolvedMcpServer,
+    client: RemoteClient,
+) -> Verdict {
     // How a 2026-07-28 server turns down `initialize`: its own error range, or no such method.
-    if matches!(error_code, Some(-32022..=-32020 | -32601)) {
-        return if client.speaks_modern {
-            Verdict::Pass
-        } else {
-            Verdict::Broken(format!(
-                "rejected initialize. It may speak only MCP {MODERN_VERSION}, which this \
-                 backend's agent cannot connect to."
-            ))
-        };
-    }
-    if matches!(status, 400 | 404 | 405) && opens_sse_endpoint(&agent, server) {
+    let modern = matches!(error["code"].as_i64(), Some(-32022..=-32020 | -32601));
+    if client.speaks_modern && (modern || discovers_modern(agent, server)) {
         return Verdict::Pass;
     }
-    match status {
-        200..=299 if streamed && reply.is_none() => {
-            Verdict::Transient("closed its stream before answering initialize".to_string())
-        }
-        200..=299 => Verdict::Broken(
-            "did not answer initialize with an MCP response. Check its url.".to_string(),
-        ),
-        _ => Verdict::Broken(format!(
-            "answered initialize with HTTP {status}. Check its url and headers."
-        )),
+    if modern && !client.speaks_modern {
+        return Verdict::Broken(format!(
+            "rejected initialize. It may speak only MCP {MODERN_VERSION}, which this backend's \
+             agent cannot connect to."
+        ));
     }
+    Verdict::Broken(format!("rejected initialize with error {}", error["code"]))
+}
+
+/// A 2026-07-28 server may turn down `initialize` with any error, so ask it directly.
+fn discovers_modern(agent: &Agent, server: &ResolvedMcpServer) -> bool {
+    let body = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "server/discover", "params": {"_meta": modern_meta()},
+    });
+    let headers = [
+        ("MCP-Protocol-Version", MODERN_VERSION),
+        ("Mcp-Method", "server/discover"),
+    ];
+    post(agent, server, &body, &headers)
+        .ok()
+        .and_then(read_reply)
+        .and_then(|r| r["result"]["supportedVersions"].as_array().cloned())
+        .is_some_and(|versions| versions.iter().any(|v| v == MODERN_VERSION))
 }
 
 fn declares_authorization(server: &ResolvedMcpServer) -> bool {
@@ -225,15 +320,22 @@ fn transport_verdict(err: &Transport) -> Verdict {
         ErrorKind::InvalidUrl | ErrorKind::UnknownScheme | ErrorKind::BadHeader => {
             Verdict::Broken("has an invalid url or header".to_string())
         }
-        // The agent may trust a private CA that Caliper's bundled roots don't include.
+        _ if cause.contains("certificate expired") => {
+            Verdict::Broken("has an expired TLS certificate".to_string())
+        }
+        // The agent may trust a certificate that Caliper's bundled roots can't verify.
         _ if cause.contains("invalid peer certificate") => Verdict::Pass,
         kind if cause.is_empty() => Verdict::Transient(format!("could not be reached: {kind}")),
         kind => Verdict::Transient(format!("could not be reached: {kind} ({cause})")),
     }
 }
 
-fn read_reply(resp: Response, streamed: bool) -> Option<Value> {
-    if !streamed {
+fn is_event_stream(resp: &Response) -> bool {
+    resp.content_type() == "text/event-stream"
+}
+
+fn read_reply(resp: Response) -> Option<Value> {
+    if !is_event_stream(&resp) {
         return serde_json::from_str(&resp.into_string().ok()?).ok();
     }
     let mut data = String::new();
@@ -256,10 +358,13 @@ fn read_reply(resp: Response, streamed: bool) -> Option<Value> {
 
 /// The 2024-11-05 transport refuses the POST and names its real endpoint on a GET stream.
 fn opens_sse_endpoint(agent: &Agent, server: &ResolvedMcpServer) -> bool {
-    let Ok(resp) = request(agent, "GET", server, "text/event-stream").call() else {
-        return false;
-    };
-    resp.content_type() == "text/event-stream"
+    request(agent, "GET", server, "text/event-stream")
+        .call()
+        .is_ok_and(names_endpoint)
+}
+
+fn names_endpoint(resp: Response) -> bool {
+    is_event_stream(&resp)
         && BufReader::new(resp.into_reader())
             .lines()
             .map_while(Result::ok)

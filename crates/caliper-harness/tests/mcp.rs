@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use caliper_core::McpServer;
 use caliper_harness::mcp::{
     interpolate, preflight_servers, resolve_declared_paths, resolve_servers,
-    McpPreflightInterrupted, PreflightOptions,
+    McpPreflightInterrupted, PreflightOptions, SseMcp,
 };
 use caliper_harness::HarnessError;
 use caliper_runtime::cancel;
@@ -524,8 +524,13 @@ fn preflight_remote_accepts_json_and_sse_and_closes_the_session() {
         headers.push(("Mcp-Session-Id", "s1".to_string()));
         (200, headers, HTTP_INIT.to_string())
     });
-    let servers = remote(&http.url, &[("Authorization", "Bearer tok")]);
+    let servers = remote(&http.url, &[("Authorization", "Bearer tok\n")]);
     preflight_servers(&servers, PreflightOptions::default()).unwrap();
+    // The session is closed after the verdict, so a slow DELETE can't hold up the run.
+    let start = Instant::now();
+    while http.calls().len() < 2 && start.elapsed() < Duration::from_secs(5) {
+        thread::sleep(Duration::from_millis(10));
+    }
     let calls = http.calls();
     let methods: Vec<&str> = calls.iter().map(|c| c.method.as_str()).collect();
     assert_eq!(methods, ["POST", "DELETE"]);
@@ -650,6 +655,23 @@ fn preflight_remote_tells_an_old_sse_server_from_a_wrong_url() {
         _ => (405, vec![], String::new()),
     });
     preflight_servers(&remote(&old_sse.url, &[]), opts).unwrap();
+    let streamable_only = PreflightOptions {
+        sse: SseMcp::Unsupported,
+        ..opts
+    };
+    let err = preflight_servers(&remote(&old_sse.url, &[]), streamable_only).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("speaks only the older HTTP+SSE transport"),
+        "{err}"
+    );
+
+    let rejected = r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"no"}}"#;
+    let err = preflight_reply((200, json_type(), rejected.to_string()), opts).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "MCP server 'gdrive' rejected initialize with error -32602"
+    );
 
     let err = preflight_reply((404, vec![], String::new()), opts).unwrap_err();
     assert_eq!(
@@ -679,8 +701,19 @@ fn preflight_remote_passes_what_it_cannot_judge() {
     preflight_servers(&remote(&redirect.url, &[]), opts).unwrap();
     assert!(elsewhere.calls().is_empty(), "redirect was followed");
 
+    // A real run passes the attempt's environment, which never holds the host's proxy.
     env.set("HTTPS_PROXY", "http://proxy.internal:3128");
-    preflight_servers(&remote(&closed_port_url(), &[]), opts).unwrap();
+    let attempt_env = std::collections::BTreeMap::new();
+    let in_a_run = PreflightOptions {
+        env: Some(&attempt_env),
+        ..opts
+    };
+    preflight_servers(&remote("https://nope.invalid/mcp", &[]), in_a_run).unwrap();
+    let short = PreflightOptions {
+        timeout: 0.5,
+        ..in_a_run
+    };
+    preflight_servers(&remote(&closed_port_url(), &[]), short).unwrap_err();
 }
 
 #[test]
@@ -702,4 +735,87 @@ fn preflight_remote_stalled_server_yields_to_cancellation() {
         Err(HarnessError::PreflightInterrupted(McpPreflightInterrupted))
     );
     assert!(start.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
+fn preflight_remote_api_key_refusal_passes_only_when_the_server_offers_bearer_auth() {
+    let _lock = global_lock();
+    cancel::reset();
+    let _env = without_proxy();
+    let signs_in = PreflightOptions {
+        signs_in: true,
+        ..Default::default()
+    };
+    let key = [("X-Api-Key", "s3cr3t")];
+
+    let http = FakeHttpMcp::new(|_| (401, vec![], String::new()));
+    let err = preflight_servers(&remote(&http.url, &key), signs_in).unwrap_err();
+    assert!(err.to_string().contains("HTTP 401"), "{err}");
+
+    let bearer = vec![("WWW-Authenticate", "Bearer realm=\"x\"".to_string())];
+    let http = FakeHttpMcp::new(move |_| (401, bearer.clone(), String::new()));
+    preflight_servers(&remote(&http.url, &key), signs_in).unwrap();
+}
+
+#[test]
+fn preflight_remote_asks_a_server_that_rejects_initialize_whether_it_is_modern() {
+    let _lock = global_lock();
+    cancel::reset();
+    let _env = without_proxy();
+    let http = FakeHttpMcp::new(|call| {
+        let modern = call.header("MCP-Protocol-Version") == Some("2026-07-28")
+            && call.header("Mcp-Method") == Some("server/discover");
+        let reply = if modern {
+            r#""result":{"supportedVersions":["2026-07-28"],"capabilities":{}}"#
+        } else {
+            r#""error":{"code":-32602,"message":"no"}"#
+        };
+        let status = if modern { 200 } else { 400 };
+        (
+            status,
+            json_type(),
+            format!(r#"{{"jsonrpc":"2.0","id":1,{reply}}}"#),
+        )
+    });
+    let servers = remote(&http.url, &[]);
+    let modern = PreflightOptions {
+        speaks_modern: true,
+        ..Default::default()
+    };
+    preflight_servers(&servers, modern).unwrap();
+    let err = preflight_servers(&servers, PreflightOptions::default()).unwrap_err();
+    assert!(err.to_string().contains("error -32602"), "{err}");
+}
+
+#[test]
+fn preflight_remote_opens_a_declared_sse_server_with_a_get_when_the_agent_does() {
+    let _lock = global_lock();
+    cancel::reset();
+    let _env = without_proxy();
+    let by_type = PreflightOptions {
+        sse: SseMcp::ByType,
+        ..Default::default()
+    };
+    let declared_sse =
+        |url: &str| IndexMap::from([("old".to_string(), McpServer::remote("sse", url))]);
+
+    let sse_only = FakeHttpMcp::new(|call| match call.method.as_str() {
+        "GET" => (
+            200,
+            vec![("Content-Type", "text/event-stream".to_string())],
+            "event: endpoint\ndata: /messages\n\n".to_string(),
+        ),
+        _ => (403, vec![], String::new()),
+    });
+    preflight_servers(&declared_sse(&sse_only.url), by_type).unwrap();
+    assert_eq!(sse_only.calls().len(), 1);
+
+    let streamable = FakeHttpMcp::new(|call| match call.method.as_str() {
+        "POST" => (200, json_type(), HTTP_INIT.to_string()),
+        _ => (405, vec![], String::new()),
+    });
+    let err = preflight_servers(&declared_sse(&streamable.url), by_type).unwrap_err();
+    assert!(err.to_string().contains("use type: http"), "{err}");
+    // Every other backend ignores the type and speaks Streamable HTTP first.
+    preflight_servers(&declared_sse(&streamable.url), PreflightOptions::default()).unwrap();
 }

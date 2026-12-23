@@ -15,7 +15,7 @@ use serde_json::{json, Map, Value};
 use thiserror::Error;
 
 use crate::base::HarnessError;
-use crate::mcp_remote::{self, RemoteClient};
+use crate::mcp_remote;
 use crate::path_util::resolve_path;
 
 const KNOWN_VERSIONS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
@@ -226,6 +226,16 @@ pub fn merge_user_servers(
     merged
 }
 
+/// How a backend's agent reaches a server on the older HTTP+SSE transport.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SseMcp {
+    Unsupported,
+    /// Tries Streamable HTTP first, whatever the spec's `type`.
+    Fallback,
+    /// Goes straight to SSE for `type: sse`, and falls back to it for `type: http`.
+    ByType,
+}
+
 /// Options controlling MCP server preflight.
 #[derive(Debug, Clone, Copy)]
 pub struct PreflightOptions<'a> {
@@ -234,7 +244,8 @@ pub struct PreflightOptions<'a> {
     pub cwd: Option<&'a Path>,
     pub timeout: f64,
     pub speaks_modern: bool,
-    /// The agent can sign in to a remote server itself, so a 401 may not be a failure.
+    pub sse: SseMcp,
+    /// The agent can sign in to a remote server itself, so a 401 or 403 may not be a failure.
     pub signs_in: bool,
 }
 
@@ -246,6 +257,7 @@ impl Default for PreflightOptions<'_> {
             cwd: None,
             timeout: 15.0,
             speaks_modern: false,
+            sse: SseMcp::Fallback,
             signs_in: false,
         }
     }
@@ -261,15 +273,9 @@ pub fn preflight_servers(
     let resolved = resolve_servers(Some(declared))?;
 
     for (name, server) in &resolved {
-        if cancel::requested() {
-            return Err(HarnessError::PreflightInterrupted(McpPreflightInterrupted));
-        }
+        stop_if_cancelled()?;
         if server.is_remote {
-            let client = RemoteClient {
-                speaks_modern: options.speaks_modern,
-                signs_in: options.signs_in,
-            };
-            mcp_remote::check(server, name, options.env, client, deadline)?;
+            mcp_remote::check(server, name, &options, deadline)?;
             continue;
         }
 
@@ -327,6 +333,17 @@ pub fn preflight_servers(
     Ok(())
 }
 
+pub(crate) fn stop_if_cancelled() -> Result<(), HarnessError> {
+    if cancel::requested() {
+        return Err(HarnessError::PreflightInterrupted(McpPreflightInterrupted));
+    }
+    Ok(())
+}
+
+pub(crate) fn server_error(name: &str, detail: &str) -> HarnessError {
+    HarnessError::Configuration(format!("MCP server '{name}' {detail}"))
+}
+
 fn client_info() -> Value {
     json!({"name": "caliper-preflight", "version": "1"})
 }
@@ -339,7 +356,7 @@ pub(crate) fn init_params() -> Value {
     })
 }
 
-fn modern_meta() -> Value {
+pub(crate) fn modern_meta() -> Value {
     json!({
         "io.modelcontextprotocol/protocolVersion": MODERN_VERSION,
         "io.modelcontextprotocol/clientInfo": client_info(),
@@ -493,7 +510,7 @@ impl Session {
     }
 
     fn fail(&self, detail: &str) -> HarnessError {
-        HarnessError::Configuration(format!("MCP server '{}' {detail}", self.name))
+        server_error(&self.name, detail)
     }
 
     fn unsupported(&self, supported: Option<&Value>) -> HarnessError {

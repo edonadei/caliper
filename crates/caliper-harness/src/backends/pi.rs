@@ -21,7 +21,7 @@ use crate::base::{
 };
 use crate::cli_config::{CliConfig, Codec, PI_CODING_AGENT_DIR};
 use crate::history::{PiSessionFormat, PlantedSession, SessionFormat};
-use crate::mcp::ResolvedMcpServer;
+use crate::mcp::{ResolvedMcpServer, SseMcp};
 
 const PROVIDER_DIAGNOSIS: &str =
     "pi cannot run with the current provider/credential configuration.\n\n\
@@ -692,6 +692,14 @@ impl CliHarnessHooks for PiHooks {
 
     fn supports_mcp(&self) -> bool {
         true
+    }
+
+    fn sse_mcp(&self) -> SseMcp {
+        SseMcp::Unsupported
+    }
+
+    fn signs_in_to_mcp(&self, ctx: &RunContext) -> bool {
+        ctx.user_customizations // copies the user's mcp-auth.json into the attempt
     }
 
     fn cli_config(&self) -> Option<CliConfig> {

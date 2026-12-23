@@ -18,6 +18,7 @@ use crate::base::{
 };
 use crate::cli_config::{CliConfig, Codec};
 use crate::history::PlantedSession;
+use crate::mcp::SseMcp;
 use crate::path_util::home_dir;
 
 /// Protobuf steps in agy's own SQLite format, no import path (docs/adr/0036).
@@ -436,6 +437,10 @@ impl CliHarnessHooks for AntigravityHooks {
 
     fn supports_mcp(&self) -> bool {
         true
+    }
+
+    fn sse_mcp(&self) -> SseMcp {
+        SseMcp::Unsupported
     }
 
     fn cli_config(&self) -> Option<CliConfig> {
