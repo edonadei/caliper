@@ -540,6 +540,9 @@ impl CliHarnessHooks for AntigravityHooks {
         vec![
             self.attempt_config_home(ctx)
                 .join("antigravity-cli/settings.json"),
+            // Empty marker file: agy skips the keyring login when it is missing.
+            self.attempt_config_home(ctx)
+                .join("antigravity-unified-session"),
             adc,
         ]
     }
