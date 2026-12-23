@@ -14,8 +14,6 @@
 
 <p align="center">
   <a href="https://github.com/edonadei/caliper/releases"><img src="https://img.shields.io/github/v/release/edonadei/caliper" alt="Release"></a>
-  <a href="https://www.npmjs.com/package/caliper-eval"><img src="https://img.shields.io/npm/v/caliper-eval" alt="Caliper on npm"></a>
-  <a href="https://pypi.org/project/caliper-eval/"><img src="https://img.shields.io/pypi/v/caliper-eval.svg" alt="Caliper on PyPI"></a>
   <a href="https://skills.sh/edonadei/caliper"><img src="https://skills.sh/b/edonadei/caliper" alt="Caliper on skills.sh"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT license"></a>
   <a href="https://github.com/hesreallyhim/awesome-claude-code"><img src="https://awesome.re/mentioned-badge.svg" alt="Mentioned in Awesome Claude Code"></a>
