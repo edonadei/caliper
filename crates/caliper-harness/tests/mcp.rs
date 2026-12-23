@@ -603,7 +603,12 @@ fn preflight_remote_retries_transient_failures_and_reports_a_down_server() {
         ..Default::default()
     };
     let down = remote(&closed_port_url(), &[("Authorization", "Bearer s3cr3t")]);
-    let err = preflight_servers(&down, short).unwrap_err().to_string();
+    // Windows takes about 2 seconds to refuse a closed port, so leave room for every retry.
+    let patient = PreflightOptions {
+        timeout: 30.0,
+        ..Default::default()
+    };
+    let err = preflight_servers(&down, patient).unwrap_err().to_string();
     assert!(
         err.starts_with("MCP server 'gdrive' could not be reached: Connection Failed"),
         "{err}"
