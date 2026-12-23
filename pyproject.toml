@@ -33,7 +33,7 @@ dependencies = []
 Homepage = "https://github.com/edonadei/caliper"
 Repository = "https://github.com/edonadei/caliper"
 Issues = "https://github.com/edonadei/caliper/issues"
-Skills = "https://clawhub.ai/edonadei/evaluate-skill"
+Skills = "https://skills.sh/edonadei/caliper"
 
 [tool.maturin]
 bindings = "bin"

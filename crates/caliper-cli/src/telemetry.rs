@@ -1,4 +1,4 @@
-//! Opt-out anonymous command counts (docs/adr/0042-usage-telemetry-is-opt-out-after-a-notice.md).
+//! Opt-in anonymous command counts (docs/adr/0053-usage-telemetry-is-opt-in.md).
 
 use std::fs;
 use std::io::{self, Write};
@@ -20,13 +20,10 @@ pub const POSTHOG_HOSTS: &[&str] = &["https://eu.i.posthog.com", "https://us.i.p
 /// Maximum time a command waits for background telemetry delivery after preparing the payload.
 pub const DELIVERY_BUDGET_SECONDS: f64 = 0.2;
 
-/// Product commands that may emit a telemetry event.
+/// Product commands that may emit a telemetry event when opted in.
 pub const COMMANDS: &[&str] = &[
     "run", "report", "compare", "list", "validate", "login", "logout",
 ];
-
-/// One-time notice printed to stderr on the first product command with no saved preference.
-pub const NOTICE: &str = "Caliper collects anonymous usage metrics: the command, Caliper version, OS family, backend, outcome and a duration bucket. No prompts, outputs, paths, skill or model names, arguments or IDs are sent. Nothing was sent for this command.\nOpt out with `caliper telemetry disable` or CALIPER_TELEMETRY_DISABLED=1. Details: https://github.com/edonadei/caliper/blob/main/docs/telemetry.md";
 
 /// Shared anonymous distinct ID used by every Caliper installation.
 pub const DISTINCT_ID: &str = "caliper-anonymous";
@@ -57,9 +54,9 @@ fn is_valid_token(token: &str) -> bool {
 
 /// Read the saved telemetry preference from the given config directory.
 ///
-/// Returns `None` if `telemetry.json` does not exist yet, `Some(true)` only when the file
-/// contains a JSON object with `"enabled": true`, and `Some(false)` for any other value or
-/// unreadable/malformed file.
+/// `Some(true)` needs both `"enabled": true` and `"opt_in": true`. A bare `"enabled": true` was
+/// saved by the first-run notice of releases before ADR 0053, so it reads as `None`, like a
+/// missing file. Any other value, or an unreadable file, is `Some(false)`.
 pub fn preference_in(dir: &Path) -> Option<bool> {
     let path = dir.join("telemetry.json");
     let raw = match fs::read_to_string(&path) {
@@ -71,12 +68,10 @@ pub fn preference_in(dir: &Path) -> Option<bool> {
         Ok(val) => val,
         Err(_) => return Some(false),
     };
-    let enabled = parsed
-        .as_object()
-        .and_then(|map| map.get("enabled"))
-        .and_then(Value::as_bool)
-        == Some(true);
-    Some(enabled)
+    if parsed.get("enabled") != Some(&Value::Bool(true)) {
+        return Some(false);
+    }
+    (parsed.get("opt_in") == Some(&Value::Bool(true))).then_some(true)
 }
 
 /// Read the saved telemetry preference from Caliper's per-user config directory.
@@ -84,12 +79,16 @@ pub fn preference() -> Option<bool> {
     preference_in(&config_home())
 }
 
-/// Atomically persist `{"enabled": value}` to `telemetry.json` in `dir`.
+/// Atomically persist the user's explicit choice to `telemetry.json` in `dir`.
 pub fn set_enabled_in(dir: &Path, value: bool) -> io::Result<()> {
     fs::create_dir_all(dir)?;
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-    let body = serde_json::to_string(&json!({ "enabled": value }))
-        .map_err(|err| io::Error::other(err.to_string()))?;
+    let choice = if value {
+        json!({ "enabled": true, "opt_in": true })
+    } else {
+        json!({ "enabled": false })
+    };
+    let body = serde_json::to_string(&choice).map_err(|err| io::Error::other(err.to_string()))?;
     tmp.write_all(body.as_bytes())?;
     tmp.flush()?;
     tmp.persist(dir.join("telemetry.json"))
@@ -97,7 +96,7 @@ pub fn set_enabled_in(dir: &Path, value: bool) -> io::Result<()> {
     Ok(())
 }
 
-/// Atomically persist `{"enabled": value}` in Caliper's per-user config directory.
+/// Atomically persist the user's explicit choice in Caliper's per-user config directory.
 pub fn set_enabled(value: bool) -> io::Result<()> {
     set_enabled_in(&config_home(), value)
 }
@@ -299,18 +298,16 @@ fn post_default(host: &str, body: &[u8]) {
 pub struct RecordContext<'a> {
     pub config_dir: &'a Path,
     pub forced_off: bool,
-    pub in_ci: bool,
     pub destination: Option<(String, String)>,
     pub caliper_version: Option<&'a str>,
     pub budget: Duration,
-    pub notice_writer: &'a mut dyn Write,
 }
 
-/// Emit one anonymous command event using explicit configuration and optional custom sender.
+/// Emit one anonymous command event if opted in, using an optional custom sender.
 ///
-/// Never panics and never surfaces errors to callers.
+/// Never panics, never writes preferences implicitly, and never surfaces errors.
 pub fn record_with(
-    ctx: &mut RecordContext<'_>,
+    ctx: &RecordContext<'_>,
     command: &str,
     outcome: &str,
     seconds: f64,
@@ -321,12 +318,7 @@ pub fn record_with(
         if !COMMANDS.contains(&command) || ctx.forced_off {
             return;
         }
-        let saved = preference_in(ctx.config_dir);
-        if saved.is_none() && !ctx.in_ci {
-            let _ = writeln!(ctx.notice_writer, "{NOTICE}");
-            let _ = set_enabled_in(ctx.config_dir, true);
-        }
-        if saved != Some(true) {
+        if preference_in(ctx.config_dir) != Some(true) {
             return;
         }
         let Some((host, token)) = ctx.destination.clone() else {
@@ -359,10 +351,9 @@ pub fn record_with(
     }));
 }
 
-/// Emit one anonymous command event with a bounded 200ms wait, never altering CLI exit.
+/// Emit one anonymous command event when opted in, with a bounded 200ms wait.
 ///
-/// On the first product command without a saved preference (outside CI), prints [`NOTICE`]
-/// to stderr, records `{"enabled": true}`, and sends nothing for this invocation.
+/// Off by default: sends nothing and writes no config file unless explicitly enabled.
 pub fn record(
     command: &str,
     outcome: &str,
@@ -372,17 +363,14 @@ pub fn record(
 ) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         let dir = config_home();
-        let mut stderr = io::stderr();
-        let mut ctx = RecordContext {
+        let ctx = RecordContext {
             config_dir: &dir,
             forced_off: forced_off(),
-            in_ci: in_ci(),
             destination: destination(),
             caliper_version: None,
             budget: Duration::from_secs_f64(DELIVERY_BUDGET_SECONDS),
-            notice_writer: &mut stderr,
         };
-        record_with(&mut ctx, command, outcome, seconds, backend, sender);
+        record_with(&ctx, command, outcome, seconds, backend, sender);
     }));
 }
 

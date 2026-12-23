@@ -56,8 +56,8 @@ caliper-core --output-format=terse -j` and `cargo kani -p caliper-domain
 scripts/coverage_floor.py --run`).
 
 For the small helper Python scripts (`skills/hillclimb-skill/climb.py`,
-`scripts/*.py`, `docs/render_readme_hero.py`, `tests/fixtures/`), `ruff` stays
-pinned at `ruff==0.15.20`.
+`scripts/*.py`, `docs/render_readme_hero.py`, `docs/render_social_preview.py`,
+`tests/fixtures/`), `ruff` stays pinned at `ruff==0.15.20`.
 
 ## Decision docs
 

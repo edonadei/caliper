@@ -20,7 +20,9 @@ hot paths.
 
 ### CLI comparison harness (`benches/compare_python_vs_rust.py`)
 
-- **Isolation:** Every invocation sets `CALIPER_TELEMETRY_DISABLED=1`,
+- **Isolation:** Every invocation sets `CALIPER_TELEMETRY_DISABLED=1` (needed
+  for legacy Python `v0.26.0`, which had opt-out telemetry; Rust telemetry is
+  off by default per [ADR 0053](adr/0053-usage-telemetry-is-opt-in.md)),
   `NO_COLOR=1`, `COLUMNS=120`, and an isolated `XDG_CONFIG_HOME` inside a fresh
   temporary workspace so neither binary reads host preferences or emits
   telemetry.
