@@ -365,7 +365,9 @@ list them.
 - Attempts run with `--dangerously-skip-permissions`. Print mode can't ask, and
   it skips any tool that needs approval rather than running it.
 - The login stays in your OS keyring. On macOS, the attempt's isolated home
-  links in `~/Library/Keychains` so `agy` finds it. An API key login
+  links in `~/Library/Keychains` so `agy` finds it. Each attempt also gets a
+  copy of `~/.gemini/antigravity-unified-session`, an empty file `agy` checks
+  before it reads the keyring. An API key login
   (`GEMINI_API_KEY` with `"modelProvider": "gemini"`) or ADC (`AGY_ADC_AUTH`)
   works too: `~/.gemini/antigravity-cli/settings.json` is copied into each
   attempt, and those variables are passed through. ADC also honors
