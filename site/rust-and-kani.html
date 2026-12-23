@@ -493,13 +493,13 @@ curl -fsSL https://github.com/edonadei/caliper/releases/latest/download/install.
 npm install -g caliper-eval</code></pre>
   </div>
 
-  <p>To let your agent scaffold and run a 5-task bare-vs-skill check without the interview (about 35 agent runs):</p>
+  <p>To have your agent interview you, write the eval, and run it with and without your skill:</p>
 
   <div class="copy-box">
     <button type="button" class="btn copy-btn" data-copy="cmd-skills">Copy</button>
     <pre><code id="cmd-skills">npx skills@latest add edonadei/caliper
 # then in Claude Code or Codex:
-/grill-skill ./my-skill/SKILL.md --quick</code></pre>
+/grill-skill ./my-skill/SKILL.md</code></pre>
   </div>
 
   <p>The source, benchmark harness (<code>benches/compare_python_vs_rust.py</code>), and all 24 Kani proofs (<code>docs/formal-verification.md</code>) are MIT-licensed at <a href="https://github.com/edonadei/caliper">github.com/edonadei/caliper</a>.</p>

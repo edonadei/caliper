@@ -1644,7 +1644,6 @@ footer {
               <div class="opt-pills" id="pick-workflow">
                 <button type="button" class="opt-pill active" data-val="ablate">Ablate &amp; compare</button>
                 <button type="button" class="opt-pill" data-val="example">Run shipped example</button>
-                <button type="button" class="opt-pill" data-val="grill-quick">grill-skill --quick (no interview)</button>
                 <button type="button" class="opt-pill" data-val="grill">grill-skill interview</button>
                 <button type="button" class="opt-pill" data-val="hillclimb">hillclimb-skill loop</button>
               </div>
@@ -2812,17 +2811,6 @@ footer {
           '# 3. Compare both runs side by side',
           'caliper compare .caliper/without.json .caliper/with.json'
         ].join('\n')
-      });
-    } else if (builder.workflow === 'grill-quick') {
-      if (builder.install !== 'skills') {
-        steps.push({ title: 'Install Caliper agent skills into your coding agent', cmd: 'npx skills@latest add edonadei/caliper' });
-      }
-      var quickPrompt = builder.backend === 'claude-code'
-        ? '/grill-skill ./my-skill/SKILL.md --quick'
-        : 'Use the grill-skill skill in --quick mode (skip the interview) to draft 5 tasks and compare bare vs full for ./my-skill/SKILL.md' + (builder.backend !== 'claude-code' ? ' using --model ' + builder.backend : '') + '.';
-      steps.push({
-        title: 'Inside your agent · Skip interview, draft 5 tasks, ablate & compare (~35 agent runs)',
-        cmd: quickPrompt
       });
     } else if (builder.workflow === 'grill') {
       if (builder.install !== 'skills') {

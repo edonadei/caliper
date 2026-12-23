@@ -95,13 +95,10 @@ in your project.
 npx skills@latest add edonadei/caliper
 ```
 
-In Claude Code, give `grill-skill` the path to your `SKILL.md` (pass
-`--quick` to skip the interview and go straight to a 5-task bare-vs-skill
-check, about 35 agent runs).
+In Claude Code, give `grill-skill` the path to your `SKILL.md`.
 
 ```text
 /grill-skill ./inbox-triage/SKILL.md
-/grill-skill ./inbox-triage/SKILL.md --quick
 ```
 
 `grill-skill` asks what a good result looks like, writes an `.eval.yaml`
