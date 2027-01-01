@@ -408,4 +408,4 @@ flag, and backend to its tests.
 
 ## License
 
-[MIT](LICENSE) © Emrick Donadei
+[MIT](LICENSE) © [Emrick Donadei](https://edonadei.com)
