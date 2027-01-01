@@ -89,3 +89,21 @@ fn committed_hero_svgs_match_render_readme_hero() {
         );
     }
 }
+
+#[test]
+fn committed_social_preview_is_valid_1280x640_png() {
+    let path = repo_root().join("docs/assets/social-preview.png");
+    let bytes =
+        fs::read(&path).unwrap_or_else(|e| panic!("missing committed {}: {e}", path.display()));
+    assert!(
+        bytes.len() >= 24 && &bytes[..8] == b"\x89PNG\r\n\x1a\n" && &bytes[12..16] == b"IHDR",
+        "docs/assets/social-preview.png is not a valid PNG"
+    );
+    let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    assert_eq!(
+        (width, height),
+        (1280, 640),
+        "social-preview.png must be 1280x640"
+    );
+}

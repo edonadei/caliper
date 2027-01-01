@@ -25,8 +25,8 @@ jobs:
         uses: astral-sh/setup-uv@v5
       - name: Check Python scripts with ruff
         run: |
-          uvx ruff@0.15.20 format --check scripts docs/render_readme_hero.py skills/hillclimb-skill/climb.py tests/fixtures
-          uvx ruff@0.15.20 check scripts docs/render_readme_hero.py skills/hillclimb-skill/climb.py tests/fixtures
+          uvx ruff@0.15.20 format --check scripts docs/render_readme_hero.py docs/render_social_preview.py skills/hillclimb-skill/climb.py tests/fixtures
+          uvx ruff@0.15.20 check scripts docs/render_readme_hero.py docs/render_social_preview.py skills/hillclimb-skill/climb.py tests/fixtures
 
   test:
     runs-on: ubuntu-latest

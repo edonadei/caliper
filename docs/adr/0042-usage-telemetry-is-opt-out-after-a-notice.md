@@ -1,5 +1,9 @@
 # Usage telemetry is opt-out, after a notice
 
+> Superseded by [0053](0053-usage-telemetry-is-opt-in.md): usage telemetry is
+> now **off by default** (strictly opt-in via `caliper telemetry enable`), with
+> no first-run notice and no implicit writes to `telemetry.json`.
+
 Caliper's anonymous usage metrics (ADR 0041) are on by default. Opt-in metrics
 would describe the few people who enable them, not the people choosing between
 commands and backends. With a payload this small and no installation identity,

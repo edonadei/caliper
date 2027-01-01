@@ -1,4 +1,4 @@
-//! Opt-out controls (`caliper telemetry status|enable|disable`).
+//! Opt-in controls (`caliper telemetry status|enable|disable`).
 //!
 //! These commands never emit telemetry themselves.
 
@@ -15,7 +15,7 @@ use crate::telemetry;
 /// CLI arguments for `caliper telemetry`.
 #[derive(Debug, Clone, Args)]
 #[command(
-    about = "Control anonymous CLI usage metrics (on by default; opt out here).",
+    about = "Control anonymous CLI usage metrics (off by default; opt in here).",
     subcommand_required = true,
     arg_required_else_help = true
 )]
@@ -29,9 +29,9 @@ pub struct TelemetryArgs {
 pub enum TelemetryCommand {
     /// Show the saved preference, environment overrides, and delivery status.
     Status,
-    /// Share command, version, OS, backend, outcome and duration buckets.
+    /// Opt in to share command, version, OS, backend, outcome and duration buckets.
     Enable,
-    /// Opt out. No telemetry requests are made while disabled.
+    /// Disable telemetry. No telemetry requests are made while disabled.
     Disable,
 }
 
@@ -67,12 +67,13 @@ fn write_status(env: &TelemetryEnv, out: &mut dyn Write) -> ExitCode {
     let msg = if env.forced_off {
         "Collection disabled by CALIPER_TELEMETRY_DISABLED or DO_NOT_TRACK.".to_string()
     } else if pref == Some(false) {
-        "Collection disabled. Re-enable with: caliper telemetry enable".to_string()
+        "Collection disabled. Opt in with: caliper telemetry enable".to_string()
     } else if pref.is_none() {
         if env.in_ci {
-            "Collection disabled in CI unless enabled explicitly.".to_string()
+            "Collection disabled by default in CI. Opt in with: caliper telemetry enable"
+                .to_string()
         } else {
-            "Collection starts after the next command, which shows a one-time notice. Opt out with: caliper telemetry disable".to_string()
+            "Collection disabled by default. Opt in with: caliper telemetry enable".to_string()
         }
     } else if let Some((ref host, _)) = env.destination {
         format!("Collection enabled. Destination: https://{host}")
