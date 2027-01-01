@@ -1,0 +1,24 @@
+cff-version: 1.2.0
+title: "Caliper"
+message: "If you use Caliper in your research or evaluation benchmarks, please cite it using the metadata from this file."
+type: software
+authors:
+  - given-names: Emrick
+    family-names: Donadei
+    alias: edonadei
+    orcid: "https://orcid.org/0009-0004-8854-9133"
+    website: "https://edonadei.com"
+repository-code: "https://github.com/edonadei/caliper"
+url: "https://edonadei.com/guides/agent-skill-evaluation/"
+abstract: "A lightweight, Rust-based evaluation harness for AI agent skills, MCP servers, and prompts with formally verified scoring and held-out isolation invariants (Kani). Measures pass@k, pass^k, paired ablations, skill activation, token cost, and runtime across agent harnesses."
+keywords:
+  - ai-agents
+  - agent-evaluation
+  - skill-evaluation
+  - formal-verification
+  - kani
+  - rust
+  - mcp
+license: MIT
+version: "0.27.5"
+date-released: "2026-12-14"
